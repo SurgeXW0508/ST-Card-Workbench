@@ -1,0 +1,12 @@
+{
+  "display_name": "写卡工作台 (Card Workbench)",
+  "loading_order": 100,
+  "requires": [],
+  "optional": [],
+  "js": "dist/index.js",
+  "css": "dist/index.css",
+  "author": "SurgeXW0508",
+  "version": "0.1.0",
+  "homePage": "https://github.com/SurgeXW0508/ST-Card-Workbench",
+  "auto_update": false
+}

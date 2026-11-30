@@ -1,5 +1,7 @@
 # Active Phase Specification — Phase 1: Foundation, Preset Lens Chat & Prompt Packs
 
+> **Status**: **Implemented & Verified on `feat/phase1-foundation`** (pending user review and merge authorization to `main`; remove or replace this file with the Phase 2 spec upon merge).
+>
 > **Handover Entry for Coding Sessions**: This specification contains all verified host API contracts, data schemas, build rules, and acceptance criteria required to implement **Phase 1** end-to-end without prior chat context.
 >
 > **Lifecycle Rule**: When Phase 1 implementation is verified and merged, promote the implemented contracts into `Current Implemented Baseline` inside [docs/ARCHITECTURE.md](ARCHITECTURE.md), mark Phase 1 `Completed`, and remove or replace this file before starting Phase 2 so stale phase plans never conflict with `HEAD`.

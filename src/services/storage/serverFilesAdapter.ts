@@ -1,0 +1,163 @@
+import type { CharacterAttachmentPointer, SillyTavernContext } from '@/types';
+import { getHostContext, getHostRequestHeaders } from '../hostContext';
+import {
+  assertValidStorageFileName,
+  DATA_MAID_ATTACHMENT_KEY,
+  encodeUtf8Base64,
+  isValidStorageFileName,
+  type WorkbenchStorageProvider,
+} from './types';
+
+export interface ServerFilesAdapterDeps {
+  fetchImpl?: typeof fetch;
+  getContext?: () => SillyTavernContext | null;
+}
+
+const USER_FILES_PREFIX = 'user/files/';
+
+function extractTrackedFileNames(context: SillyTavernContext | null): string[] {
+  const raw = context?.extensionSettings?.character_attachments?.[DATA_MAID_ATTACHMENT_KEY];
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+
+  const names = new Set<string>();
+  for (const entry of raw) {
+    if (entry && typeof entry.url === 'string' && entry.url.startsWith(USER_FILES_PREFIX)) {
+      const fileName = entry.url.slice(USER_FILES_PREFIX.length);
+      if (isValidStorageFileName(fileName)) {
+        names.add(fileName);
+      }
+    }
+  }
+  return Array.from(names).sort();
+}
+
+export class ServerFilesAdapter implements WorkbenchStorageProvider {
+  public readonly mode = 'server_files' as const;
+  private readonly fetchImpl: typeof fetch;
+  private readonly getContextFn: () => SillyTavernContext | null;
+  private readonly trackedFiles = new Set<string>();
+
+  constructor(deps: ServerFilesAdapterDeps = {}) {
+    this.fetchImpl = deps.fetchImpl ?? ((...args) => globalThis.fetch(...args));
+    this.getContextFn = deps.getContext ?? getHostContext;
+    this.hydrateTrackedFromHost();
+  }
+
+  private hydrateTrackedFromHost(): void {
+    const existing = extractTrackedFileNames(this.getContextFn());
+    for (const fileName of existing) {
+      this.trackedFiles.add(fileName);
+    }
+  }
+
+  /**
+   * Synchronizes `extensionSettings.character_attachments['__st_card_workbench__']`
+   * strictly as `{ url: 'user/files/<fileName>' }` (NO `.text` field) so SillyTavern's
+   * Data Maid does not flag workbench files as orphans while Data Bank ignores them.
+   */
+  private syncDataMaidPointers(): void {
+    const context = this.getContextFn();
+    if (!context?.extensionSettings) {
+      return;
+    }
+
+    if (
+      !context.extensionSettings.character_attachments ||
+      typeof context.extensionSettings.character_attachments !== 'object'
+    ) {
+      context.extensionSettings.character_attachments = {};
+    }
+
+    const sortedNames = Array.from(this.trackedFiles).sort();
+    const pointers: CharacterAttachmentPointer[] = sortedNames.map((fn) => ({
+      url: `${USER_FILES_PREFIX}${fn}`,
+    }));
+
+    context.extensionSettings.character_attachments[DATA_MAID_ATTACHMENT_KEY] = pointers;
+    context.saveSettingsDebounced?.();
+  }
+
+  private buildJsonHeaders(): Record<string, string> {
+    const hostHeaders = getHostRequestHeaders(this.getContextFn());
+    return {
+      'Content-Type': 'application/json',
+      ...hostHeaders,
+    };
+  }
+
+  public async loadJson<T>(fileName: string): Promise<T | null> {
+    assertValidStorageFileName(fileName);
+
+    const response = await this.fetchImpl(`/user/files/${fileName}`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: getHostRequestHeaders(this.getContextFn()),
+    });
+
+    if (response.status === 404) {
+      return null;
+    }
+
+    if (!response.ok) {
+      throw new Error(`Failed to read workbench file "${fileName}" (HTTP ${response.status})`);
+    }
+
+    const text = await response.text();
+    if (!text.trim()) {
+      return null;
+    }
+
+    return JSON.parse(text) as T;
+  }
+
+  public async saveJson<T>(fileName: string, data: T): Promise<void> {
+    assertValidStorageFileName(fileName);
+
+    const jsonText = JSON.stringify(data);
+    const base64Data = encodeUtf8Base64(jsonText);
+
+    const response = await this.fetchImpl('/api/files/upload', {
+      method: 'POST',
+      headers: this.buildJsonHeaders(),
+      body: JSON.stringify({
+        name: fileName,
+        data: base64Data,
+      }),
+    });
+
+    if (!response.ok) {
+      throw new Error(`Failed to save workbench file "${fileName}" (HTTP ${response.status})`);
+    }
+
+    this.hydrateTrackedFromHost();
+    this.trackedFiles.add(fileName);
+    this.syncDataMaidPointers();
+  }
+
+  public async deleteFile(fileName: string): Promise<void> {
+    assertValidStorageFileName(fileName);
+
+    const response = await this.fetchImpl('/api/files/delete', {
+      method: 'POST',
+      headers: this.buildJsonHeaders(),
+      body: JSON.stringify({
+        path: `${USER_FILES_PREFIX}${fileName}`,
+      }),
+    });
+
+    if (!response.ok && response.status !== 404) {
+      throw new Error(`Failed to delete workbench file "${fileName}" (HTTP ${response.status})`);
+    }
+
+    this.hydrateTrackedFromHost();
+    this.trackedFiles.delete(fileName);
+    this.syncDataMaidPointers();
+  }
+
+  public async listTrackedFiles(): Promise<string[]> {
+    this.hydrateTrackedFromHost();
+    return Array.from(this.trackedFiles).sort();
+  }
+}

@@ -9,7 +9,7 @@
 | Phase | Scope Summary | Status | Notes |
 | --- | --- | --- | --- |
 | **Phase 0** | Repository bootstrap, hygiene check script, and master architecture anchors | **Completed** | `AGENTS.md`, `.gitignore`, `scripts/check-privacy.mjs`, and this ledger established |
-| **Phase 1** | Extension shell (`#extensionsMenu`), responsive container, storage abstraction, Preset Lens streaming chat, and Prompt Packs | **Ready for Coding** | Spec locked in [ACTIVE_PHASE_SPEC.md](ACTIVE_PHASE_SPEC.md) |
+| **Phase 1** | Extension shell (`#extensionsMenu`), responsive container, storage abstraction, Preset Lens streaming chat, and Prompt Packs | **Completed** | Implemented & verified on `feat/phase1-foundation` (`vue-tsc`, Vitest, deterministic `dist/`, privacy check passing) |
 | **Phase 2** | Card/Worldbook/Regex asset IO, on-demand read tools, Staging Diff approval, and snapshot rollback | **Planned** | — |
 | **Phase 3** | Modern MVU (Zod Schema) single-source generation and live sandbox preview for status bars & micro-UI widgets | **Planned** | — |
 | **Phase 4** | Side-docked `[Workbench_Test]` live chat audition, World Info dry-run inspection, and one-click error feedback | **Planned** | — |
@@ -21,7 +21,28 @@
 - **Repository Hygiene Gate**:
   - [AGENTS.md](../AGENTS.md) defines standard repository hygiene, host boundaries, and living-ledger maintenance rules.
   - [scripts/check-privacy.mjs](../scripts/check-privacy.mjs) enforces pre-commit checks against credentials, non-public IPv4 literals, local user paths, runtime config files, and PNG images containing embedded `chara` metadata chunks.
-- **Runtime Code**: Not yet initialized (begins in Phase 1).
+- **Extension Manifest & Build Toolchain**:
+  - [manifest.json](../manifest.json), [package.json](../package.json), [tsconfig.json](../tsconfig.json), and [vite.config.mjs](../vite.config.mjs) compile Vue 3 + TypeScript into deterministic single-file bundles (`dist/index.js` and `dist/index.css`), externalizing `@sillytavern/*` (`../../../../../`), `jquery`, and `toastr`.
+- **Host Integration & Zero-Footprint Lifecycle**:
+  - [src/index.ts](../src/index.ts), [src/services/hostContext.ts](../src/services/hostContext.ts), and [src/services/hostLauncher.ts](../src/services/hostLauncher.ts) wait for `APP_READY` (with bounded fallback cleanup), inject the magic-wand menu item inside `#extensionsMenu` (ensuring `#extensionsMenuButton` visibility), and render enable/open controls inside `#extensions_settings2`.
+  - Mounts the Vue app strictly on demand when opened; closing or unchecking "启用写卡工作台" aborts active generation, flushes pending saves, unmounts the UI root, removes `#extensionsMenu` controls (on disable), and leaves zero background timers, `fetch` wrappers, or lingering event listeners.
+- **Pluggable Storage & Backup (`WorkbenchStorageProvider`)**:
+  - [src/services/storage/types.ts](../src/services/storage/types.ts) enforces SillyTavern-compatible ASCII filenames (`st_cw_config_v1.json`, `st_cw_threads_index_v1.json`, `st_cw_thread_<id>.json`) and UTF-8 safe Base64 encoding/decoding.
+  - [src/services/storage/serverFilesAdapter.ts](../src/services/storage/serverFilesAdapter.ts) persists documents via `/api/files/upload`, uncached `/user/files/*` (`cache: 'no-store'`), and `/api/files/delete`, maintaining Data Maid reference pointers under `extensionSettings.character_attachments['__st_card_workbench__']` (URL-only entries with no `.text` field).
+  - [src/services/storage/indexedDbAdapter.ts](../src/services/storage/indexedDbAdapter.ts) provides full browser-local `IndexedDB` parity and runtime switching.
+  - [src/domain/packTransfer.ts](../src/domain/packTransfer.ts) implements schema-validated JSON import/export for single Prompt Packs, Prompt Pack libraries, and full workbench backups.
+- **Read-Only Preset Lens, Deterministic Prompt Assembler & Prompt Packs**:
+  - [src/domain/presetLens.ts](../src/domain/presetLens.ts) excludes SillyTavern's 8 RP/history placeholders, splits non-placeholder prompts around `chatHistory`, and orders `in_chat` tail prompts by descending `depth` then ascending `order`.
+  - [src/domain/promptAssembler.ts](../src/domain/promptAssembler.ts) deterministically assembles the 7 ordered slots (`preset_pre` → `before_history` packs → completed history → `after_history` packs → current user turn → `preset_post` / `in_chat` → `post_user` packs) with character/token estimation and preview metadata.
+  - [src/domain/builtinPacks.ts](../src/domain/builtinPacks.ts) provides neutral built-in starter Prompt Packs and Quick-Prompt capsules (supporting user overrides and one-click default reset).
+- **`TavernHelper` Streaming Bridge & Reactive Store**:
+  - [src/services/tavernHelperBridge.ts](../src/services/tavernHelperBridge.ts) reads frozen read-only preset snapshots keyed by `getLoadedPresetName()`, dispatches silent streaming via `TavernHelper.generateRaw` (omitting `user_input` to prevent tail duplication), listens strictly on `SillyTavern.getContext().eventSource` (`js_stream_token_received_fully` filtered by `generationId`) with guaranteed `finally` cleanup, supports `stopGenerationById`, and degrades gracefully when `TavernHelper` is absent.
+  - [src/state/workbenchStore.ts](../src/state/workbenchStore.ts) coordinates multi-thread authoring sessions with debounced saves, Preset Lens profiles, Prompt Packs & Quick-Prompt capsules, Scratchpad items, and storage migration/backup.
+- **Responsive Scoped UI (`st-cw-*`)**:
+  - [src/ui/WorkbenchApp.vue](../src/ui/WorkbenchApp.vue) and [src/ui/styles/workbench.css](../src/ui/styles/workbench.css) provide desktop full dual-pane IDE (`>= 1024px`), desktop side-docked drawer (`width: min(560px, 48vw)`), and mobile/tablet (`< 1024px`) `100dvh` single-column tabbed layout (`>= 40px` touch targets).
+  - [ChatPane.vue](../src/ui/components/ChatPane.vue), [PromptPreviewDrawer.vue](../src/ui/components/PromptPreviewDrawer.vue) (collapsed by default), [MessageItem.vue](../src/ui/components/MessageItem.vue) (collapsible reasoning, safe fenced code-block copy, edit/delete/regenerate, Pin to Scratchpad), [PromptPacksPane.vue](../src/ui/components/PromptPacksPane.vue), [PresetLensPane.vue](../src/ui/components/PresetLensPane.vue), and [ScratchpadPane.vue](../src/ui/components/ScratchpadPane.vue).
+- **Automated Verification Suite**:
+  - [tests/promptAssembler.test.ts](../tests/promptAssembler.test.ts), [tests/storage.test.ts](../tests/storage.test.ts), [tests/tavernHelperBridge.test.ts](../tests/tavernHelperBridge.test.ts), [tests/hostLauncher.test.ts](../tests/hostLauncher.test.ts), and [tests/workbenchStore.test.ts](../tests/workbenchStore.test.ts).
 
 ---
 
@@ -34,9 +55,9 @@
 - **Idle Zero-Footprint**: When closed or disabled, zero background timers, `fetch` wrappers, global `MutationObserver`s, or global tool registrations remain active.
 
 ### Anchor 2 — Pluggable Storage Provider (`WorkbenchStorageProvider`)
-- Abstracts persistence behind a minimal async document interface (`load`, `save`, `delete`, plus JSON bundle import/export):
+- Abstracts persistence behind a minimal async document interface (`loadJson`, `saveJson`, `deleteFile`, `listTrackedFiles`, plus JSON bundle import/export):
   1. **Default Adapter (`ServerFilesAdapter`)**: Stores workbench Prompt Packs, per-card authoring threads, and undo snapshots as standalone JSON files via SillyTavern's `/api/files/*` user storage API—avoiding `settings.json` bloat while supporting cross-device access on the same SillyTavern server.
-  2. **Reserved Sharing Slot (`IndexedDBAdapter`)**: Adapter slot reserved for browser-local `IndexedDB` persistence so external/shared deployments without server file writes can use the extension seamlessly.
+  2. **Local Sharing Adapter (`IndexedDBAdapter`)**: Functional browser-local `IndexedDB` persistence adapter selectable for external/shared deployments without server file writes.
 
 ### Anchor 3 — Card-Scoped Self-Contained Assets & Snapshot Safety
 - Defaults all authored artifacts to **single-card scope**:
@@ -72,17 +93,13 @@
 
 ## 4. Planned Roadmap Summary
 
-1. **Phase 1 — Foundation, Storage, Preset Lens Chat & Prompt Packs**:
-   - Vite + Vue 3 + TypeScript build, `#extensionsMenu` magic-wand launcher, responsive desktop/mobile shell, and clean teardown.
-   - `WorkbenchStorageProvider` (`ServerFilesAdapter` + `IndexedDBAdapter` interface slot + JSON import/export).
-   - `TavernHelper.generateRaw` streaming chat (reasoning display + stop control), collapsible Preset Lens + Assembled Prompt Preview, and Prompt Packs manager with custom Quick-Prompt capsules.
-2. **Phase 2 — Asset IO, Read Tools, Staging Diff & Snapshot Rollback**:
+1. **Phase 2 — Asset IO, Read Tools, Staging Diff & Snapshot Rollback**:
    - New-card wizard & existing-card loader with baseline snapshots and "Save as Copy".
    - Visual editors for character fields, greetings, worldbook entries, and card-scoped regexes.
    - Resident index builder, `read_*` / `propose_*_patch` tool loop, Staging Diff reviewer, and multi-step undo snapshots.
-3. **Phase 3 — Modern MVU (Zod) Sync & Live Widget/Status Preview**:
+2. **Phase 3 — Modern MVU (Zod) Sync & Live Widget/Status Preview**:
    - One-click MVU base injector, `propose_mvu_patch`, Zod variable-path tree inspector + code editor, and cross-artifact path consistency checks.
    - Isolated HTML/CSS/regex sandbox preview with sample inputs and schema-driven mock variable controls; optional EJS dynamic entry helper.
-4. **Phase 4 — Side-Docked `[Workbench_Test]` Audition & Diagnostics**:
+3. **Phase 4 — Side-Docked `[Workbench_Test]` Audition & Diagnostics**:
    - Automated `[Workbench_Test]` chat lifecycle (create/enter/reset) paired with side-docked UI mode.
    - `getWorldInfoPrompt` dry-run activation inspector, live floor MVU variable diff/error reader, and one-click diagnostic forwarding back to the authoring chat.

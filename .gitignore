@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+
+# Local debug, scratch, and environment secrets (NEVER COMMIT)
+.env
+.env.*
+*.local.json
+*.pem
+*.key
+*.p12
+*.pfx
+*secret*
+*credential*
+*service-account*
+.local-debug/
+.scratch/
+tmp/
+temp/
+
+# SillyTavern runtime & user creative assets (NEVER COMMIT)
+*.jsonl
+*.charx
+config.yaml
+settings.json
+secrets.json
+user-data/
+cards-private/
+presets-private/
+worldbooks-private/
+
+# Test coverage & logs
+coverage/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json

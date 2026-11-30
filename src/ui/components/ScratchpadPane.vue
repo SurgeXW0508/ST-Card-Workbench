@@ -15,7 +15,8 @@ const emit = defineEmits<{
 const searchQuery = ref('');
 const copiedId = ref<string | null>(null);
 const showStoragePanel = ref(false);
-const migrateOnSwitch = ref(true);
+// Default unchecked per ACTIVE_PHASE_SPEC v2 section 3.4 invariant 4.
+const migrateOnSwitch = ref(false);
 const isSwitchingStorage = ref(false);
 const backupFeedback = ref<{ type: 'info' | 'danger'; text: string } | null>(null);
 const backupInputEl = ref<HTMLInputElement | null>(null);
@@ -71,7 +72,7 @@ async function handleExportBackup(): Promise<void> {
     const json = await props.store.exportFullBackupJson();
     const stamp = new Date().toISOString().slice(0, 10);
     downloadJsonFile(`st_cw_backup_${stamp}.json`, json);
-    setBackupFeedback('info', '已导出完整工作台备份（含积木、滤镜方案、草稿与对话）。');
+    setBackupFeedback('info', '已导出完整工作台备份（含积木、滤镜方案、草稿与全部对话）。');
   } catch (err) {
     setBackupFeedback('danger', `导出失败：${err instanceof Error ? err.message : String(err)}`);
   }
@@ -91,9 +92,9 @@ async function handleImportBackupFile(event: Event): Promise<void> {
     const text = await readFileAsUtf8Text(file);
     const res = await props.store.importFullBackupJson(text);
     if (res.ok) {
-      setBackupFeedback('info', `备份恢复成功（共载入 ${res.threadCount} 条对话线程）。`);
+      setBackupFeedback('info', `合并恢复成功（合并后共 ${res.threadCount} 条对话线程，已有记录已保留）。`);
     } else {
-      setBackupFeedback('danger', `恢复失败：${res.errors.join('；')}`);
+      setBackupFeedback('danger', `合并恢复失败：${res.errors.join('；')}`);
     }
   } catch (err) {
     setBackupFeedback('danger', `读取备份文件失败：${err instanceof Error ? err.message : String(err)}`);
@@ -101,16 +102,16 @@ async function handleImportBackupFile(event: Event): Promise<void> {
 }
 
 async function handleStorageChange(nextMode: StorageMode): Promise<void> {
-  if (nextMode === props.store.config.storageMode || isSwitchingStorage.value) return;
+  if (nextMode === props.store.storageMode.value || isSwitchingStorage.value) return;
   isSwitchingStorage.value = true;
   try {
     await props.store.switchStorageMode(nextMode, migrateOnSwitch.value);
     setBackupFeedback(
       'info',
-      `已切换存储适配器至 ${nextMode === 'server_files' ? 'SillyTavern 服务端文件' : '浏览器 IndexedDB'}。`,
+      `已切换存储适配器至 ${nextMode === 'server_files' ? 'SillyTavern 服务端文件' : '浏览器 IndexedDB'}${migrateOnSwitch.value ? '（已完成非破坏性合并迁移）' : ''}。`,
     );
   } catch (err) {
-    setBackupFeedback('danger', `切换存储失败：${err instanceof Error ? err.message : String(err)}`);
+    setBackupFeedback('danger', `切换存储失败（原存储与当前状态未受影响）：${err instanceof Error ? err.message : String(err)}`);
   } finally {
     isSwitchingStorage.value = false;
   }
@@ -142,15 +143,19 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
         <div class="st-cw-toolbar-row" style="justify-content: space-between;">
           <strong>持久化存储与整库备份</strong>
           <span class="st-cw-badge st-cw-badge--accent">
-            {{ store.config.storageMode === 'server_files' ? 'ServerFiles (/api/files)' : 'IndexedDB (本地)' }}
+            {{ store.storageMode.value === 'server_files' ? 'ServerFiles (/api/files)' : 'IndexedDB (本地)' }}
           </span>
         </div>
+
+        <p class="st-cw-card-desc">
+          存储模式开关保存在当前浏览器 localStorage，不影响其他设备。
+        </p>
 
         <div class="st-cw-toolbar-row">
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm"
-            :class="{ 'st-cw-btn--primary': store.config.storageMode === 'server_files' }"
+            :class="{ 'st-cw-btn--primary': store.storageMode.value === 'server_files' }"
             :disabled="isSwitchingStorage"
             @click="handleStorageChange('server_files')"
           >
@@ -159,7 +164,7 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm"
-            :class="{ 'st-cw-btn--primary': store.config.storageMode === 'indexeddb' }"
+            :class="{ 'st-cw-btn--primary': store.storageMode.value === 'indexeddb' }"
             :disabled="isSwitchingStorage"
             @click="handleStorageChange('indexeddb')"
           >
@@ -169,7 +174,7 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
 
         <label style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--st-cw-text-secondary); cursor: pointer;">
           <input v-model="migrateOnSwitch" type="checkbox" class="st-cw-checkbox" />
-          <span>切换存储适配器时自动迁移当前数据</span>
+          <span>切换存储时将当前数据非破坏性合并迁移至目标存储（默认不勾选）</span>
         </label>
 
         <hr class="st-cw-divider" />
@@ -179,7 +184,7 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
             导出整库 JSON 备份
           </button>
           <button type="button" class="st-cw-btn st-cw-btn--sm" @click="triggerImportBackup">
-            从 JSON 恢复备份
+            从 JSON 合并恢复
           </button>
           <input
             ref="backupInputEl"
@@ -189,6 +194,10 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
             @change="handleImportBackupFile"
           />
         </div>
+
+        <p class="st-cw-card-desc">
+          说明：恢复为“合并恢复”（按 ID/键取并集，较新 updatedAt 胜，删除不传播），不会清空当前已有资产，且不更改当前存储模式。
+        </p>
 
         <div v-if="backupFeedback" class="st-cw-banner" :class="`st-cw-banner--${backupFeedback.type}`">
           <span>{{ backupFeedback.text }}</span>

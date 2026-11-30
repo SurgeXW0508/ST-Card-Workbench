@@ -19,9 +19,7 @@ import { createBuiltinPromptPacks, getBuiltinPromptPackById } from '@/domain/bui
 import {
   exportPromptPackLibraryJson,
   exportSinglePromptPackJson,
-  exportWorkbenchBackupJson,
   parseImportedPromptPacksJson,
-  parseWorkbenchBackupJson,
 } from '@/domain/packTransfer';
 import {
   classifyPresetPrompts,
@@ -29,25 +27,48 @@ import {
 } from '@/domain/presetLens';
 import { assembleOrderedPrompts } from '@/domain/promptAssembler';
 import {
+  AssetTransferService,
+  defaultAssetTransferService,
+} from '@/services/assetTransferService';
+import {
+  ChatCompletionChannel,
+  defaultChatCompletionChannel,
+} from '@/services/chatCompletionChannel';
+import {
+  GenerationRunner,
+  type BoundGenerationTarget,
+} from '@/services/generationRunner';
+import {
   getHostWorkbenchSettings,
   notifyHost,
   updateHostWorkbenchSettings,
 } from '@/services/hostContext';
+import { HostPresetSync } from '@/services/hostPresetSync';
 import {
   CONFIG_FILE_NAME,
   createStorageProvider,
   getThreadFileName,
+  PersistenceQueue,
+  readLocalStorageMode,
+  ThreadRepository,
   THREADS_INDEX_FILE_NAME,
+  writeLocalStorageMode,
+  type SaveQueueStatus,
+  type StoragePreferenceDeps,
   type WorkbenchStorageProvider,
 } from '@/services/storage';
-import {
-  defaultTavernHelperBridge,
-  type TavernHelperBridge,
-} from '@/services/tavernHelperBridge';
 
 export interface ActiveQuickPromptChip extends QuickPromptCapsule {
   packId: string;
   packName: string;
+}
+
+export interface WorkbenchStoreDeps {
+  channel?: ChatCompletionChannel;
+  presetSync?: HostPresetSync;
+  transferService?: AssetTransferService;
+  storageFactory?: (mode: StorageMode) => WorkbenchStorageProvider;
+  storagePreferenceDeps?: StoragePreferenceDeps;
 }
 
 function createId(prefix: string): string {
@@ -57,10 +78,10 @@ function createId(prefix: string): string {
   return `${prefix}_${token}`;
 }
 
-function createDefaultConfig(storageMode: StorageMode): WorkbenchConfigDocument {
+function createDefaultConfig(mode: StorageMode): WorkbenchConfigDocument {
   return {
     schemaVersion: 1,
-    storageMode,
+    storageMode: mode,
     presetSourceMode: 'in_use',
     selectedNamedPreset: '',
     presetProfiles: {},
@@ -70,12 +91,11 @@ function createDefaultConfig(storageMode: StorageMode): WorkbenchConfigDocument 
 }
 
 function createDefaultThread(): ThreadDocument {
-  const now = Date.now();
   return {
     schemaVersion: 1,
     id: createId('th'),
     title: '新写卡对话',
-    updatedAt: now,
+    updatedAt: Date.now(),
     messages: [],
   };
 }
@@ -86,30 +106,41 @@ function deriveThreadTitle(text: string): string {
   return singleLine.length > 24 ? `${singleLine.slice(0, 24)}…` : singleLine;
 }
 
-export interface WorkbenchStoreDeps {
-  bridge?: TavernHelperBridge;
-  storageFactory?: (mode: StorageMode) => WorkbenchStorageProvider;
-}
-
 export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
-  const bridge = deps.bridge ?? defaultTavernHelperBridge;
+  const channel = deps.channel ?? defaultChatCompletionChannel;
+  const presetSync = deps.presetSync ?? new HostPresetSync();
+  const transferService = deps.transferService ?? defaultAssetTransferService;
   const storageFactory = deps.storageFactory ?? createStorageProvider;
+  const storagePrefDeps = deps.storagePreferenceDeps;
+  const generationRunner = new GenerationRunner(channel);
 
   const hostSettings = getHostWorkbenchSettings();
-  let storage: WorkbenchStorageProvider = storageFactory(hostSettings.storageMode);
+  const initialStorageMode = readLocalStorageMode(storagePrefDeps);
+
+  const storageMode = ref<StorageMode>(initialStorageMode);
+  const layoutMode = ref<WorkbenchLayoutMode>(hostSettings.layoutMode);
+
+  let storage: WorkbenchStorageProvider = storageFactory(initialStorageMode);
+  let persistenceQueue = new PersistenceQueue(storage);
+  let threadRepo = new ThreadRepository(storage);
 
   const isLoading = ref(true);
-  const loadError = ref<string | null>(null);
-  const saveStatus = ref<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const coreReadError = ref<string | null>(null);
+  const threadReadError = ref<string | null>(null);
+  const threadActionError = ref<string | null>(null);
+
+  const saveStatus = ref<SaveQueueStatus>('idle');
   const lastSaveError = ref<string | null>(null);
 
-  const layoutMode = ref<WorkbenchLayoutMode>(hostSettings.layoutMode);
-  const tavernHelperAvailable = ref<boolean>(bridge.isAvailable());
+  const generationAvailable = ref<boolean>(false);
+  const generationUnavailableReason = ref<string | null>(null);
+  const presetReaderAvailable = ref<boolean>(presetSync.isPresetReaderAvailable());
   const availablePresets = ref<string[]>([]);
   const loadedPresetName = ref<string>('');
   const presetSnapshot = ref<PresetSnapshot | null>(null);
+  const missingNamedPreset = ref<string | null>(null);
 
-  const config = reactive<WorkbenchConfigDocument>(createDefaultConfig(hostSettings.storageMode));
+  const config = reactive<WorkbenchConfigDocument>(createDefaultConfig(initialStorageMode));
   const threadsIndex = reactive<ThreadsIndexDocument>({
     schemaVersion: 1,
     activeThreadId: null,
@@ -119,14 +150,22 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   const draftInput = ref('');
 
   const isGenerating = ref(false);
-  const activeGenerationId = ref<string | null>(null);
-  let stopRequestedForId: string | null = null;
+  const generatingThreadId = ref<string | null>(null);
 
-  let configSaveTimer: ReturnType<typeof setTimeout> | null = null;
-  let threadSaveTimer: ReturnType<typeof setTimeout> | null = null;
-  let dirtyConfig = false;
-  let dirtyThread = false;
   let disposed = false;
+  let initPromise: Promise<void> | null = null;
+
+  let unsubscribeQueue = persistenceQueue.subscribe((snap) => {
+    saveStatus.value = snap.status;
+    lastSaveError.value = snap.lastError;
+  });
+
+  const unsubscribeRunner = generationRunner.subscribe((state) => {
+    isGenerating.value = state.isRunning;
+    generatingThreadId.value = state.boundThreadId;
+  });
+
+  const isCoreReadOnly = computed(() => coreReadError.value !== null);
 
   const resolvedPresetName = computed<string>(() => {
     if (config.presetSourceMode === 'named' && config.selectedNamedPreset.trim()) {
@@ -187,10 +226,14 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     }),
   );
 
+  function canMutate(): boolean {
+    return !disposed && coreReadError.value === null;
+  }
+
   function snapshotConfig(): WorkbenchConfigDocument {
     return {
       schemaVersion: 1,
-      storageMode: config.storageMode,
+      storageMode: storageMode.value,
       presetSourceMode: config.presetSourceMode,
       selectedNamedPreset: config.selectedNamedPreset,
       presetProfiles: Object.fromEntries(
@@ -219,146 +262,96 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     };
   }
 
-  function snapshotActiveThread(): ThreadDocument {
+  function snapshotThread(thread: ThreadDocument): ThreadDocument {
     return {
       schemaVersion: 1,
-      id: activeThread.value.id,
-      title: activeThread.value.title,
-      updatedAt: activeThread.value.updatedAt,
-      messages: activeThread.value.messages.map((msg) => ({ ...msg })),
+      id: thread.id,
+      title: thread.title,
+      updatedAt: thread.updatedAt,
+      messages: thread.messages.map((msg) => ({ ...msg })),
     };
   }
 
-  function syncActiveThreadSummary(): void {
-    const current = activeThread.value;
+  function upsertSummaryInIndex(indexDoc: ThreadsIndexDocument, thread: ThreadDocument): ThreadsIndexDocument {
     const summary: ThreadSummary = {
-      id: current.id,
-      title: current.title,
-      updatedAt: current.updatedAt,
-      messageCount: current.messages.length,
+      id: thread.id,
+      title: thread.title,
+      updatedAt: thread.updatedAt,
+      messageCount: thread.messages.length,
     };
 
-    const existingIdx = threadsIndex.threads.findIndex((t) => t.id === current.id);
-    if (existingIdx >= 0) {
-      threadsIndex.threads.splice(existingIdx, 1, summary);
-    } else {
-      threadsIndex.threads.unshift(summary);
-    }
+    const nextList = indexDoc.threads
+      .filter((t) => t.id !== thread.id)
+      .map((t) => ({ ...t }));
+    nextList.unshift(summary);
+    nextList.sort((a, b) => b.updatedAt - a.updatedAt);
 
-    threadsIndex.threads.sort((a, b) => b.updatedAt - a.updatedAt);
-    threadsIndex.activeThreadId = current.id;
+    return {
+      schemaVersion: 1,
+      activeThreadId: indexDoc.activeThreadId,
+      threads: nextList,
+    };
   }
 
-  async function persistConfigNow(): Promise<void> {
-    if (configSaveTimer !== null) {
-      clearTimeout(configSaveTimer);
-      configSaveTimer = null;
-    }
-    dirtyConfig = false;
-    saveStatus.value = 'saving';
-    lastSaveError.value = null;
-
-    try {
-      await storage.saveJson(CONFIG_FILE_NAME, snapshotConfig());
-      saveStatus.value = 'saved';
-    } catch (err) {
-      saveStatus.value = 'error';
-      lastSaveError.value = err instanceof Error ? err.message : String(err);
-    }
+  function syncActiveThreadSummaryInMemory(): void {
+    const updated = upsertSummaryInIndex(
+      {
+        schemaVersion: 1,
+        activeThreadId: activeThread.value.id,
+        threads: threadsIndex.threads,
+      },
+      activeThread.value,
+    );
+    threadsIndex.threads = updated.threads;
+    threadsIndex.activeThreadId = updated.activeThreadId;
   }
 
-  async function persistThreadNow(): Promise<void> {
-    if (threadSaveTimer !== null) {
-      clearTimeout(threadSaveTimer);
-      threadSaveTimer = null;
-    }
-    dirtyThread = false;
-    syncActiveThreadSummary();
-    saveStatus.value = 'saving';
-    lastSaveError.value = null;
-
-    try {
-      const threadSnap = snapshotActiveThread();
-      await storage.saveJson(getThreadFileName(threadSnap.id), threadSnap);
-      await storage.saveJson(THREADS_INDEX_FILE_NAME, snapshotThreadsIndex());
-      saveStatus.value = 'saved';
-    } catch (err) {
-      saveStatus.value = 'error';
-      lastSaveError.value = err instanceof Error ? err.message : String(err);
-    }
+  function enqueueConfigSave(immediate = false): Promise<void> {
+    if (!canMutate()) return Promise.resolve();
+    return persistenceQueue.enqueue(CONFIG_FILE_NAME, snapshotConfig(), { immediate });
   }
 
-  function scheduleConfigSave(): void {
-    if (disposed) return;
-    dirtyConfig = true;
-    if (configSaveTimer !== null) {
-      clearTimeout(configSaveTimer);
-    }
-    configSaveTimer = setTimeout(() => {
-      configSaveTimer = null;
-      void persistConfigNow();
-    }, 350);
+  function enqueueActiveThreadSave(immediate = false): Promise<void> {
+    if (!canMutate() || threadReadError.value !== null) return Promise.resolve();
+    syncActiveThreadSummaryInMemory();
+    const threadSnap = snapshotThread(activeThread.value);
+    const indexSnap = snapshotThreadsIndex();
+    return Promise.all([
+      persistenceQueue.enqueue(getThreadFileName(threadSnap.id), threadSnap, { immediate }),
+      persistenceQueue.enqueue(THREADS_INDEX_FILE_NAME, indexSnap, { immediate }),
+    ]).then(() => undefined);
   }
 
-  function scheduleThreadSave(): void {
-    if (disposed) return;
-    dirtyThread = true;
-    syncActiveThreadSummary();
-    if (threadSaveTimer !== null) {
-      clearTimeout(threadSaveTimer);
-    }
-    threadSaveTimer = setTimeout(() => {
-      threadSaveTimer = null;
-      void persistThreadNow();
-    }, 350);
-  }
-
-  async function flushSaves(): Promise<void> {
-    const tasks: Promise<void>[] = [];
-    if (dirtyConfig || configSaveTimer !== null) {
-      tasks.push(persistConfigNow());
-    }
-    if (dirtyThread || threadSaveTimer !== null) {
-      tasks.push(persistThreadNow());
-    }
-    await Promise.all(tasks);
+  function refreshGenerationCapability(): void {
+    const cap = channel.checkCapability();
+    generationAvailable.value = cap.available;
+    generationUnavailableReason.value = cap.reason;
   }
 
   function refreshHostPresets(): void {
-    tavernHelperAvailable.value = bridge.isAvailable();
-    if (!tavernHelperAvailable.value) {
-      availablePresets.value = [];
-      loadedPresetName.value = '';
-      presetSnapshot.value = null;
-      return;
-    }
+    refreshGenerationCapability();
 
-    availablePresets.value = bridge.getPresetNames();
-    loadedPresetName.value = bridge.getLoadedPresetName();
-
-    if (
-      config.presetSourceMode === 'named' &&
-      !config.selectedNamedPreset &&
-      availablePresets.value.length > 0
-    ) {
-      config.selectedNamedPreset = loadedPresetName.value || availablePresets.value[0];
-    }
-
-    presetSnapshot.value = bridge.getReadOnlyPresetSnapshot(
+    const result = presetSync.refreshSnapshot(
       config.presetSourceMode,
       config.selectedNamedPreset,
     );
+
+    presetReaderAvailable.value = result.helperAvailable;
+    availablePresets.value = result.availablePresets;
+    loadedPresetName.value = result.loadedPresetName;
+    presetSnapshot.value = result.snapshot;
+    missingNamedPreset.value = result.missingNamedPreset;
   }
 
   function applyConfigDocument(loaded: WorkbenchConfigDocument | null): void {
-    const fallback = createDefaultConfig(storage.mode);
+    const fallback = createDefaultConfig(storageMode.value);
     if (!loaded) {
       Object.assign(config, fallback);
       return;
     }
 
     config.schemaVersion = 1;
-    config.storageMode = storage.mode;
+    config.storageMode = storageMode.value;
     config.presetSourceMode = loaded.presetSourceMode === 'named' ? 'named' : 'in_use';
     config.selectedNamedPreset = typeof loaded.selectedNamedPreset === 'string'
       ? loaded.selectedNamedPreset
@@ -379,57 +372,102 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       : [];
   }
 
-  async function initialize(): Promise<void> {
-    isLoading.value = true;
-    loadError.value = null;
+  async function loadThreadIntoView(threadId: string): Promise<void> {
+    threadReadError.value = null;
+    threadActionError.value = null;
 
     try {
-      const loadedConfig = await storage.loadJson<WorkbenchConfigDocument>(CONFIG_FILE_NAME);
+      const loaded = await threadRepo.loadThread(threadId);
+      if (disposed) return;
+
+      if (loaded.status === 'ok') {
+        activeThread.value = loaded.thread;
+        threadsIndex.activeThreadId = loaded.thread.id;
+        return;
+      }
+
+      // 404 for an indexed thread: isolate to thread-level error without overwriting anything.
+      threadReadError.value = `目标对话文件缺失（${threadId}），请选择其他对话或新建对话。`;
+    } catch (err) {
+      if (disposed) return;
+      threadReadError.value = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function loadFromCurrentStorage(): Promise<void> {
+    isLoading.value = true;
+    coreReadError.value = null;
+    threadReadError.value = null;
+    threadActionError.value = null;
+
+    try {
+      const loadedConfig = await threadRepo.loadConfig();
+      if (disposed) return;
+
+      const loadedIndex = await threadRepo.loadThreadsIndex();
+      if (disposed) return;
+
       applyConfigDocument(loadedConfig);
 
-      const loadedIndex = await storage.loadJson<ThreadsIndexDocument>(THREADS_INDEX_FILE_NAME);
-      if (loadedIndex && Array.isArray(loadedIndex.threads) && loadedIndex.threads.length > 0) {
+      if (loadedIndex && loadedIndex.threads.length > 0) {
         threadsIndex.threads = loadedIndex.threads.map((t) => ({ ...t }));
-        threadsIndex.activeThreadId = loadedIndex.activeThreadId ?? loadedIndex.threads[0].id;
+        const targetId = loadedIndex.activeThreadId ?? loadedIndex.threads[0].id;
+        threadsIndex.activeThreadId = targetId;
 
-        const targetId = threadsIndex.activeThreadId;
-        const loadedThread = targetId
-          ? await storage.loadJson<ThreadDocument>(getThreadFileName(targetId))
-          : null;
-
-        if (loadedThread && Array.isArray(loadedThread.messages)) {
-          activeThread.value = {
-            schemaVersion: 1,
-            id: loadedThread.id,
-            title: loadedThread.title || '写卡对话',
-            updatedAt: loadedThread.updatedAt || Date.now(),
-            messages: loadedThread.messages.map((m) => ({
-              ...m,
-              status: m.status === 'streaming' ? 'stopped' : m.status,
-            })),
-          };
-        } else {
-          const fresh = createDefaultThread();
-          activeThread.value = fresh;
-          syncActiveThreadSummary();
+        if (targetId) {
+          await loadThreadIntoView(targetId);
+          if (disposed) return;
         }
       } else {
         const fresh = createDefaultThread();
         activeThread.value = fresh;
         threadsIndex.threads = [];
-        syncActiveThreadSummary();
+        syncActiveThreadSummaryInMemory();
       }
     } catch (err) {
-      loadError.value = err instanceof Error ? err.message : String(err);
-      applyConfigDocument(null);
-      const fresh = createDefaultThread();
-      activeThread.value = fresh;
-      threadsIndex.threads = [];
-      syncActiveThreadSummary();
+      if (disposed) return;
+      // Core config or index read error: enter read-only error mode, zero default overwrite, zero writes.
+      coreReadError.value = err instanceof Error ? err.message : String(err);
     } finally {
-      refreshHostPresets();
-      isLoading.value = false;
+      if (!disposed) {
+        refreshHostPresets();
+        presetSync.subscribe(() => {
+          if (!disposed) {
+            refreshHostPresets();
+          }
+        });
+        isLoading.value = false;
+      }
     }
+  }
+
+  async function initialize(): Promise<void> {
+    if (disposed) return;
+    if (initPromise) {
+      return initPromise;
+    }
+
+    initPromise = loadFromCurrentStorage().finally(() => {
+      initPromise = null;
+    });
+
+    return initPromise;
+  }
+
+  async function retryCoreLoad(): Promise<void> {
+    if (disposed) return;
+    await initialize();
+  }
+
+  async function retryActiveThreadLoad(): Promise<void> {
+    if (!canMutate()) return;
+    const targetId = threadsIndex.activeThreadId ?? activeThread.value.id;
+    if (!targetId) return;
+    await loadThreadIntoView(targetId);
+  }
+
+  async function flushSaves() {
+    return persistenceQueue.flushAll();
   }
 
   function setLayoutMode(mode: WorkbenchLayoutMode): void {
@@ -438,18 +476,20 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function setPresetSourceMode(mode: PresetSourceMode): void {
+    if (!canMutate()) return;
     config.presetSourceMode = mode;
     if (mode === 'named' && !config.selectedNamedPreset) {
       config.selectedNamedPreset = loadedPresetName.value || availablePresets.value[0] || '';
     }
     refreshHostPresets();
-    scheduleConfigSave();
+    void enqueueConfigSave();
   }
 
   function setSelectedNamedPreset(name: string): void {
+    if (!canMutate()) return;
     config.selectedNamedPreset = name;
     refreshHostPresets();
-    scheduleConfigSave();
+    void enqueueConfigSave();
   }
 
   function ensureActiveLensProfile(): PresetLensProfile | null {
@@ -466,6 +506,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function togglePresetPrompt(promptId: string): void {
+    if (!canMutate()) return;
     const profile = ensureActiveLensProfile();
     if (!profile) return;
 
@@ -478,36 +519,40 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     profile.selectedPromptIds = Array.from(current);
     profile.updatedAt = Date.now();
-    scheduleConfigSave();
+    void enqueueConfigSave();
   }
 
   function selectEnabledPresetPrompts(): void {
+    if (!canMutate()) return;
     const profile = ensureActiveLensProfile();
     if (!profile) return;
     profile.selectedPromptIds = getEnabledNonPlaceholderPromptIds(presetSnapshot.value);
     profile.updatedAt = Date.now();
-    scheduleConfigSave();
+    void enqueueConfigSave();
   }
 
   function clearSelectedPresetPrompts(): void {
+    if (!canMutate()) return;
     const profile = ensureActiveLensProfile();
     if (!profile) return;
     profile.selectedPromptIds = [];
     profile.updatedAt = Date.now();
-    scheduleConfigSave();
+    void enqueueConfigSave();
   }
 
   // --- Prompt Packs CRUD ---
 
   function togglePackEnabled(packId: string): void {
+    if (!canMutate()) return;
     const pack = config.promptPacks.find((p) => p.id === packId);
     if (!pack) return;
     pack.enabled = !pack.enabled;
     pack.updatedAt = Date.now();
-    scheduleConfigSave();
+    void enqueueConfigSave();
   }
 
-  function createPromptPack(partial?: Partial<PromptPack>): PromptPack {
+  function createPromptPack(partial?: Partial<PromptPack>): PromptPack | null {
+    if (!canMutate()) return null;
     const maxOrder = config.promptPacks.reduce((max, p) => Math.max(max, p.order), 0);
     const pack: PromptPack = {
       id: createId('pack'),
@@ -524,11 +569,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       updatedAt: Date.now(),
     };
     config.promptPacks.push(pack);
-    scheduleConfigSave();
+    void enqueueConfigSave();
     return pack;
   }
 
   function savePromptPack(updated: PromptPack): void {
+    if (!canMutate()) return;
     const idx = config.promptPacks.findIndex((p) => p.id === updated.id);
     const cloned: PromptPack = {
       ...updated,
@@ -549,10 +595,11 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     } else {
       config.promptPacks.push(cloned);
     }
-    scheduleConfigSave();
+    void enqueueConfigSave();
   }
 
   function resetBuiltinPack(packId: string): boolean {
+    if (!canMutate()) return false;
     const template = getBuiltinPromptPackById(packId);
     if (!template) return false;
     const idx = config.promptPacks.findIndex((p) => p.id === packId);
@@ -561,11 +608,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     } else {
       config.promptPacks.push(template);
     }
-    scheduleConfigSave();
+    void enqueueConfigSave();
     return true;
   }
 
   function duplicatePromptPack(packId: string): PromptPack | null {
+    if (!canMutate()) return null;
     const source = config.promptPacks.find((p) => p.id === packId);
     if (!source) return null;
     return createPromptPack({
@@ -577,13 +625,15 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function deletePromptPack(packId: string): void {
+    if (!canMutate()) return;
     const idx = config.promptPacks.findIndex((p) => p.id === packId);
     if (idx < 0) return;
     config.promptPacks.splice(idx, 1);
-    scheduleConfigSave();
+    void enqueueConfigSave();
   }
 
   function movePromptPackOrder(packId: string, direction: 'up' | 'down'): void {
+    if (!canMutate()) return;
     const sorted = [...config.promptPacks].sort((a, b) => a.order - b.order);
     const idx = sorted.findIndex((p) => p.id === packId);
     if (idx < 0) return;
@@ -600,7 +650,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     }
     current.updatedAt = Date.now();
     neighbor.updatedAt = Date.now();
-    scheduleConfigSave();
+    void enqueueConfigSave();
   }
 
   function exportSinglePack(packId: string): string | null {
@@ -616,6 +666,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   function importPromptPacksFromJson(
     jsonText: string,
   ): { ok: true; importedCount: number } | { ok: false; errors: string[] } {
+    if (!canMutate()) {
+      return { ok: false, errors: ['工作台处于只读错误态，禁止导入修改。'] };
+    }
     const parsed = parseImportedPromptPacksJson(jsonText);
     if (!parsed.ok) {
       return parsed;
@@ -637,53 +690,81 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       config.promptPacks.push(normalizedPack);
     }
 
-    scheduleConfigSave();
+    void enqueueConfigSave();
     return { ok: true, importedCount: parsed.packs.length };
   }
 
-  // --- Threads & Streaming Chat ---
+  // --- Threads & Bound Generation ---
+
+  function createBoundTargetForActiveThread(): BoundGenerationTarget {
+    const boundStorage = storage;
+    const boundQueue = persistenceQueue;
+    const boundThread = activeThread.value;
+    let boundIndexCache = snapshotThreadsIndex();
+
+    return {
+      thread: boundThread,
+      storage: boundStorage,
+      persistenceQueue: boundQueue,
+      buildBoundIndexSnapshot(settledThread: ThreadDocument): ThreadsIndexDocument {
+        // Update originating storage's index summary without altering activeThreadId if view moved on.
+        const baseIndex = boundStorage === storage ? snapshotThreadsIndex() : boundIndexCache;
+        const updated = upsertSummaryInIndex(baseIndex, settledThread);
+        boundIndexCache = updated;
+        if (boundStorage === storage) {
+          threadsIndex.threads = updated.threads.map((t) => ({ ...t }));
+        }
+        return updated;
+      },
+    };
+  }
 
   async function createThread(title = '新写卡对话'): Promise<void> {
-    if (isGenerating.value) {
-      await stopActiveGeneration();
-    }
-    await flushSaves();
+    if (!canMutate()) return;
+    await generationRunner.stopAndWait();
+    await persistenceQueue.flushAll();
+
+    threadReadError.value = null;
+    threadActionError.value = null;
 
     const fresh = createDefaultThread();
     fresh.title = title.trim() || '新写卡对话';
     activeThread.value = fresh;
     draftInput.value = '';
-    syncActiveThreadSummary();
-    await persistThreadNow();
+    await enqueueActiveThreadSave(true);
   }
 
   async function selectThread(threadId: string): Promise<void> {
-    if (threadId === activeThread.value.id) return;
-    if (isGenerating.value) {
-      await stopActiveGeneration();
-    }
-    await flushSaves();
+    if (!canMutate()) return;
+    if (threadId === activeThread.value.id && threadReadError.value === null) return;
 
-    const loaded = await storage.loadJson<ThreadDocument>(getThreadFileName(threadId));
-    if (loaded && Array.isArray(loaded.messages)) {
-      activeThread.value = {
-        schemaVersion: 1,
-        id: loaded.id,
-        title: loaded.title || '写卡对话',
-        updatedAt: loaded.updatedAt || Date.now(),
-        messages: loaded.messages.map((m) => ({
-          ...m,
-          status: m.status === 'streaming' ? 'stopped' : m.status,
-        })),
-      };
-      threadsIndex.activeThreadId = loaded.id;
-      await storage.saveJson(THREADS_INDEX_FILE_NAME, snapshotThreadsIndex());
-    } else {
-      notifyHost('warning', '目标对话文件不存在，已保留当前对话。');
+    await generationRunner.stopAndWait();
+    await persistenceQueue.flushAll();
+
+    threadActionError.value = null;
+
+    try {
+      const loaded = await threadRepo.loadThread(threadId);
+      if (disposed) return;
+
+      if (loaded.status === 'missing') {
+        threadActionError.value = `无法切换：对话文件不存在（${threadId}），已保留当前对话。`;
+        return;
+      }
+
+      threadReadError.value = null;
+      activeThread.value = loaded.thread;
+      threadsIndex.activeThreadId = loaded.thread.id;
+      await persistenceQueue.enqueue(THREADS_INDEX_FILE_NAME, snapshotThreadsIndex(), { immediate: true });
+    } catch (err) {
+      if (disposed) return;
+      const reason = err instanceof Error ? err.message : String(err);
+      threadActionError.value = `切换对话失败（${reason}），已保留当前对话。`;
     }
   }
 
   function renameThread(threadId: string, newTitle: string): void {
+    if (!canMutate()) return;
     const trimmed = newTitle.trim();
     if (!trimmed) return;
     if (activeThread.value.id === threadId) {
@@ -695,132 +776,94 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       summary.title = trimmed;
       summary.updatedAt = Date.now();
     }
-    scheduleThreadSave();
+    void enqueueActiveThreadSave();
   }
 
   async function deleteThread(threadId: string): Promise<void> {
-    if (isGenerating.value && activeThread.value.id === threadId) {
-      await stopActiveGeneration();
+    if (!canMutate()) return;
+    if (generatingThreadId.value === threadId) {
+      await generationRunner.stopAndWait();
     }
-    await flushSaves();
+    await persistenceQueue.flushAll();
 
+    threadActionError.value = null;
     try {
-      await storage.deleteFile(getThreadFileName(threadId));
-    } catch {
-      // Ignore deletion errors for unsaved threads.
+      await threadRepo.deleteThreadFile(threadId);
+      persistenceQueue.clearKey(getThreadFileName(threadId));
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      threadActionError.value = `删除对话文件失败：${reason}`;
+      return;
     }
 
     threadsIndex.threads = threadsIndex.threads.filter((t) => t.id !== threadId);
 
-    if (activeThread.value.id === threadId) {
+    if (activeThread.value.id === threadId || threadsIndex.activeThreadId === threadId) {
+      threadReadError.value = null;
       if (threadsIndex.threads.length > 0) {
         const nextId = threadsIndex.threads[0].id;
-        const loaded = await storage.loadJson<ThreadDocument>(getThreadFileName(nextId));
-        if (loaded) {
-          activeThread.value = loaded;
-          threadsIndex.activeThreadId = loaded.id;
-        } else {
-          activeThread.value = createDefaultThread();
-          syncActiveThreadSummary();
-        }
+        threadsIndex.activeThreadId = nextId;
+        await persistenceQueue.enqueue(THREADS_INDEX_FILE_NAME, snapshotThreadsIndex(), { immediate: true });
+        await loadThreadIntoView(nextId);
       } else {
-        activeThread.value = createDefaultThread();
-        syncActiveThreadSummary();
+        const fresh = createDefaultThread();
+        activeThread.value = fresh;
+        await enqueueActiveThreadSave(true);
       }
+    } else {
+      await persistenceQueue.enqueue(THREADS_INDEX_FILE_NAME, snapshotThreadsIndex(), { immediate: true });
     }
-
-    await persistThreadNow();
   }
 
-  async function runGeneration(
-    historyForPrompt: WorkbenchMessage[],
-    currentUserInput: string,
-    assistantMsg: WorkbenchMessage,
-  ): Promise<void> {
-    tavernHelperAvailable.value = bridge.isAvailable();
-    if (!tavernHelperAvailable.value) {
-      assistantMsg.status = 'error';
-      assistantMsg.errorMessage = '未检测到 TavernHelper (JS-Slash-Runner)，无法发起流式生成。';
-      scheduleThreadSave();
+  function checkPreSendGuards(): string | null {
+    if (!canMutate()) {
+      return '工作台处于只读错误态，请先重试加载配置。';
+    }
+    if (threadReadError.value !== null) {
+      return '当前对话加载失败，请先重试加载、切换对话或新建对话。';
+    }
+    if (generationRunner.isRunning()) {
+      return '已有生成任务正在进行中。';
+    }
+
+    // Refresh host capability & read-only preset snapshot fresh before every assembly.
+    refreshHostPresets();
+
+    if (!generationAvailable.value) {
+      return generationUnavailableReason.value ?? '当前连接不支持 Chat Completion 生成。';
+    }
+
+    if (config.presetSourceMode === 'named' && missingNamedPreset.value) {
+      return `指定的预设「${missingNamedPreset.value}」不存在，无法组装提示词。请重新选择预设或切换为跟随当前预设。`;
+    }
+
+    return null;
+  }
+
+  async function sendUserMessage(rawText?: string): Promise<void> {
+    const text = (rawText !== undefined ? rawText : draftInput.value).trim();
+    if (!text) return;
+
+    threadActionError.value = null;
+    const guardError = checkPreSendGuards();
+    if (guardError) {
+      threadActionError.value = guardError;
       return;
     }
 
+    const historyBeforeTurn = activeThread.value.messages.map((m) => ({ ...m }));
     const assembled = assembleOrderedPrompts({
       presetSnapshot: presetSnapshot.value,
       lensProfile: activeLensProfile.value,
       promptPacks: config.promptPacks,
-      threadHistory: historyForPrompt,
-      currentUserInput,
+      threadHistory: historyBeforeTurn,
+      currentUserInput: text,
     });
 
     if (assembled.orderedPrompts.length === 0) {
-      assistantMsg.status = 'error';
-      assistantMsg.errorMessage = '组装后的提示词为空，请先输入内容或启用提示词积木。';
-      scheduleThreadSave();
+      threadActionError.value = '组装后的提示词为空，请先输入内容或启用提示词积木。';
       return;
     }
-
-    isGenerating.value = true;
-    stopRequestedForId = null;
-
-    let trackedGenerationId = '';
-
-    try {
-      const outcome = await bridge.generateWithStreaming({
-        presetMode: config.presetSourceMode,
-        presetName: config.selectedNamedPreset,
-        orderedPrompts: assembled.orderedPrompts,
-        onStarted: (generationId) => {
-          trackedGenerationId = generationId;
-          activeGenerationId.value = generationId;
-        },
-        onStreamFullText: (fullText) => {
-          assistantMsg.content = fullText;
-        },
-      });
-
-      const wasStopped = stopRequestedForId !== null && stopRequestedForId === outcome.generationId;
-      if (outcome.result.content) {
-        assistantMsg.content = outcome.result.content;
-      }
-      if (outcome.result.reasoning) {
-        assistantMsg.reasoning = outcome.result.reasoning;
-      }
-      assistantMsg.status = wasStopped ? 'stopped' : 'done';
-      assistantMsg.errorMessage = undefined;
-    } catch (err) {
-      const wasStopped = stopRequestedForId !== null && stopRequestedForId === trackedGenerationId;
-      if (wasStopped) {
-        assistantMsg.status = 'stopped';
-        assistantMsg.errorMessage = undefined;
-      } else {
-        assistantMsg.status = 'error';
-        assistantMsg.errorMessage = err instanceof Error ? err.message : String(err);
-      }
-    } finally {
-      isGenerating.value = false;
-      activeGenerationId.value = null;
-      stopRequestedForId = null;
-      activeThread.value.updatedAt = Date.now();
-      syncActiveThreadSummary();
-      await persistThreadNow();
-    }
-  }
-
-  async function sendUserMessage(rawText?: string): Promise<void> {
-    if (isGenerating.value) return;
-    const text = (rawText !== undefined ? rawText : draftInput.value).trim();
-    if (!text) return;
-
-    const historyBeforeTurn = activeThread.value.messages.map((m) => ({ ...m }));
-
-    const userMsg: WorkbenchMessage = {
-      id: createId('msg'),
-      role: 'user',
-      content: text,
-      createdAt: Date.now(),
-      status: 'done',
-    };
 
     if (
       activeThread.value.messages.length === 0 &&
@@ -829,7 +872,15 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       activeThread.value.title = deriveThreadTitle(text);
     }
 
-    const assistantMsg = reactive<WorkbenchMessage>({
+    const userMessage: WorkbenchMessage = {
+      id: createId('msg'),
+      role: 'user',
+      content: text,
+      createdAt: Date.now(),
+      status: 'done',
+    };
+
+    const assistantMessage = reactive<WorkbenchMessage>({
       id: createId('msg'),
       role: 'assistant',
       content: '',
@@ -838,27 +889,33 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       status: 'streaming',
     });
 
-    activeThread.value.messages.push(userMsg, assistantMsg);
-    activeThread.value.updatedAt = Date.now();
     if (rawText === undefined) {
       draftInput.value = '';
     }
-    syncActiveThreadSummary();
 
-    await runGeneration(historyBeforeTurn, text, assistantMsg);
+    const target = createBoundTargetForActiveThread();
+    await generationRunner.startSend({
+      target,
+      userMessage,
+      assistantMessage,
+      orderedPrompts: assembled.orderedPrompts,
+    });
   }
 
   async function regenerateAssistantMessage(messageId: string): Promise<void> {
-    if (isGenerating.value) return;
+    threadActionError.value = null;
+    const guardError = checkPreSendGuards();
+    if (guardError) {
+      threadActionError.value = guardError;
+      return;
+    }
+
     const idx = activeThread.value.messages.findIndex((m) => m.id === messageId);
     if (idx < 0) return;
 
-    const target = activeThread.value.messages[idx];
-    if (target.role !== 'assistant') return;
+    const targetMsg = activeThread.value.messages[idx];
+    if (targetMsg.role !== 'assistant') return;
 
-    // Build prior context cleanly: if immediately preceded by a user message,
-    // pass that user message as `currentUserInput` so `after_history` and `post_user`
-    // packs retain exact slot symmetry with initial send.
     const preceding = idx > 0 ? activeThread.value.messages[idx - 1] : null;
     let historyBeforeTurn: WorkbenchMessage[];
     let currentUserInput = '';
@@ -870,45 +927,61 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       historyBeforeTurn = activeThread.value.messages.slice(0, idx).map((m) => ({ ...m }));
     }
 
-    target.content = '';
-    target.reasoning = '';
-    target.status = 'streaming';
-    target.errorMessage = undefined;
-    target.createdAt = Date.now();
+    const assembled = assembleOrderedPrompts({
+      presetSnapshot: presetSnapshot.value,
+      lensProfile: activeLensProfile.value,
+      promptPacks: config.promptPacks,
+      threadHistory: historyBeforeTurn,
+      currentUserInput,
+    });
 
-    await runGeneration(historyBeforeTurn, currentUserInput, target);
+    if (assembled.orderedPrompts.length === 0) {
+      threadActionError.value = '组装后的提示词为空，无法重新生成。';
+      return;
+    }
+
+    const target = createBoundTargetForActiveThread();
+    await generationRunner.startRegenerate({
+      target,
+      assistantMessage: targetMsg,
+      orderedPrompts: assembled.orderedPrompts,
+    });
   }
 
-  async function stopActiveGeneration(): Promise<void> {
-    const genId = activeGenerationId.value;
-    if (!genId) return;
-    stopRequestedForId = genId;
-    await bridge.stopGeneration(genId);
+  function stopActiveGeneration(): void {
+    generationRunner.stop();
+  }
+
+  async function stopActiveGenerationAndWait(): Promise<void> {
+    await generationRunner.stopAndWait();
   }
 
   function editMessage(messageId: string, newContent: string): void {
+    if (!canMutate() || threadReadError.value !== null) return;
     const msg = activeThread.value.messages.find((m) => m.id === messageId);
     if (!msg) return;
     msg.content = newContent;
     if (msg.status === 'error') {
       msg.status = 'done';
-      msg.errorMessage = undefined;
     }
+    msg.errorMessage = undefined;
     activeThread.value.updatedAt = Date.now();
-    scheduleThreadSave();
+    void enqueueActiveThreadSave();
   }
 
   function deleteMessage(messageId: string): void {
+    if (!canMutate() || threadReadError.value !== null) return;
     const idx = activeThread.value.messages.findIndex((m) => m.id === messageId);
     if (idx < 0) return;
     activeThread.value.messages.splice(idx, 1);
     activeThread.value.updatedAt = Date.now();
-    scheduleThreadSave();
+    void enqueueActiveThreadSave();
   }
 
   // --- Scratchpad ---
 
-  function pinMessageToScratchpad(message: WorkbenchMessage, customTitle?: string): ScratchpadItem {
+  function pinMessageToScratchpad(message: WorkbenchMessage, customTitle?: string): ScratchpadItem | null {
+    if (!canMutate()) return null;
     const fallbackTitle = deriveThreadTitle(message.content);
     const item: ScratchpadItem = {
       id: createId('note'),
@@ -918,11 +991,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       updatedAt: Date.now(),
     };
     config.scratchpad.unshift(item);
-    scheduleConfigSave();
+    void enqueueConfigSave();
     return item;
   }
 
-  function createScratchpadItem(title = '新建草稿', content = ''): ScratchpadItem {
+  function createScratchpadItem(title = '新建草稿', content = ''): ScratchpadItem | null {
+    if (!canMutate()) return null;
     const item: ScratchpadItem = {
       id: createId('note'),
       title: title.trim() || '新建草稿',
@@ -930,7 +1004,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       updatedAt: Date.now(),
     };
     config.scratchpad.unshift(item);
-    scheduleConfigSave();
+    void enqueueConfigSave();
     return item;
   }
 
@@ -938,6 +1012,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     id: string,
     patch: Partial<Pick<ScratchpadItem, 'title' | 'content'>>,
   ): void {
+    if (!canMutate()) return;
     const item = config.scratchpad.find((n) => n.id === id);
     if (!item) return;
     if (typeof patch.title === 'string') {
@@ -947,156 +1022,165 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       item.content = patch.content;
     }
     item.updatedAt = Date.now();
-    scheduleConfigSave();
+    void enqueueConfigSave();
   }
 
   function deleteScratchpadItem(id: string): void {
+    if (!canMutate()) return;
     const idx = config.scratchpad.findIndex((n) => n.id === id);
     if (idx < 0) return;
     config.scratchpad.splice(idx, 1);
-    scheduleConfigSave();
+    void enqueueConfigSave();
   }
 
-  // --- Storage Mode & Full State Backup ---
-
-  async function collectAllThreadsForExport(): Promise<ThreadDocument[]> {
-    await flushSaves();
-    const docs: ThreadDocument[] = [];
-    const seen = new Set<string>();
-
-    docs.push(snapshotActiveThread());
-    seen.add(activeThread.value.id);
-
-    for (const summary of threadsIndex.threads) {
-      if (seen.has(summary.id)) continue;
-      try {
-        const doc = await storage.loadJson<ThreadDocument>(getThreadFileName(summary.id));
-        if (doc) {
-          docs.push(doc);
-          seen.add(summary.id);
-        }
-      } catch {
-        // Skip unreadable archived threads during export.
-      }
-    }
-
-    return docs;
-  }
+  // --- Unified Backup / Merge-Restore / Storage Switch ---
 
   async function exportFullBackupJson(): Promise<string> {
-    const threads = await collectAllThreadsForExport();
-    return exportWorkbenchBackupJson(snapshotConfig(), threads);
+    if (!canMutate()) {
+      throw new Error('工作台处于只读错误态，无法导出完整备份。');
+    }
+    await generationRunner.stopAndWait();
+    const bundle = await transferService.buildExportBundle(
+      storage,
+      persistenceQueue,
+      snapshotConfig(),
+    );
+    return bundle.json;
   }
 
   async function importFullBackupJson(
     jsonText: string,
   ): Promise<{ ok: true; threadCount: number } | { ok: false; errors: string[] }> {
-    const parsed = parseWorkbenchBackupJson(jsonText);
-    if (!parsed.ok) {
-      return parsed;
+    if (!canMutate()) {
+      return { ok: false, errors: ['工作台处于只读错误态，无法执行合并恢复。'] };
     }
 
-    await flushSaves();
-    applyConfigDocument(parsed.config);
-    await persistConfigNow();
-
-    const importedThreads = parsed.threads.length > 0 ? parsed.threads : [createDefaultThread()];
-    threadsIndex.threads = importedThreads.map((t) => ({
-      id: t.id,
-      title: t.title,
-      updatedAt: t.updatedAt,
-      messageCount: t.messages.length,
-    }));
-    threadsIndex.activeThreadId = importedThreads[0].id;
-    activeThread.value = importedThreads[0];
-
-    for (const thread of importedThreads) {
-      await storage.saveJson(getThreadFileName(thread.id), thread);
+    await generationRunner.stopAndWait();
+    const outcome = await transferService.restoreBackupJson(storage, jsonText, persistenceQueue);
+    if (!outcome.ok) {
+      return outcome;
     }
-    await storage.saveJson(THREADS_INDEX_FILE_NAME, snapshotThreadsIndex());
 
-    refreshHostPresets();
-    return { ok: true, threadCount: importedThreads.length };
+    await loadFromCurrentStorage();
+    return { ok: true, threadCount: outcome.merged.threads.length };
   }
 
-  async function switchStorageMode(nextMode: StorageMode, migrateCurrentData = true): Promise<void> {
-    if (nextMode === storage.mode) return;
-    if (isGenerating.value) {
-      await stopActiveGeneration();
+  async function switchStorageMode(nextMode: StorageMode, migrateCurrentData = false): Promise<void> {
+    if (disposed || nextMode === storageMode.value) return;
+
+    await generationRunner.stopAndWait();
+
+    if (coreReadError.value === null) {
+      const flushResult = await persistenceQueue.flushAll();
+      if (!flushResult.ok) {
+        const detail = flushResult.errors.map((e) => `${e.fileName}: ${e.message}`).join('；');
+        throw new Error(`源存储落盘失败，已中止切换：${detail}`);
+      }
+    } else if (migrateCurrentData) {
+      throw new Error('当前源存储处于读取错误状态，无法执行迁移；请取消勾选迁移或先修复源存储。');
     }
 
-    const currentThreads = migrateCurrentData ? await collectAllThreadsForExport() : [];
-    const currentConfig = snapshotConfig();
-    currentConfig.storageMode = nextMode;
+    const candidateStorage = storageFactory(nextMode);
+    try {
+      await transferService.verifyStorageReadable(candidateStorage);
 
-    storage.dispose?.();
-    storage = storageFactory(nextMode);
+      if (migrateCurrentData) {
+        await transferService.migrateStorage(
+          storage,
+          candidateStorage,
+          persistenceQueue,
+          snapshotConfig(),
+        );
+      }
+    } catch (err) {
+      candidateStorage.dispose?.();
+      throw err;
+    }
+
+    // All verification and optional merge-writes succeeded: now commit swap.
+    const previousStorage = storage;
+    const previousQueue = persistenceQueue;
+
+    unsubscribeQueue();
+    previousQueue.close();
+    previousStorage.dispose?.();
+
+    storage = candidateStorage;
+    persistenceQueue = new PersistenceQueue(storage);
+    threadRepo = new ThreadRepository(storage);
+    unsubscribeQueue = persistenceQueue.subscribe((snap) => {
+      saveStatus.value = snap.status;
+      lastSaveError.value = snap.lastError;
+    });
+
+    storageMode.value = nextMode;
     config.storageMode = nextMode;
-    updateHostWorkbenchSettings({ storageMode: nextMode });
+    writeLocalStorageMode(nextMode, storagePrefDeps);
 
-    if (migrateCurrentData) {
-      await storage.saveJson(CONFIG_FILE_NAME, currentConfig);
-      for (const thread of currentThreads) {
-        await storage.saveJson(getThreadFileName(thread.id), thread);
-      }
-      await storage.saveJson(THREADS_INDEX_FILE_NAME, snapshotThreadsIndex());
-      saveStatus.value = 'saved';
-    } else {
-      await initialize();
-    }
+    await loadFromCurrentStorage();
   }
 
+  /**
+   * Closed-loop disposal order (ACTIVE_PHASE_SPEC v2 section 2.2):
+   * 1. Mark disposed synchronously
+   * 2. Wait for in-flight init to exit
+   * 3. Remove host event listeners
+   * 4. Stop active generation and wait for settlement
+   * 5. Flush persistence queue (surface visible error if flush fails)
+   * 6. Close queue and dispose storage (zero subsequent reads/writes)
+   */
   async function dispose(): Promise<void> {
+    if (disposed) return;
     disposed = true;
-    if (isGenerating.value) {
-      await stopActiveGeneration();
-    }
-    if (configSaveTimer !== null) {
-      clearTimeout(configSaveTimer);
-      configSaveTimer = null;
-    }
-    if (threadSaveTimer !== null) {
-      clearTimeout(threadSaveTimer);
-      threadSaveTimer = null;
-    }
-    if (dirtyConfig) {
+
+    if (initPromise) {
       try {
-        await storage.saveJson(CONFIG_FILE_NAME, snapshotConfig());
+        await initPromise;
       } catch {
-        // Best-effort flush on close.
+        // Init failure handled inside loadFromCurrentStorage.
       }
-      dirtyConfig = false;
     }
-    if (dirtyThread) {
-      try {
-        const threadSnap = snapshotActiveThread();
-        await storage.saveJson(getThreadFileName(threadSnap.id), threadSnap);
-        await storage.saveJson(THREADS_INDEX_FILE_NAME, snapshotThreadsIndex());
-      } catch {
-        // Best-effort flush on close.
-      }
-      dirtyThread = false;
+
+    presetSync.dispose();
+    await generationRunner.stopAndWait();
+
+    const flushResult = await persistenceQueue.flushAll();
+    if (!flushResult.ok) {
+      const detail = flushResult.errors.map((e) => `${e.fileName}: ${e.message}`).join('；');
+      notifyHost('error', `关闭工作台时部分保存失败：${detail}`);
     }
+
+    unsubscribeQueue();
+    unsubscribeRunner();
+    generationRunner.clearListeners();
+    persistenceQueue.close();
     storage.dispose?.();
   }
 
   return {
-    // State
+    // View state
     isLoading,
-    loadError,
+    coreReadError,
+    isCoreReadOnly,
+    threadReadError,
+    threadActionError,
     saveStatus,
     lastSaveError,
     layoutMode,
-    tavernHelperAvailable,
+    storageMode,
+    generationAvailable,
+    generationUnavailableReason,
+    presetReaderAvailable,
     availablePresets,
     loadedPresetName,
     presetSnapshot,
+    missingNamedPreset,
     config,
     threadsIndex,
     activeThread,
     draftInput,
     isGenerating,
-    activeGenerationId,
+    generatingThreadId,
 
     // Computed
     resolvedPresetName,
@@ -1110,6 +1194,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     // Actions
     initialize,
+    retryCoreLoad,
+    retryActiveThreadLoad,
     flushSaves,
     dispose,
     setLayoutMode,
@@ -1136,6 +1222,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     sendUserMessage,
     regenerateAssistantMessage,
     stopActiveGeneration,
+    stopActiveGenerationAndWait,
     editMessage,
     deleteMessage,
     pinMessageToScratchpad,

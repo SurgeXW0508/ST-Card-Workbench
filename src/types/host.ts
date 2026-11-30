@@ -1,4 +1,4 @@
-import type { PromptRole, RolePrompt, WorkbenchHostSettings } from './models';
+import type { PromptRole, RolePrompt, StorageMode, WorkbenchHostSettings } from './models';
 
 export type PresetPromptPosition =
   | { type: 'relative' }
@@ -18,36 +18,58 @@ export interface PresetSnapshot {
   prompts: readonly PresetPrompt[];
 }
 
-export interface GenerateRawOptions {
-  generation_id: string;
-  preset_name?: string;
-  ordered_prompts: RolePrompt[];
-  max_chat_history?: number;
-  should_stream?: boolean;
-  should_return_reasoning?: boolean;
-  should_silence?: boolean;
-}
-
-export interface GenerateRawObjectResult {
-  content?: string;
-  reasoning?: string;
-  reasoning_signature?: string;
-}
-
-export type GenerateRawResult = string | GenerateRawObjectResult;
-
-export interface NormalizedGenerateResult {
-  content: string;
-  reasoning: string;
-  reasoningSignature?: string;
-}
-
+/**
+ * Read-only TavernHelper preset inspection contract.
+ * Generation does NOT use TavernHelper; it uses SillyTavern's ChatCompletionService.
+ */
 export interface TavernHelperGlobal {
-  generateRaw?: (options: GenerateRawOptions) => Promise<GenerateRawResult>;
-  stopGenerationById?: (generationId: string) => void | Promise<void>;
   getPresetNames?: () => string[];
   getLoadedPresetName?: () => string;
   getPreset?: (target: string) => { prompts?: PresetPrompt[]; [key: string]: unknown } | null | undefined;
+}
+
+export interface ChatCompletionSettings {
+  stream_openai?: boolean;
+  chat_completion_source?: string;
+  [key: string]: unknown;
+}
+
+export interface ChatCompletionExtractedData {
+  content?: string;
+  reasoning?: string;
+}
+
+export interface ChatCompletionStreamChunk {
+  text?: string;
+  swipes?: string[];
+  state?: {
+    reasoning?: string;
+    [key: string]: unknown;
+  };
+}
+
+export type ChatCompletionStreamFactory = () => AsyncGenerator<ChatCompletionStreamChunk, void, unknown>;
+
+export interface ChatCompletionPayload {
+  stream?: boolean;
+  messages: RolePrompt[];
+  model?: string;
+  include_reasoning?: boolean;
+  [key: string]: unknown;
+}
+
+export interface ChatCompletionServiceApi {
+  TYPE?: string;
+  presetToGeneratePayload: (
+    preset: Record<string, unknown>,
+    overridePreset?: Record<string, unknown>,
+    overridePayload?: Partial<ChatCompletionPayload> & Record<string, unknown>,
+  ) => Promise<ChatCompletionPayload>;
+  sendRequest: (
+    data: ChatCompletionPayload,
+    extractData?: boolean,
+    signal?: AbortSignal | null,
+  ) => Promise<ChatCompletionExtractedData | ChatCompletionStreamFactory>;
 }
 
 export interface SillyTavernEventSource {
@@ -61,13 +83,22 @@ export interface CharacterAttachmentPointer {
   url: string;
 }
 
+export interface LegacyHostWorkbenchSettings extends Partial<WorkbenchHostSettings> {
+  /** Legacy field read-only fallback for users upgrading before localStorage migration */
+  storageMode?: StorageMode;
+}
+
 export interface SillyTavernExtensionSettings {
   character_attachments?: Record<string, CharacterAttachmentPointer[]>;
-  st_card_workbench?: Partial<WorkbenchHostSettings>;
+  st_card_workbench?: LegacyHostWorkbenchSettings;
   [key: string]: unknown;
 }
 
 export interface SillyTavernContext {
+  mainApi?: string;
+  ChatCompletionService?: ChatCompletionServiceApi;
+  chatCompletionSettings?: ChatCompletionSettings;
+  getChatCompletionModel?: (settings?: ChatCompletionSettings | null) => string;
   eventSource?: SillyTavernEventSource;
   eventTypes?: Record<string, string>;
   event_types?: Record<string, string>;

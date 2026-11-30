@@ -179,7 +179,11 @@ function handlePin(): void {
     </div>
 
     <div v-else class="st-cw-msg-content">
-      <div v-if="message.status === 'error' && message.errorMessage" class="st-cw-banner st-cw-banner--danger">
+      <div
+        v-if="message.errorMessage"
+        class="st-cw-banner"
+        :class="message.status === 'error' ? 'st-cw-banner--danger' : 'st-cw-banner--warn'"
+      >
         <span>{{ message.errorMessage }}</span>
       </div>
 

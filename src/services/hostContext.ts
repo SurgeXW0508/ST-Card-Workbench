@@ -1,8 +1,7 @@
-import type { SillyTavernContext, WorkbenchHostSettings } from '@/types';
+import type { SillyTavernContext, StorageMode, WorkbenchHostSettings } from '@/types';
 
 const DEFAULT_HOST_SETTINGS: WorkbenchHostSettings = {
   enabled: true,
-  storageMode: 'server_files',
   layoutMode: 'full',
 };
 
@@ -34,9 +33,20 @@ export function getHostWorkbenchSettings(context?: SillyTavernContext | null): W
   const raw = ctx?.extensionSettings?.st_card_workbench;
   return {
     enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : DEFAULT_HOST_SETTINGS.enabled,
-    storageMode: raw?.storageMode === 'indexeddb' ? 'indexeddb' : 'server_files',
     layoutMode: raw?.layoutMode === 'docked' ? 'docked' : 'full',
   };
+}
+
+/**
+ * Read-only legacy fallback for storageMode previously written to extensionSettings.
+ */
+export function getLegacyHostStorageMode(context?: SillyTavernContext | null): StorageMode | null {
+  const ctx = context ?? getHostContext();
+  const raw = ctx?.extensionSettings?.st_card_workbench?.storageMode;
+  if (raw === 'server_files' || raw === 'indexeddb') {
+    return raw;
+  }
+  return null;
 }
 
 export function updateHostWorkbenchSettings(
@@ -47,16 +57,19 @@ export function updateHostWorkbenchSettings(
   const current = getHostWorkbenchSettings(ctx);
   const next: WorkbenchHostSettings = {
     enabled: typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled,
-    storageMode: patch.storageMode === 'indexeddb' || patch.storageMode === 'server_files'
-      ? patch.storageMode
-      : current.storageMode,
     layoutMode: patch.layoutMode === 'docked' || patch.layoutMode === 'full'
       ? patch.layoutMode
       : current.layoutMode,
   };
 
   if (ctx?.extensionSettings) {
-    ctx.extensionSettings.st_card_workbench = { ...next };
+    // Preserve any legacy fields read-only without rewriting storageMode here.
+    const prev = ctx.extensionSettings.st_card_workbench ?? {};
+    ctx.extensionSettings.st_card_workbench = {
+      ...prev,
+      enabled: next.enabled,
+      layoutMode: next.layoutMode,
+    };
     ctx.saveSettingsDebounced?.();
   }
 

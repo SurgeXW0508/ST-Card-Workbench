@@ -41,7 +41,13 @@ function handleNamedPresetChange(event: Event): void {
     <div class="st-cw-panel-toolbar">
       <div class="st-cw-banner st-cw-banner--info">
         <span>
-          <strong>只读预设滤镜</strong>：仅在内存中按当前预设名（<code>{{ store.resolvedPresetName.value || '未解析' }}</code>）筛选条目，绝不修改 SillyTavern 磁盘预设文件。
+          <strong>只读预设滤镜</strong>：预设来源只决定复用哪些提示词条目，实际模型与采样参数跟随酒馆当前连接；绝不修改 SillyTavern 磁盘预设文件。
+        </span>
+      </div>
+
+      <div v-if="store.missingNamedPreset.value" class="st-cw-banner st-cw-banner--warn">
+        <span>
+          指定的预设「{{ store.missingNamedPreset.value }}」不存在或已被移除，当前已清空旧快照。请重新选择预设或切换为“跟随酒馆当前预设”。
         </span>
       </div>
 
@@ -67,6 +73,12 @@ function handleNamedPresetChange(event: Event): void {
             :value="store.config.selectedNamedPreset"
             @change="handleNamedPresetChange"
           >
+            <option
+              v-if="store.missingNamedPreset.value"
+              :value="store.missingNamedPreset.value"
+            >
+              {{ store.missingNamedPreset.value }}（不存在）
+            </option>
             <option
               v-for="name in store.availablePresets.value"
               :key="name"
@@ -130,11 +142,13 @@ function handleNamedPresetChange(event: Event): void {
 
     <div class="st-cw-panel-scroll">
       <div
-        v-if="!store.tavernHelperAvailable.value"
+        v-if="!store.presetReaderAvailable.value"
         class="st-cw-empty-state"
       >
-        <h3>需要启用酒馆助手以读取预设</h3>
-        <p>检测到当前环境未就绪 <code>window.TavernHelper</code>，请启用 JS-Slash-Runner 后点击“刷新”。</p>
+        <h3>预设条目读取不可用（不影响基础对话）</h3>
+        <p>
+          当前环境未检测到 <code>window.TavernHelper</code> 只读预设接口。您仍可正常使用写卡对话与提示词积木；启用 JS-Slash-Runner 后点击“刷新”即可启用预设滤镜。
+        </p>
       </div>
 
       <div

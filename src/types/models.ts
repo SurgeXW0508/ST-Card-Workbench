@@ -96,7 +96,6 @@ export interface WorkbenchConfigDocument {
 
 export interface WorkbenchHostSettings {
   enabled: boolean;
-  storageMode: StorageMode;
   layoutMode: WorkbenchLayoutMode;
 }
 

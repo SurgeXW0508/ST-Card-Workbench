@@ -227,15 +227,70 @@ describe('ServerFilesAdapter & Data Maid reference protection', () => {
     expect(mockContext.extensionSettings!.character_attachments!['Alice.png']).toEqual([
       { url: 'user/files/existing_char_attachment.txt' },
     ]);
-    expect(saveSettingsDebounced).toHaveBeenCalled();
+    const callsAfterFirstTwoCreates = saveSettingsDebounced.mock.calls.length;
+    expect(callsAfterFirstTwoCreates).toBe(2);
 
-    // Delete removes file and updates Data Maid pointers
+    // Repeated save of already-tracked file must NOT trigger saveSettingsDebounced again
+    await adapter.saveJson(CONFIG_FILE_NAME, { title: '写卡配置 v2', tags: ['更新'] });
+    expect(saveSettingsDebounced.mock.calls.length).toBe(callsAfterFirstTwoCreates);
+
+    // Delete removes file and updates Data Maid pointers once
     await adapter.deleteFile('st_cw_thread_t1.json');
     expect(await adapter.loadJson('st_cw_thread_t1.json')).toBeNull();
     expect(mockContext.extensionSettings!.character_attachments![DATA_MAID_ATTACHMENT_KEY]).toEqual([
       { url: 'user/files/st_cw_config_v1.json' },
     ]);
+    expect(saveSettingsDebounced.mock.calls.length).toBe(callsAfterFirstTwoCreates + 1);
     expect(await adapter.listTrackedFiles()).toEqual([CONFIG_FILE_NAME]);
+
+    // Deleting an already-untracked file must NOT trigger saveSettingsDebounced
+    await adapter.deleteFile('st_cw_thread_t1.json');
+    expect(saveSettingsDebounced.mock.calls.length).toBe(callsAfterFirstTwoCreates + 1);
+  });
+});
+
+describe('Browser-local storageMode preference (localStorage + legacy fallback)', () => {
+  it('reads localStorage first, falls back read-only to legacy extensionSettings, and writes only to localStorage', async () => {
+    const { readLocalStorageMode, STORAGE_MODE_LOCAL_KEY, writeLocalStorageMode } = await import(
+      '@/services/storage/storagePreference'
+    );
+
+    const lsMap = new Map<string, string>();
+    const mockLocalStorage = {
+      getItem: (k: string) => lsMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        lsMap.set(k, v);
+      },
+    };
+
+    const legacyContext: SillyTavernContext = {
+      extensionSettings: {
+        st_card_workbench: { enabled: true, storageMode: 'indexeddb' },
+      },
+      saveSettingsDebounced: vi.fn(),
+    };
+
+    // No localStorage value yet -> read-only fallback to legacy extensionSettings
+    expect(
+      readLocalStorageMode({ localStorageImpl: mockLocalStorage, getContext: () => legacyContext }),
+    ).toBe('indexeddb');
+
+    // Writing storage mode updates ONLY localStorage, never mutates legacy extensionSettings
+    writeLocalStorageMode('server_files', { localStorageImpl: mockLocalStorage });
+    expect(lsMap.get(STORAGE_MODE_LOCAL_KEY)).toBe('server_files');
+    expect(legacyContext.extensionSettings!.st_card_workbench!.storageMode).toBe('indexeddb');
+    expect(legacyContext.saveSettingsDebounced).not.toHaveBeenCalled();
+
+    // Subsequent reads honor localStorage over legacy extensionSettings
+    expect(
+      readLocalStorageMode({ localStorageImpl: mockLocalStorage, getContext: () => legacyContext }),
+    ).toBe('server_files');
+
+    // Empty localStorage & no legacy setting defaults to 'server_files'
+    lsMap.clear();
+    expect(
+      readLocalStorageMode({ localStorageImpl: mockLocalStorage, getContext: () => null }),
+    ).toBe('server_files');
   });
 });
 

@@ -50,8 +50,12 @@ function sourceBadgeClass(badge: string): string {
       @click="isDrawerOpen = !isDrawerOpen"
     >
       <div class="st-cw-summary-pills">
-        <span class="st-cw-badge st-cw-badge--accent" title="当前映射预设">
-          🎛️ {{ store.resolvedPresetName.value || '未读取预设' }}
+        <span
+          class="st-cw-badge"
+          :class="store.missingNamedPreset.value ? 'st-cw-badge--warn' : 'st-cw-badge--accent'"
+          title="当前映射预设（仅用于复用提示词条目）"
+        >
+          🎛️ {{ store.missingNamedPreset.value ? `预设缺失: ${store.missingNamedPreset.value}` : (store.resolvedPresetName.value || '未读取预设') }}
         </span>
         <span class="st-cw-badge" title="保留的预设条目数 / 可选总数">
           预设 {{ store.retainedPresetEntryCount.value }}/{{ store.classifiedPreset.value.checklistEntries.length }}
@@ -69,7 +73,7 @@ function sourceBadgeClass(badge: string): string {
     <div v-if="isDrawerOpen" class="st-cw-summary-drawer">
       <div class="st-cw-toolbar-row" style="justify-content: space-between;">
         <span style="font-size: 12px; font-weight: 600; color: var(--st-cw-text-secondary);">
-          快速开关：预设滤镜（只读映射）
+          快速开关：预设滤镜（仅复用条目，参数跟随当前连接）
         </span>
         <div class="st-cw-toolbar-row">
           <button
@@ -89,8 +93,12 @@ function sourceBadgeClass(badge: string): string {
         </div>
       </div>
 
+      <div v-if="store.missingNamedPreset.value" class="st-cw-banner st-cw-banner--warn">
+        <span>指定的预设「{{ store.missingNamedPreset.value }}」不存在，未沿用旧快照。</span>
+      </div>
+
       <div
-        v-if="store.classifiedPreset.value.checklistEntries.length > 0"
+        v-else-if="store.classifiedPreset.value.checklistEntries.length > 0"
         class="st-cw-quick-toggles"
       >
         <button
@@ -107,7 +115,7 @@ function sourceBadgeClass(badge: string): string {
         </button>
       </div>
       <div v-else style="font-size: 12px; color: var(--st-cw-text-muted);">
-        当前未读取到可用预设条目（仍可单独使用提示词积木进行对话）。
+        {{ store.presetReaderAvailable.value ? '当前未读取到可用预设条目（仍可单独使用提示词积木进行对话）。' : '未检测到酒馆助手，暂无法读取预设条目；基础写卡对话与提示词积木不受影响。' }}
       </div>
 
       <hr class="st-cw-divider" />

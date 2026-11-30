@@ -33,6 +33,28 @@ function extractTrackedFileNames(context: SillyTavernContext | null): string[] {
   return Array.from(names).sort();
 }
 
+function isHostAttachmentListInSync(
+  context: SillyTavernContext,
+  desiredSortedNames: readonly string[],
+): boolean {
+  const raw = context.extensionSettings?.character_attachments?.[DATA_MAID_ATTACHMENT_KEY];
+  if (!Array.isArray(raw) || raw.length !== desiredSortedNames.length) {
+    return false;
+  }
+
+  for (let i = 0; i < desiredSortedNames.length; i++) {
+    const entry = raw[i] as unknown as Record<string, unknown> | undefined;
+    if (!entry || entry.url !== `${USER_FILES_PREFIX}${desiredSortedNames[i]}`) {
+      return false;
+    }
+    if ('text' in entry) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export class ServerFilesAdapter implements WorkbenchStorageProvider {
   public readonly mode = 'server_files' as const;
   private readonly fetchImpl: typeof fetch;
@@ -54,12 +76,17 @@ export class ServerFilesAdapter implements WorkbenchStorageProvider {
 
   /**
    * Synchronizes `extensionSettings.character_attachments['__st_card_workbench__']`
-   * strictly as `{ url: 'user/files/<fileName>' }` (NO `.text` field) so SillyTavern's
-   * Data Maid does not flag workbench files as orphans while Data Bank ignores them.
+   * strictly as `{ url: 'user/files/<fileName>' }` (NO `.text` field) ONLY when the
+   * tracked file set actually changes, preventing settings.json write amplification.
    */
-  private syncDataMaidPointers(): void {
+  private syncDataMaidPointersIfChanged(): void {
     const context = this.getContextFn();
     if (!context?.extensionSettings) {
+      return;
+    }
+
+    const sortedNames = Array.from(this.trackedFiles).sort();
+    if (isHostAttachmentListInSync(context, sortedNames)) {
       return;
     }
 
@@ -70,7 +97,6 @@ export class ServerFilesAdapter implements WorkbenchStorageProvider {
       context.extensionSettings.character_attachments = {};
     }
 
-    const sortedNames = Array.from(this.trackedFiles).sort();
     const pointers: CharacterAttachmentPointer[] = sortedNames.map((fn) => ({
       url: `${USER_FILES_PREFIX}${fn}`,
     }));
@@ -133,7 +159,7 @@ export class ServerFilesAdapter implements WorkbenchStorageProvider {
 
     this.hydrateTrackedFromHost();
     this.trackedFiles.add(fileName);
-    this.syncDataMaidPointers();
+    this.syncDataMaidPointersIfChanged();
   }
 
   public async deleteFile(fileName: string): Promise<void> {
@@ -153,7 +179,7 @@ export class ServerFilesAdapter implements WorkbenchStorageProvider {
 
     this.hydrateTrackedFromHost();
     this.trackedFiles.delete(fileName);
-    this.syncDataMaidPointers();
+    this.syncDataMaidPointersIfChanged();
   }
 
   public async listTrackedFiles(): Promise<string[]> {

@@ -97,6 +97,7 @@ function handleInsertToChat(text: string): void {
 }
 
 const saveStatusLabel = computed(() => {
+  if (props.store.isCoreReadOnly.value) return '只读保护';
   switch (props.store.saveStatus.value) {
     case 'saving':
       return '保存中…';
@@ -130,10 +131,10 @@ const saveStatusLabel = computed(() => {
             v-if="saveStatusLabel"
             class="st-cw-badge"
             :class="{
-              'st-cw-badge--success': store.saveStatus.value === 'saved',
-              'st-cw-badge--danger': store.saveStatus.value === 'error',
+              'st-cw-badge--success': !store.isCoreReadOnly.value && store.saveStatus.value === 'saved',
+              'st-cw-badge--danger': store.isCoreReadOnly.value || store.saveStatus.value === 'error',
             }"
-            :title="store.lastSaveError.value || undefined"
+            :title="store.coreReadError.value || store.lastSaveError.value || undefined"
           >
             {{ saveStatusLabel }}
           </span>
@@ -161,16 +162,50 @@ const saveStatusLabel = computed(() => {
         </div>
       </header>
 
-      <!-- Loading / Load Error Banner -->
+      <!-- Loading State -->
       <div v-if="store.isLoading.value" class="st-cw-empty-state">
         <h3>正在载入写卡工作台…</h3>
         <p>正在读取提示词积木、预设滤镜配置与历史对话。</p>
       </div>
 
+      <!-- Core Read Error State (Read-Only Protection: zero overwrite, zero auto-save) -->
+      <div v-else-if="store.isCoreReadOnly.value" class="st-cw-empty-state">
+        <h3>核心数据加载失败，已进入只读保护模式</h3>
+        <div class="st-cw-banner st-cw-banner--danger" style="margin: 12px 0; text-align: left;">
+          <span>{{ store.coreReadError.value }}</span>
+        </div>
+        <p style="margin-bottom: 14px;">
+          为避免覆盖已有积木、预设滤镜、草稿或对话索引，已禁止自动落盘与发送请求。请检查存储连接后重试。
+        </p>
+        <div class="st-cw-toolbar-row" style="justify-content: center;">
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--primary"
+            @click="store.retryCoreLoad()"
+          >
+            重试加载
+          </button>
+          <button
+            type="button"
+            class="st-cw-btn"
+            @click="emit('close')"
+          >
+            关闭工作台
+          </button>
+        </div>
+      </div>
+
       <template v-else>
-        <div v-if="store.loadError.value" style="padding: 8px 12px 0;">
-          <div class="st-cw-banner st-cw-banner--warn">
-            <span>存储加载提示：{{ store.loadError.value }}（已启用默认初始化状态）</span>
+        <div v-if="store.saveStatus.value === 'error' && store.lastSaveError.value" style="padding: 8px 12px 0;">
+          <div class="st-cw-banner st-cw-banner--danger">
+            <span>自动保存失败（未落盘修改已保留，稍后将重试）：{{ store.lastSaveError.value }}</span>
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              @click="store.flushSaves()"
+            >
+              立即重试保存
+            </button>
           </div>
         </div>
 

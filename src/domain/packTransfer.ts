@@ -328,67 +328,96 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
     : '';
 
   const presetProfiles: WorkbenchConfigDocument['presetProfiles'] = {};
-  if (isRecord(rawConfig.presetProfiles)) {
-    for (const [key, val] of Object.entries(rawConfig.presetProfiles)) {
-      if (isRecord(val) && Array.isArray(val.selectedPromptIds)) {
+  if (rawConfig.presetProfiles !== undefined) {
+    if (!isRecord(rawConfig.presetProfiles)) {
+      errors.push('config.presetProfiles: must be an object');
+    } else {
+      for (const [key, val] of Object.entries(rawConfig.presetProfiles)) {
+        if (!isRecord(val) || !Array.isArray(val.selectedPromptIds)) {
+          errors.push(`config.presetProfiles["${key}"]: invalid preset lens profile`);
+          continue;
+        }
         presetProfiles[key] = {
           presetName: typeof val.presetName === 'string' ? val.presetName : key,
           selectedPromptIds: val.selectedPromptIds.filter((id): id is string => typeof id === 'string'),
-          updatedAt: typeof val.updatedAt === 'number' ? val.updatedAt : Date.now(),
+          updatedAt: typeof val.updatedAt === 'number' && Number.isFinite(val.updatedAt) ? val.updatedAt : Date.now(),
         };
       }
     }
   }
 
   const scratchpad: WorkbenchConfigDocument['scratchpad'] = [];
-  if (Array.isArray(rawConfig.scratchpad)) {
-    for (const item of rawConfig.scratchpad) {
-      if (isRecord(item) && typeof item.content === 'string') {
+  if (rawConfig.scratchpad !== undefined) {
+    if (!Array.isArray(rawConfig.scratchpad)) {
+      errors.push('config.scratchpad: must be an array');
+    } else {
+      rawConfig.scratchpad.forEach((item, idx) => {
+        if (!isRecord(item) || typeof item.content !== 'string') {
+          errors.push(`config.scratchpad[${idx}]: invalid scratchpad item`);
+          return;
+        }
         scratchpad.push({
-          id: typeof item.id === 'string' && item.id ? item.id : createSafeId('note'),
+          id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : createSafeId('note'),
           title: typeof item.title === 'string' && item.title.trim() ? item.title : '未命名草稿',
           content: item.content,
           sourceThreadId: typeof item.sourceThreadId === 'string' ? item.sourceThreadId : undefined,
-          updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : Date.now(),
+          updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : Date.now(),
         });
-      }
+      });
     }
   }
 
   const threads: ThreadDocument[] = [];
   const seenThreadIds = new Set<string>();
-  if (Array.isArray(parsed.threads)) {
-    for (const rawThread of parsed.threads) {
-      if (isRecord(rawThread) && typeof rawThread.id === 'string' && Array.isArray(rawThread.messages)) {
+  if (parsed.threads !== undefined) {
+    if (!Array.isArray(parsed.threads)) {
+      errors.push('threads: must be an array');
+    } else {
+      parsed.threads.forEach((rawThread, tIdx) => {
+        if (!isRecord(rawThread) || typeof rawThread.id !== 'string' || !Array.isArray(rawThread.messages)) {
+          errors.push(`threads[${tIdx}]: must be an object with string id and messages array`);
+          return;
+        }
         const sanitizedId = rawThread.id.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 64);
         const safeId = sanitizedId && !seenThreadIds.has(sanitizedId) ? sanitizedId : createSafeId('th');
         seenThreadIds.add(safeId);
 
         const messages: ThreadDocument['messages'] = [];
-        for (const msg of rawThread.messages) {
-          if (isRecord(msg) && typeof msg.content === 'string' && VALID_ROLES.has(msg.role as PromptRole)) {
-            messages.push({
-              id: typeof msg.id === 'string' && msg.id ? msg.id : createSafeId('msg'),
-              role: msg.role as PromptRole,
-              content: msg.content,
-              reasoning: typeof msg.reasoning === 'string' ? msg.reasoning : undefined,
-              createdAt: typeof msg.createdAt === 'number' ? msg.createdAt : Date.now(),
-              status: msg.status === 'done' || msg.status === 'stopped' || msg.status === 'error'
-                ? msg.status
-                : 'done',
-              errorMessage: typeof msg.errorMessage === 'string' ? msg.errorMessage : undefined,
-            });
+        rawThread.messages.forEach((msg, mIdx) => {
+          if (!isRecord(msg) || typeof msg.content !== 'string' || !VALID_ROLES.has(msg.role as PromptRole)) {
+            errors.push(`threads[${tIdx}].messages[${mIdx}]: invalid message role or content`);
+            return;
           }
-        }
+          const normalizedStatus =
+            msg.status === 'streaming'
+              ? 'stopped'
+              : msg.status === 'done' || msg.status === 'stopped' || msg.status === 'error'
+                ? msg.status
+                : 'done';
+          messages.push({
+            id: typeof msg.id === 'string' && msg.id ? msg.id : createSafeId('msg'),
+            role: msg.role as PromptRole,
+            content: msg.content,
+            reasoning: typeof msg.reasoning === 'string' ? msg.reasoning : undefined,
+            createdAt: typeof msg.createdAt === 'number' && Number.isFinite(msg.createdAt) ? msg.createdAt : Date.now(),
+            status: normalizedStatus,
+            errorMessage: typeof msg.errorMessage === 'string' ? msg.errorMessage : undefined,
+          });
+        });
+
         threads.push({
           schemaVersion: 1,
           id: safeId,
           title: typeof rawThread.title === 'string' && rawThread.title.trim() ? rawThread.title : '导入对话',
-          updatedAt: typeof rawThread.updatedAt === 'number' ? rawThread.updatedAt : Date.now(),
+          updatedAt: typeof rawThread.updatedAt === 'number' && Number.isFinite(rawThread.updatedAt) ? rawThread.updatedAt : Date.now(),
           messages,
         });
-      }
+      });
     }
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
   }
 
   return {

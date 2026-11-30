@@ -74,11 +74,16 @@ async function handleDeleteThread(): Promise<void> {
     return;
   }
   confirmDeleteThread.value = false;
-  await props.store.deleteThread(props.store.activeThread.value.id);
+  const targetId = props.store.threadsIndex.activeThreadId ?? props.store.activeThread.value.id;
+  await props.store.deleteThread(targetId);
 }
 
 async function handleSend(): Promise<void> {
-  if (props.store.isGenerating.value || !props.store.draftInput.value.trim()) {
+  if (
+    props.store.isGenerating.value ||
+    props.store.threadReadError.value !== null ||
+    !props.store.draftInput.value.trim()
+  ) {
     return;
   }
   await nextTick();
@@ -97,7 +102,11 @@ function handleComposerKeydown(event: KeyboardEvent): void {
 
 async function handleQuickPromptClick(chip: ActiveQuickPromptChip): Promise<void> {
   if (chip.action === 'send') {
-    if (props.store.isGenerating.value || !props.store.tavernHelperAvailable.value) {
+    if (
+      props.store.isGenerating.value ||
+      props.store.threadReadError.value !== null ||
+      !props.store.generationAvailable.value
+    ) {
       return;
     }
     await props.store.sendUserMessage(chip.prompt);
@@ -153,7 +162,7 @@ defineExpose({
       <template v-else>
         <select
           class="st-cw-select st-cw-thread-select"
-          :value="store.activeThread.value.id"
+          :value="store.threadsIndex.activeThreadId ?? store.activeThread.value.id"
           aria-label="切换写卡对话线程"
           @change="handleSelectThread"
         >
@@ -178,6 +187,7 @@ defineExpose({
           type="button"
           class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
           title="重命名当前对话"
+          :disabled="store.threadReadError.value !== null"
           @click="startRenameThread"
         >
           重命名
@@ -202,12 +212,12 @@ defineExpose({
       @open-packs-tab="emit('open-packs-tab')"
     />
 
-    <!-- TavernHelper Availability Notice (Non-throwing) -->
-    <div v-if="!store.tavernHelperAvailable.value" style="padding: 8px 12px 0;">
+    <!-- Chat Completion Capability Notice (independent from TavernHelper) -->
+    <div v-if="!store.generationAvailable.value" style="padding: 8px 12px 0;">
       <div class="st-cw-banner st-cw-banner--warn">
         <div>
-          <strong>未检测到酒馆助手（JS-Slash-Runner / TavernHelper）</strong><br />
-          流式写卡对话和预设只读映射需要启用 <code>JS-Slash-Runner</code>。您仍可正常编辑提示词积木与草稿本。
+          <strong>当前连接不可用于写卡生成</strong><br />
+          {{ store.generationUnavailableReason.value }}
         </div>
         <button
           type="button"
@@ -219,15 +229,72 @@ defineExpose({
       </div>
     </div>
 
+    <!-- Missing Named Preset Warning -->
+    <div v-if="store.missingNamedPreset.value" style="padding: 8px 12px 0;">
+      <div class="st-cw-banner st-cw-banner--warn">
+        <span>
+          指定的预设「{{ store.missingNamedPreset.value }}」不存在（已清除旧快照，发送前请切换有效预设）。
+        </span>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm"
+          @click="emit('open-preset-tab')"
+        >
+          前往滤镜
+        </button>
+      </div>
+    </div>
+
+    <!-- Transient Action / Switch Error Banner -->
+    <div v-if="store.threadActionError.value" style="padding: 8px 12px 0;">
+      <div class="st-cw-banner st-cw-banner--danger">
+        <span>{{ store.threadActionError.value }}</span>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+          @click="store.threadActionError.value = null"
+        >
+          ✕
+        </button>
+      </div>
+    </div>
+
+    <!-- Single-Thread Read Error Isolation (preserves config & index; does not overwrite file) -->
+    <div v-if="store.threadReadError.value" class="st-cw-empty-state">
+      <h3>当前对话读取失败</h3>
+      <div class="st-cw-banner st-cw-banner--danger" style="margin: 10px 0; text-align: left;">
+        <span>{{ store.threadReadError.value }}</span>
+      </div>
+      <p style="margin-bottom: 14px;">
+        提示词积木、预设滤镜、草稿本与其他对话索引均完整保留，当前受损对话文件未被改写。
+      </p>
+      <div class="st-cw-toolbar-row" style="justify-content: center;">
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--primary"
+          @click="store.retryActiveThreadLoad()"
+        >
+          重试加载
+        </button>
+        <button
+          type="button"
+          class="st-cw-btn"
+          @click="handleCreateThread"
+        >
+          + 新建对话
+        </button>
+      </div>
+    </div>
+
     <!-- Messages Stream -->
-    <div ref="messagesEl" class="st-cw-messages">
+    <div v-else ref="messagesEl" class="st-cw-messages">
       <div
         v-if="store.activeThread.value.messages.length === 0"
         class="st-cw-empty-state"
       >
         <h3>欢迎使用写卡工作台</h3>
         <p>
-          可直接点选下方快捷提示词胶囊开始构思，或在右侧“积木”与“预设滤镜”中组合专属写卡上下文。所有预设过滤均在内存中只读执行，绝不修改磁盘预设文件。
+          写卡请求经由酒馆 Chat Completion 服务静默发送，零世界书与普通 RP 副作用。可直接点击下方快捷胶囊，或组合右侧提示词积木开始构思。
         </p>
       </div>
 
@@ -251,7 +318,10 @@ defineExpose({
           :key="`${chip.packId}-${chip.id}`"
           type="button"
           class="st-cw-capsule"
-          :disabled="chip.action === 'send' && (store.isGenerating.value || !store.tavernHelperAvailable.value)"
+          :disabled="
+            chip.action === 'send' &&
+            (store.isGenerating.value || !store.generationAvailable.value || store.threadReadError.value !== null)
+          "
           :title="`[${chip.packName}] ${chip.action === 'send' ? '点击立即发送' : '点击填入输入框'}\n${chip.prompt}`"
           @click="handleQuickPromptClick(chip)"
         >
@@ -266,6 +336,7 @@ defineExpose({
           v-model="store.draftInput.value"
           class="st-cw-textarea st-cw-composer-input"
           rows="2"
+          :disabled="store.threadReadError.value !== null"
           placeholder="输入角色灵感、世界观拆解要求或润色需求…（Ctrl/Cmd + Enter 发送）"
           @keydown="handleComposerKeydown"
         />
@@ -283,7 +354,11 @@ defineExpose({
             v-else
             type="button"
             class="st-cw-btn st-cw-btn--primary"
-            :disabled="!store.draftInput.value.trim() || !store.tavernHelperAvailable.value"
+            :disabled="
+              !store.draftInput.value.trim() ||
+              !store.generationAvailable.value ||
+              store.threadReadError.value !== null
+            "
             @click="handleSend"
           >
             发送

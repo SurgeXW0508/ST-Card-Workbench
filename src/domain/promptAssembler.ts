@@ -64,7 +64,7 @@ function pushItem(
 }
 
 /**
- * Deterministically assembles `ordered_prompts` for `TavernHelper.generateRaw`:
+ * Deterministically assembles ordered Chat Completion messages for `ChatCompletionService`:
  * 1. Preset Pre-History Prompts
  * 2. `before_history` Prompt Packs (sorted by `order` asc)
  * 3. Completed Thread History messages (omitting empty, streaming, or errored placeholders)

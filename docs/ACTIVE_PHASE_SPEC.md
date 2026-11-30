@@ -1,255 +1,76 @@
-# Active Phase Specification — Phase 1: Foundation, Preset Lens Chat & Prompt Packs
+# Active Phase Specification — Phase 1 合入前收尾与稳健性加固方案
 
-> **Status**: **Implemented & Verified on `feat/phase1-foundation`** (pending user review and merge authorization to `main`; remove or replace this file with the Phase 2 spec upon merge).
->
-> **Handover Entry for Coding Sessions**: This specification contains all verified host API contracts, data schemas, build rules, and acceptance criteria required to implement **Phase 1** end-to-end without prior chat context.
->
-> **Lifecycle Rule**: When Phase 1 implementation is verified and merged, promote the implemented contracts into `Current Implemented Baseline` inside [docs/ARCHITECTURE.md](ARCHITECTURE.md), mark Phase 1 `Completed`, and remove or replace this file before starting Phase 2 so stale phase plans never conflict with `HEAD`.
+> **交接定位**：本文档是 `feat/phase1-foundation` 合入 `main` 前的唯一权威收尾契约。编码实现须严格遵守 [AGENTS.md](../AGENTS.md) 与 [docs/ARCHITECTURE.md](ARCHITECTURE.md) 的工程准线，在不引入重型状态机或过度防御的前提下，补齐宿主隔离、请求闭环与核心数据资产保护。
 
 ---
 
-## 1. Phase 1 Scope & Non-Goals
+## 1. 本轮目标与免修边界
 
-### In Scope
-1. **Project Toolchain & Bundle**:
-   - `manifest.json`, `package.json`, `tsconfig.json`, `vite.config.mjs` (Vue 3 + TypeScript + single-file ES output `dist/index.js` & `dist/index.css` + Vitest).
-2. **Host Integration & Zero-Footprint Lifecycle**:
-   - Launcher item inside SillyTavern's magic-wand menu (`#extensionsMenu`) + enable toggle & open button inside `#extensions_settings2`.
-   - Responsive shell supporting **Desktop Dual-Pane IDE (`>= 1024px`)**, **Desktop Side-Docked shell toggle**, and **Mobile/Tablet (`< 1024px`) `100dvh` Single-Column Tabbed layout**.
-   - Clean teardown when closed or disabled (zero background timers, zero global `fetch` wrappers, zero persistent stream listeners when idle).
-3. **Pluggable Storage (`WorkbenchStorageProvider`)**:
-   - `ServerFilesAdapter` (default, using `/api/files/*` with UTF-8 safe base64 encoding and Data-Maid reference protection) + `IndexedDBAdapter` (functional adapter selectable or reserved for standalone sharing) + JSON import/export for Prompt Packs and state backups.
-4. **Collapsible Read-Only Preset Lens & Assembled Prompt Preview**:
-   - Read-only projection over SillyTavern Chat Completion presets (`'in_use'` or named preset) with per-preset persisted entry selection; collapsed by default in the chat header; includes an expandable preview of the exact assembled `ordered_prompts` array and character/token estimate.
-5. **Composable Prompt Packs & Custom Quick-Prompt Capsules**:
-   - CRUD manager for Prompt Packs (`before_history` / `after_history` / `post_user` slots), multi-select activation, neutral built-in starter templates, JSON pack import/export, and user-customizable **Quick-Prompt capsules** (`label`, `prompt`, `action: 'fill' | 'send'`) rendered above the chat input bar.
-6. **Streaming Authoring Chat & Scratchpad**:
-   - Multi-thread authoring sessions with debounced persistence, `TavernHelper.generateRaw` silent streaming, per-request stop (`stopGenerationById`), collapsible reasoning block, message edit/delete/regenerate, code-block copy, and one-click "Pin to Scratchpad".
+### 1.1 修复范围（In Scope）
+1. **写卡生成与普通 RP 彻底隔离**：脱离会触发正式世界书扫描的桥接调用，收敛至酒馆原生 Chat Completion 静默请求链路。
+2. **生成任务全生命周期目标绑定与无损重生成**：请求从创建到终态结算严格绑定发起时的对话与存储实例，消除切对话丢轮次、关窗取消竞态与重生成报错洗空旧回复问题。
+3. **分层容错读取、读错禁写熔断与本页单飞保存**：隔离单文件读错影响面，阻断异常状态下默认空配置覆写磁盘，串行合并本页重叠写入。
+4. **整库备份完整性与安全存储切换**：备份导出/恢复全链路严格抛错校验，存储模式切换改为“先写目标库校验、后切活动指针”，并将存储模式开关对齐至浏览器本地维度。
+5. **停靠态活动预设同步与预设滤镜职责收敛**：打开期间实时感知宿主预设切换，明确预设滤镜仅负责提示词条目投影。
 
-### Explicit Non-Goals for Phase 1 (Deferred to Phase 2–4)
-- Character card / Worldbook / Regex write-back and `propose_*_patch` Tool Calling Diff workflows (Phase 2).
-- MVU Zod Schema AST/tree editor and HTML/CSS regex sandbox preview (Phase 3).
-- `[Workbench_Test]` real chat binding and `getWorldInfoPrompt` dry-run inspector (Phase 4).
+### 1.2 明确免修项（Explicit Non-Goals）
+1. **不做跨设备 / 多标签页并发协同锁**：不在无条件写入接口之上叠加版本号 CAS、读前轮询或三路冲突合并弹窗；多端切换以重新打开或手动刷新为准。
+2. **不做同浏览器多酒馆账号 `IndexedDB` 分库隔离**：默认生产路径为服务端文件存储，本地 `IndexedDB` 保持单库结构，不引入多账号分库与旧库迁移逻辑。
 
 ---
 
-## 2. Verified Host Runtime Contracts (Ground-Truth Reference)
+## 2. 子系统架构方向与核心不变量
 
-Coding sessions MUST follow these verified SillyTavern and `JS-Slash-Runner` (`TavernHelper`) contracts rather than guessing global APIs:
+### 2.1 宿主隔离的原生流式生成通道（单一最优方向）
+- **收敛方向**：废弃通过 `TavernHelper.generateRaw` 派发写卡对话请求，改为直连 SillyTavern 原生 Chat Completion 生成后端（`/api/backends/chat-completions/generate`），复用宿主原生参数构造与流式/思考链解析能力。
+- **实现弹性与选择判据**：可直接通过 `SillyTavern.getContext()` 暴露的运行时服务与配置构造请求，也可按需结合外部化宿主模块导入；若采用 Vite 外部模块映射（`@sillytavern/*`），须确保前缀截取逻辑正确且在 Node 测试环境下可正常注入替身运行。
+- **必须满足的宿主边界不变量**：
+  1. **零 RP 副作用**：写卡生成全过程不得调用 `getWorldInfoPrompt`，不得改写 `chat_metadata` 或 `extension_prompts`，不得派发普通 RP 生成生命周期事件（如 `GENERATION_AFTER_COMMANDS`、`GENERATE_AFTER_DATA`），不得触发主聊天 `saveChat`，也不得改写主界面 RP 的 Vertex 运行状态栏。
+  2. **多渠道与个人酒馆 Vertex 对齐**：基于当前活动 Chat Completion 配置的只读副本、按静默辅助请求（`quiet`）语义生成基础负载（屏蔽全局已注册 RP 工具自动注入、多 Swipe `n > 1` 及角色扮演预填），再显式开启流式输出与思考链返回（`include_reasoning: true`，仅对不支持流式的特定模型保持宿主原判），完整保留 OpenAI 兼容、Claude、OpenRouter、Custom 及个人酒馆原生 Vertex AI 的专有参数、思维链、`thoughtSignature`、流内错误帧（`parsed.error`）与非取消态终态完整性校验，并为后续阶段的写卡专用工具定义预留干净透传口。
+  3. **同步本地取消**：每次请求在首个异步等待前同步创建专属 `AbortController` 并直连底层请求 `signal`；在任意时刻（含刚发起尚未发出网络包时）触发停止或卸载，均须立即中止请求并在 `finally` 中安全释放流读取锁。
+  4. **预设只读读取解耦**：预设列表、当前活动预设名及预设条目快照优先读取宿主原生预设管理器（可保留 `TavernHelper` 作为兼容兜底），使基础写卡对话不再强依赖酒馆助手扩展处于启用态。
 
-### 2.1 SillyTavern Host Globals & Module Imports
-- Access SillyTavern runtime context via `window.SillyTavern.getContext()` (provides `eventSource`, `event_types`, `extensionSettings`, `saveSettingsDebounced`, `getRequestHeaders`).
-- If importing SillyTavern frontend modules in Vite, resolve `@sillytavern/*` as external relative paths from `public/scripts/extensions/third-party/ST-Card-Workbench/dist/` back to `../../../../../` (`public/`), and externalize `jquery` (`$`) and `toastr`. Do **not** bundle SillyTavern source files into `dist/`.
-- In `manifest.json`:
-  ```json
-  {
-    "display_name": "写卡工作台 (Card Workbench)",
-    "loading_order": 100,
-    "requires": [],
-    "optional": [],
-    "js": "dist/index.js",
-    "css": "dist/index.css",
-    "author": "SurgeXW0508",
-    "version": "0.1.0",
-    "homePage": "https://github.com/SurgeXW0508/ST-Card-Workbench",
-    "auto_update": false
-  }
-  ```
+### 2.2 生成生命周期目标绑定与无损重生成（单一最优方向）
+- **收敛方向**：将每次生成封装为独立的运行期上下文，在发起瞬间锁定 `{ 目标对话文档, 目标存储实例, 本地取消控制器 }`，流式回调与终态结算完全面向该绑定上下文操作，与全局当前选中视图解耦。
+- **核心不变量**：
+  1. **发送即落盘用户轮次**：用户发送消息后，先将用户消息与流式占位状态同步更新至目标对话并立即向绑定存储发起持久化，确保中途切换对话也不会丢失刚发出的输入。
+  2. **终态定向结算**：流式片段累积与 `finally` 收尾（完成、手动停止、异常报错）仅写回原绑定的对话文件及其所在存储的对话索引；若结算时用户已切换到其他对话或切换了存储模式，严禁覆盖当前活动对话指针，也严禁向新存储串写旧请求数据。
+  3. **退出与切换收口**：切换对话、切换存储模式、禁用扩展或关闭工作台时，先同步触发在途生成的本地中止，再等待保存通道排空，不留悬空流回调。
+  4. **无损重生成**：重生成已有助手回复时，先缓存原正文与原思考链快照；仅当新请求产出非空内容（或终态拿到有效结果）时才替换原内容。若新请求在零有效输出下报错或被取消，须自动还原旧回复与思考内容，仅附加错误或停止提示，严禁把空串覆写落盘。
 
-### 2.2 Magic-Wand Menu (`#extensionsMenu`) & Settings Panel (`#extensions_settings2`)
-- Wait for `event_types.APP_READY` (with a bounded fallback check for `#extensionsMenu`).
-- Inject a `.extension_container` div containing a `.list-group-item.flex-container.flexGap5` button (`role="button"`, `tabIndex=0`, icon `.fa-solid.fa-compass-drafting.extensionsMenuExtensionButton`, label `写卡工作台`).
-- After appending to `#extensionsMenu`, ensure `$('#extensionsMenuButton').css('display', 'flex')` (or `.show()`) if hidden so the magic-wand button is visible even when no other extension added menu items.
-- Clicking the item opens the workbench overlay; SillyTavern's native document click handler automatically closes `#extensionsMenu`.
-- When the user unchecks "启用写卡工作台" in `#extensions_settings2`, immediately abort any active workbench generation, close/unmount the workbench overlay, and remove the `#extensionsMenu` button.
+### 2.3 分层加载隔离、读错禁写熔断与本页单飞保存（单一最优方向）
+- **收敛方向**：按资源粒度拆分初始化读取，区分“首次未创建的空状态（`404`）”与“真实读写/解析异常”，并以轻量单飞合并队列串行化本页持久化。
+- **核心不变量**：
+  1. **单文件读错不连坐**：配置文档（积木、预设滤镜、草稿）、对话索引、当前活动对话三者独立捕获读取异常。若仅当前活动对话文件读取或解析失败，必须完整保留已成功加载的配置与对话索引，仅在对话视图提示加载异常并提供“重试”或“新建/切换其他对话”入口，且不得自动覆写该损坏对话原文件。
+  2. **核心配置读错禁写保护**：若配置文档或对话索引发生非 `404` 的读取/解析错误，工作台进入显式错误保护态（展示醒目错误原因与一键“重试加载”按钮），在此状态下**阻断配置与索引的自动落盘**，彻底杜绝因一次瞬时报错而用默认空状态覆盖用户既有资产。
+  3. **按文档单飞合并写入**：对同一逻辑文档（或配置通道 / 对话与索引通道）维护单飞串行写入：在途写入未完成前产生的新修改，合并保留最新一份快照待前序完成后紧接写入；仅当最新快照真正落盘成功后才清除对应脏标记，若写入失败则保留脏状态与错误提示，供后续操作或关窗排空时重试。
 
-### 2.3 `window.TavernHelper` Streaming & Event Bus Contract (CRITICAL)
-1. **Availability Check**: Always check `typeof window.TavernHelper?.generateRaw === 'function'` when opening the workbench or dispatching a message. Never throw at extension load time if `JS-Slash-Runner` is absent or loads later; render a clear inline notice in the workbench UI instead.
-2. **Do NOT call `TavernHelper.eventOn`**: In `JS-Slash-Runner`, `eventOn` is iframe-scoped (`🚫TavernHelper`) and is **not** exported on `window.TavernHelper`.
-3. **Exact Main-Window Streaming Listener**:
-   `JS-Slash-Runner` emits its generation stream events directly on SillyTavern's `SillyTavern.getContext().eventSource` using these exact event names:
-   - `'js_generation_started'` → `(generationId: string) => void`
-   - `'js_stream_token_received_fully'` → `(fullText: string, generationId: string) => void`
-   - `'js_stream_token_received_incrementally'` → `(deltaText: string, generationId: string) => void`
-   - `'js_generation_ended'` → `(finalText: string, generationId: string) => void`
-   **Required Pattern**:
-   - Generate a unique `generationId = 'cw_' + crypto.randomUUID()`.
-   - Register a temporary listener on `eventSource.on('js_stream_token_received_fully', onStream)` that ignores any callback whose second argument `!== generationId`.
-   - Invoke:
-     ```ts
-     const result = await window.TavernHelper.generateRaw({
-       generation_id: generationId,
-       preset_name: selectedPresetMode === 'in_use' ? 'in_use' : selectedPresetName,
-       ordered_prompts: assembledPrompts,
-       should_stream: true,
-       should_return_reasoning: true,
-       should_silence: true,
-     });
-     ```
-   - Normalize return value: `typeof result === 'string' ? { content: result } : { content: result.content ?? '', reasoning: result.reasoning ?? '', reasoningSignature: result.reasoning_signature }`.
-   - Always call `eventSource.removeListener('js_stream_token_received_fully', onStream)` in `finally` so zero listeners remain after completion, error, or stop.
-   - To cancel an in-flight request: call `window.TavernHelper.stopGenerationById(generationId)`.
+### 2.4 严格备份校验与安全存储模式切换（单一最优方向）
+- **收敛方向**：备份导入导出采用严格失败中止（Fail-Closed）语义；存储切换采用“先在目标库完成读写验证、最后切换活动指针”的原子顺序，不引入复杂交互向导。
+- **核心不变量**：
+  1. **导出零静默漏项**：整库备份导出前若排空待写数据失败，或遍历对话索引读取任意历史对话时发生异常/缺失，须直接抛错中止并在界面提示失败原因，严禁静默跳过问题对话而提示“导出成功”。
+  2. **恢复真实落盘确认**：整库备份恢复须通过会向上抛错的底层存储接口依次完成配置、全部对话文档及对话索引写入，全部确认成功后再更新活动状态并返回成功；任一环节写入失败须如实报错。
+  3. **先写后切与非破坏性迁移**：
+     - 界面上的“切换存储适配器时自动迁移当前数据”默认设为**不勾选**，让日常切换默认作为安全的视图切换。
+     - 无论是否勾选迁移，均须先实例化目标适配器并完成目标库读取或迁移写入校验，**确认无误后**再替换当前活动存储实例与持久化模式；若目标环境不可用或写入报错，原存储实例与当前内存状态保持不变。
+     - 当用户显式勾选迁移时，先读取目标库已有的配置与对话索引（若存在），按条目 ID 做非破坏性合并（保留目标库中源库不存在的历史对话、自定义积木与草稿，同 ID 冲突以当前迁移源为准），避免直接抹掉目标库原有列表。
+  4. **存储模式开关本地化**：将 `storageMode` 偏好存放在与 `IndexedDB` 同作用域的浏览器本地存储（`localStorage`，不可用时安全回退默认 `server_files`，可对旧版账号设置中的同名字段做一次只读兼容兜底），避免单设备切本地模式后跨端同步影响手机等其他设备。
 
-### 2.4 Preset Inspection & Read-Only Preset Lens Contract
-- Retrieve preset names via `window.TavernHelper.getPresetNames(): string[]`.
-- Resolve the real name behind `'in_use'` via `window.TavernHelper.getLoadedPresetName(): string`. **Always key saved Preset Lens selections by this resolved preset name** so switching presets in SillyTavern preserves per-preset filter profiles cleanly.
-- Read preset content via `window.TavernHelper.getPreset(target): Preset` (treat the returned object as read-only; **never** call `replacePreset` / `updatePresetWith` / `setPreset`).
-- Each `PresetPrompt` in `preset.prompts` has:
-  ```ts
-  type PresetPrompt = {
-    id: string;
-    name: string;
-    enabled: boolean;
-    position?: { type: 'relative' } | { type: 'in_chat'; depth: number; order: number };
-    role?: 'system' | 'user' | 'assistant';
-    content?: string;
-  };
-  ```
-- **Placeholder IDs**: `'worldInfoBefore' | 'personaDescription' | 'charDescription' | 'charPersonality' | 'scenario' | 'worldInfoAfter' | 'dialogueExamples' | 'chatHistory'`.
-  - Use `'chatHistory'`'s index in `preset.prompts` as the **history split anchor**:
-    - Prompts selected by the user that appear *before* `'chatHistory'` (with `position.type !== 'in_chat'`) become **Preset Pre-History Prompts**.
-    - Prompts selected by the user that appear *after* `'chatHistory'` OR have `position?.type === 'in_chat'` (e.g., `depth === 0` anti-truncation suffixes, sorted by descending `depth` then ascending `order`) become **Preset Post-History / Tail Prompts**.
-  - Exclude the other 7 RP character/worldinfo placeholders from the Preset Lens checklist (since Phase 1 authoring chat is independent of active RP character fields).
-  - Show all non-placeholder prompts (`main`, `nsfw`, `jailbreak`, `enhanceDefinitions`, and custom prompts) in the Preset Lens checklist with their `name`, `role`, original `enabled` badge, placement tag (`Pre-History` vs `Post-History / In-Chat`), and character count.
-
-### 2.5 Server File Storage (`/api/files/*`) & Data Maid Protection Contract
-1. **Filename Constraint**: SillyTavern's `validateAssetFileName` rejects anything outside `^[a-zA-Z0-9_\-.]+$` and rejects leading dots. Use strictly ASCII filenames:
-   - `st_cw_config_v1.json` (Prompt Packs, Preset Lens profiles, UI preferences, Scratchpad notes)
-   - `st_cw_threads_index_v1.json` (list of thread metadata `{ id, title, updatedAt, messageCount }`)
-   - `st_cw_thread_<alphanumeric_id>.json` (messages for a single thread)
-2. **UTF-8 Safe Base64 Upload**:
-   Never pass raw UTF-8 strings to `btoa()`. Encode with `TextEncoder`:
-   ```ts
-   function encodeUtf8Base64(jsonText: string): string {
-     const bytes = new TextEncoder().encode(jsonText);
-     let binary = '';
-     const chunkSize = 0x8000;
-     for (let i = 0; i < bytes.length; i += chunkSize) {
-       binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-     }
-     return btoa(binary);
-   }
-   ```
-   Upload via `POST /api/files/upload` with `headers: getRequestHeaders()` and `body: JSON.stringify({ name: fileName, data: encodeUtf8Base64(json) })` (returns `{ path: 'user/files/<fileName>' }`).
-3. **Uncached Read & Delete**:
-   - Read via `GET /user/files/${fileName}` with `{ cache: 'no-store', headers: getRequestHeaders() }`. Treat `404` as empty/uninitialized state without error toasts.
-   - Delete via `POST /api/files/delete` with `headers: getRequestHeaders()` and `body: JSON.stringify({ path: 'user/files/' + fileName })`.
-4. **Data Maid Reference Protection (Zero Data-Bank Side Effects)**:
-   SillyTavern's Data Maid (`src/endpoints/data-maid.js`) flags files in `user/files/*` as unreferenced orphans unless their `url` (`'user/files/' + fileName`) appears in `extension_settings.character_attachments`. Meanwhile, SillyTavern's Data Bank extension ignores entries without a `.text` property and only renders `character_attachments[activeCharacterAvatar]`.
-   - Maintain `extensionSettings.character_attachments['__st_card_workbench__'] = trackedFileNames.map(fn => ({ url: 'user/files/' + fn }))` (no `.text` field!) whenever a workbench file is created or deleted, followed by `saveSettingsDebounced()`.
+### 2.5 停靠态活动预设同步与滤镜职责透明化（单一最优方向）
+- **收敛方向**：预设滤镜固定为**纯提示词条目投影层**，模型连接与采样参数始终由酒馆当前活动连接单一拥有。
+- **核心不变量**：
+  1. **打开态按需联动、关闭零残留**：工作台处于打开状态时，监听宿主的预设切换完成事件（`oai_preset_changed_after` 与 `preset_changed`）自动刷新活动预设名与只读快照，并在 `dispose()` 时精确移除监听，严守关闭/禁用后零驻留；同时在 `in_use` 模式下每次发送组装前兜底同步一次最新快照。
+  2. **契约与界面文案对齐**：移除生成请求层中实际不生效的 `preset_name` 参数；在预设滤镜面板说明中明确标注“预设来源仅用于筛选复用提示词条目，实际模型与采样参数始终跟随酒馆当前连接”。
 
 ---
 
-## 3. Core Data Models (`src/types/`)
+## 3. 验证与文档收口清单
 
-```ts
-export type PromptPlacement = 'before_history' | 'after_history' | 'post_user';
-
-export interface QuickPromptCapsule {
-  id: string;
-  label: string;
-  prompt: string;
-  action: 'fill' | 'send';
-}
-
-export interface PromptPack {
-  id: string;
-  name: string;
-  category: string;
-  description?: string;
-  enabled: boolean;
-  order: number;
-  role: 'system' | 'user' | 'assistant';
-  placement: PromptPlacement;
-  content: string;
-  quickPrompts: QuickPromptCapsule[];
-  builtin?: boolean;
-  updatedAt: number;
-}
-
-export interface PresetLensProfile {
-  presetName: string;
-  /** Prompt IDs explicitly enabled inside the workbench for this preset */
-  selectedPromptIds: string[];
-  updatedAt: number;
-}
-
-export interface WorkbenchMessage {
-  id: string;
-  role: 'user' | 'assistant' | 'system';
-  content: string;
-  reasoning?: string;
-  createdAt: number;
-  status?: 'streaming' | 'done' | 'stopped' | 'error';
-  errorMessage?: string;
-}
-
-export interface ScratchpadItem {
-  id: string;
-  title: string;
-  content: string;
-  sourceThreadId?: string;
-  updatedAt: number;
-}
-
-export interface WorkbenchConfigDocument {
-  schemaVersion: 1;
-  storageMode: 'server_files' | 'indexeddb';
-  presetSourceMode: 'in_use' | 'named';
-  selectedNamedPreset: string;
-  presetProfiles: Record<string, PresetLensProfile>;
-  promptPacks: PromptPack[];
-  scratchpad: ScratchpadItem[];
-}
-```
-
----
-
-## 4. Deterministic Prompt Assembly Order (`src/domain/promptAssembler.ts`)
-
-Given `(presetSnapshot, lensProfile, activePromptPacks, threadHistory, currentUserInput)`, `assembleOrderedPrompts` MUST be a pure, unit-tested function producing `RolePrompt[]`:
-
-1. **Preset Pre-History Prompts**: Prompts from `presetSnapshot.prompts` whose `id` is in `lensProfile.selectedPromptIds` and that are positioned before `'chatHistory'` (excluding `in_chat` prompts with `depth === 0`), preserving preset order. *(Default initialization when a preset has no saved `lensProfile` yet: select nothing by default or provide one-click "Select Currently Enabled Non-Placeholder Prompts" / "Clear All" buttons in the Preset Lens panel so the user has explicit control).*
-2. **`before_history` Prompt Packs**: Enabled packs with `placement === 'before_history'`, sorted by `order` ascending.
-3. **Thread History**: Completed messages from `threadHistory` (`role` + `content`, omitting empty/errored placeholders).
-4. **`after_history` Prompt Packs**: Enabled packs with `placement === 'after_history'`, sorted by `order` ascending.
-5. **Current User Input**: `{ role: 'user', content: currentUserInput }` (when non-empty).
-6. **Preset Post-History / Tail Prompts**: Selected preset prompts appearing after `'chatHistory'` or with `position.type === 'in_chat'` (e.g. anti-truncation suffixes), preserving relative order.
-7. **`post_user` Prompt Packs**: Enabled packs with `placement === 'post_user'`, sorted by `order` ascending.
-
-*Note*: Pass `ordered_prompts: assembledPrompts` and `max_chat_history: 0` (or omit `'chat_history'` placeholder from `ordered_prompts` and pass `user_input: ''` when the user turn is already included in `ordered_prompts`—verify that `user_input` is not duplicated at the tail! Per `TavernHelper` contract: if `user_input` is omitted/`undefined`, `ordered_prompts` is sent verbatim in exact order without appending an extra empty user message).
-
----
-
-## 5. UI & Responsive UX Requirements (`src/ui/`)
-
-1. **Scoped Styling**: Prefix all CSS classes with `st-cw-` (and/or Vue `<style scoped>`) with high-contrast dark theme variables so SillyTavern host styles never bleed into workbench controls and workbench styles never affect SillyTavern's chat DOM.
-2. **Layout Modes**:
-   - **Desktop (`>= 1024px`)**:
-     - `full` mode: full-viewport modal overlay (`z-index` above chat, below toastr) with resizable or balanced Left (`ChatPane`) + Right (`PromptPacksPane` | `PresetLensPane` | `ScratchpadPane` tabs).
-     - `docked` mode: right-side drawer (`width: min(560px, 48vw)`) leaving SillyTavern's main chat visible on the left.
-   - **Mobile / Tablet (`< 1024px`)**:
-     - Full-height `100dvh` single-column view with top/bottom touch navigation tabs (`💬 对话`, `🧱 积木`, `🎛️ 预设滤镜`, `📋 草稿`), touch targets `>= 40px`.
-3. **Collapsed-by-Default Header Summary**:
-   - Top of `ChatPane` displays a compact single-line summary bar showing active preset name, count of retained preset entries, and count of active Prompt Packs.
-   - Clicking the summary bar toggles a collapsible drawer containing quick Preset Lens switches and an expandable **Assembled Prompt Preview** (showing exact `role`, source badge `[Preset]` / `[Pack]` / `[History]`, character count, and collapsible content).
-4. **Customizable Quick-Prompt Capsules**:
-   - Above the chat textarea, render capsules aggregated from all currently enabled Prompt Packs (`pack.quickPrompts`).
-   - Clicking a capsule with `action === 'fill'` inserts/appends `capsule.prompt` into the textarea and focuses it; `action === 'send'` immediately dispatches it (disabled while streaming).
-   - Inside `PromptPacksPane`, users can freely add, edit, reorder, or delete any number of capsules on any Prompt Pack, edit built-in packs (saving user overrides locally), create new packs, and import/export single packs or full pack libraries as `.json`.
-
----
-
-## 6. Verification & Closeout Checklist for Coding Session
-
-1. **Branch**: Work on `feat/phase1-foundation` branched from `main`.
-2. **Automated Checks** (`npm test` & `npm run build`):
-   - `vue-tsc --noEmit` passes with zero errors.
-   - `vitest run` covers:
-     - `promptAssembler.test.ts` (pre/post `chatHistory` split, `in_chat` tail ordering, `before_history` / `after_history` / `post_user` pack slots, no duplicate user message);
-     - `storage.test.ts` (UTF-8 Chinese JSON base64 round-trip, ASCII filename sanitizer/validator, Data Maid `character_attachments['__st_card_workbench__']` pointer sync, `IndexedDB` fallback/adapter parity, JSON pack import/export validation);
-     - `tavernHelperBridge.test.ts` (stream listener filtering by `generationId`, cleanup in `finally` on success/error/stop, graceful missing-`TavernHelper` handling).
-   - `vite build` produces deterministic `dist/index.js` and `dist/index.css`.
-   - `node scripts/check-privacy.mjs` passes with 0 findings (after `dist/` is built and staged).
-3. **Documentation Sync**:
-   - Update [docs/ARCHITECTURE.md](ARCHITECTURE.md): mark Phase 1 `Completed`, move Phase 1 modules & contracts into `Current Implemented Baseline`, and remove/archive this `ACTIVE_PHASE_SPEC.md` (or mark completed) upon merge authorization.
+1. **自动化门禁全绿（`npm run verify`）**：
+   - 使用纯合成测试夹具（严禁包含真实卡、预设、路径或凭据）补充覆盖上述五条工作流的核心边界用例：原生静默流式生成与零毫秒取消、生成中途切换对话/存储的定向落盘、重生成报错保留旧正文、单文件读错隔离与核心读错禁写保护、本页并发保存合并、备份读写失败中止、存储先写后切与按 ID 合并、打开态预设变更同步与卸载清理。
+   - 确保类型检查、全部单元/集成测试、生产构建（`dist/index.js` 与 `dist/index.css` 同步更新）及 `node scripts/check-privacy.mjs`（0 findings）全部通过。
+2. **架构台账同步（[docs/ARCHITECTURE.md](ARCHITECTURE.md)）**：
+   - 将 Phase 1 状态更新为已完成待合入评审，把已落地的模块能力与上述稳健性机制移入 `Current Implemented Baseline`；
+   - 同步修正 Anchor 1 与 Anchor 5 中关于 `TavernHelper.generateRaw` 的旧表述，对齐“SillyTavern 原生 Chat Completion 静默生成通道 + 只读预设提示词投影”的真实架构，确保文档与 `HEAD` 零偏差。
+3. **分支提交与推送**：
+   - 在 `feat/phase1-foundation` 完成验证后直接提交并推送至 `origin/feat/phase1-foundation`；未经用户显式授权，不得合入 `main`。

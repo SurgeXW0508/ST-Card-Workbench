@@ -1,6 +1,6 @@
 # ST-Card-Workbench — Development Guidelines
 
-> Read both this file and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before modifying, testing, or committing changes in this repository.
+> **Session Onboarding**: Always read this file and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) first. When an active phase specification exists at [docs/ACTIVE_PHASE_SPEC.md](docs/ACTIVE_PHASE_SPEC.md), treat it as the authoritative implementation contract for the current phase.
 
 ---
 

@@ -9,7 +9,7 @@
 | Phase | Scope Summary | Status | Notes |
 | --- | --- | --- | --- |
 | **Phase 0** | Repository bootstrap, hygiene check script, and master architecture anchors | **Completed** | `AGENTS.md`, `.gitignore`, `scripts/check-privacy.mjs`, and this ledger established |
-| **Phase 1** | Extension shell (`#extensionsMenu`), responsive container, storage abstraction, Preset Lens streaming chat, and Prompt Packs | **In Design** | Active phase |
+| **Phase 1** | Extension shell (`#extensionsMenu`), responsive container, storage abstraction, Preset Lens streaming chat, and Prompt Packs | **Ready for Coding** | Spec locked in [ACTIVE_PHASE_SPEC.md](ACTIVE_PHASE_SPEC.md) |
 | **Phase 2** | Card/Worldbook/Regex asset IO, on-demand read tools, Staging Diff approval, and snapshot rollback | **Planned** | — |
 | **Phase 3** | Modern MVU (Zod Schema) single-source generation and live sandbox preview for status bars & micro-UI widgets | **Planned** | — |
 | **Phase 4** | Side-docked `[Workbench_Test]` live chat audition, World Info dry-run inspection, and one-click error feedback | **Planned** | — |

@@ -27,3 +27,17 @@ This is a public repository. Keep all committed code, tests, fixtures, bundles (
    - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the single authoritative architecture and milestone ledger.
    - At the completion of every phase or architectural change, update [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) in the same milestone: move delivered modules from `Planned Roadmap` into `Current Implemented Baseline` and remove outdated assumptions so documentation never conflicts with `HEAD`.
 4. **Branching, Auto-Push & Release Discipline**: Develop and verify on feature/stage branches with reproducible `dist/` builds and passing checks (`vue-tsc`, tests, and `node scripts/check-privacy.mjs` with 0 findings). Once local code changes on the working branch are complete and all checks pass, automatically commit and push the working branch to `origin` (`git push -u origin <branch>`) without waiting for a separate push confirmation. Still require explicit user authorization before merging into `main`, publishing releases, or altering deployment branches.
+
+---
+
+## 3. Engineering Pragmatism & Plan-Before-Code Workflow
+
+1. **Personal-Tool Scope & Core Asset Red Line**:
+   - Target personal authoring needs rather than consumer multi-tenant requirements. Skip complex state machines, cross-device/multi-tab conflict locks, or heavy defensive scaffolding when an edge case can be resolved via refresh, retry, or a button click—**provided failures never silently lose, truncate, or overwrite core user data assets** (cards, worldbooks, Prompt Packs, Preset Lens profiles, Scratchpad notes, and threads).
+2. **Architectural Health & Closed-Loop Lifecycles**:
+   - Pragmatic scope never lowers architectural standards. Keep modules decoupled, maintainable, and extensible, with clear single-owner data flow and closed-loop lifecycles (clean setup/teardown, bounded listeners/timers, predictable performance, and async requests/saves bound to their originating target).
+3. **Assess-and-Plan Gate**:
+   - Unless the user explicitly asks to modify code directly, always assess the problem first and produce a **medium-granularity Markdown plan** for approval before changing runtime code.
+4. **Plan Granularity Standard**:
+   - **Not Too Coarse (Converged Direction)**: Never leave an open-ended list of options (`A–G`) for ad-hoc selection during coding. Lock onto the **single best direction** when one is clearly optimal; only when 2 directions have genuine implementation trade-offs, narrow to those top candidates with clear decision criteria and bounded room to choose.
+   - **Not Too Fine (Macro Contracts, Not Line-Level Edits)**: Define subsystem responsibilities, invariants, and macro workflows (e.g., how prompts assemble, how asset/storage lifecycles settle) without prescribing exact file names, function signatures, or step-by-step line edits—giving the coding model room to fit the actual codebase cleanly within firm boundaries.

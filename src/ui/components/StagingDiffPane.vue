@@ -514,14 +514,14 @@ function getKindLabel(op: PatchOperation): string {
         </button>
       </div>
 
-      <!-- Conflict Banner with 3 Required Exits (§2.2 item 3) -->
+      <!-- Conflict Banner with 3 Required Exits (§2.2 item 3 + P1-2 unconfirmed read-back) -->
       <div
         v-if="store.lastWriteOutcome.value?.status === 'conflict'"
         class="st-cw-banner st-cw-banner--warn"
         style="flex-direction: column; align-items: stretch;"
       >
         <div>
-          <strong>检测到外部修改冲突，已暂停整批落盘（未覆盖任何资产）：</strong>
+          <strong>检测到基线冲突或写入待核对，已暂停整批落盘：</strong>
           <ul class="st-cw-conflict-list">
             <li v-for="c in store.lastWriteOutcome.value.conflicts" :key="c.diffId">
               <strong>{{ c.summary }}</strong>：{{ c.reason }}
@@ -532,6 +532,7 @@ function getKindLabel(op: PatchOperation): string {
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm"
+            :disabled="store.isWritingAsset.value || store.isGenerating.value"
             @click="store.refreshLatestState()"
           >
             1. 重新加载最新资产
@@ -539,6 +540,7 @@ function getKindLabel(op: PatchOperation): string {
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm"
+            :disabled="store.isWritingAsset.value || store.isGenerating.value"
             @click="openSaveCopyForm"
           >
             2. 另存为新角色卡副本
@@ -546,7 +548,7 @@ function getKindLabel(op: PatchOperation): string {
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
-            :disabled="store.isWritingAsset.value"
+            :disabled="store.isWritingAsset.value || store.isGenerating.value"
             @click="handleForceOverwriteConflicts"
           >
             3. 仅对冲突项确认强制覆盖
@@ -565,7 +567,7 @@ function getKindLabel(op: PatchOperation): string {
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
-            :disabled="store.isWritingAsset.value"
+            :disabled="store.isWritingAsset.value || store.isGenerating.value"
             @click="handleSkipSnapshotAndApply"
           >
             不留快照继续写入
@@ -592,7 +594,7 @@ function getKindLabel(op: PatchOperation): string {
             v-if="store.lastWriteOutcome.value.preWriteSnapshotId"
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-            :disabled="store.isWritingAsset.value"
+            :disabled="store.isWritingAsset.value || store.isGenerating.value"
             @click="handleRollbackPartialFailure(store.lastWriteOutcome.value.preWriteSnapshotId!)"
           >
             一键回滚至写前快照
@@ -642,7 +644,7 @@ function getKindLabel(op: PatchOperation): string {
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-            :disabled="!saveCopyName.trim() || store.isWritingAsset.value"
+            :disabled="!saveCopyName.trim() || store.isWritingAsset.value || store.isGenerating.value"
             @click="submitSaveAsCopy"
           >
             确认另存副本

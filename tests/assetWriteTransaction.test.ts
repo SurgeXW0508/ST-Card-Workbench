@@ -128,6 +128,8 @@ function createTxHarness() {
   let silentCardMergeDrop = false;
   let failCardGetAfterCalls: number | null = null;
   let cardGetCallCount = 0;
+  let failWorldInfoGetOnCall: { call: number; status: number } | null = null;
+  let worldInfoGetCallCount = 0;
 
   function mergeDeep(target: Record<string, unknown>, patch: Record<string, unknown>) {
     for (const [k, v] of Object.entries(patch)) {
@@ -215,6 +217,10 @@ function createTxHarness() {
       return new Response(path, { status: 200 });
     }
     if (url === '/api/worldinfo/get') {
+      worldInfoGetCallCount++;
+      if (failWorldInfoGetOnCall && worldInfoGetCallCount === failWorldInfoGetOnCall.call) {
+        return new Response('Service Unavailable', { status: failWorldInfoGetOnCall.status });
+      }
       const wb = diskWorldbooks.get(body.name) ?? { entries: {} };
       return new Response(JSON.stringify(wb), { status: 200 });
     }
@@ -244,6 +250,10 @@ function createTxHarness() {
     setFailCardGetAfterCalls: (limit: number | null) => {
       cardGetCallCount = 0;
       failCardGetAfterCalls = limit;
+    },
+    setFailWorldInfoGetOnCall: (rule: { call: number; status: number } | null) => {
+      worldInfoGetCallCount = 0;
+      failWorldInfoGetOnCall = rule;
     },
   };
 }
@@ -888,5 +898,129 @@ describe('AssetWriteTransaction — op-level conflict detection, partial failure
     );
     expect(updateOp).not.toBeNull();
     expect(updateOp!.fields.key).toEqual(['/fox{1,2}/i', 'wolf']);
+  });
+
+  it('P1-2 (final closure): converts post-write 503 read-back on worldbook_add and card-only greeting_add into existing conflict state and prevents blind duplicate insertion on retry', async () => {
+    const h = createTxHarness();
+    const { createWorkbenchStore } = await import('@/state/workbenchStore');
+    const { ThreadRepository } = await import('@/services/storage');
+
+    const storeStorage = createMemoryStorage();
+    const store = createWorkbenchStore({
+      hostAssetBridge: h.bridge,
+      storageFactory: () => storeStorage,
+    });
+    await store.initialize();
+    await store.bindActiveThreadToExistingCard('Alice.png', 'Alice');
+    const threadId = store.activeThread.value.id;
+
+    // --- Part A: worldbook_add succeeds on saveWorldInfo, then /api/worldinfo/get returns HTTP 503 ONCE ---
+    store.activeThread.value.stagingDiff = [
+      {
+        id: 'wb_add_503',
+        op: {
+          kind: 'worldbook_add',
+          worldbookName: 'Alice_WB',
+          fields: {
+            comment: 'Unique 503 Entry',
+            key: ['entry_503'],
+            content: 'Written on first click before 503 read-back.',
+          },
+        },
+        summary: 'Add Unique 503 Entry',
+        selected: true,
+        status: 'pending',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    await store.flushSaves();
+
+    // Call #1 is pre-write fresh read inside executeOps (succeeds); Call #2 is saveWorldbookVerified read-back -> HTTP 503!
+    h.setFailWorldInfoGetOnCall({ call: 2, status: 503 });
+
+    const firstOutcome = await store.applySelectedStagingDiff();
+    expect(firstOutcome.status).toBe('conflict');
+    if (firstOutcome.status === 'conflict') {
+      expect(firstOutcome.conflicts).toHaveLength(1);
+      expect(firstOutcome.conflicts[0].diffId).toBe('wb_add_503');
+      expect(firstOutcome.conflicts[0].reason).toContain('写入请求已发出但回读确认失败');
+      expect(firstOutcome.conflicts[0].reason).toContain('刷新');
+    }
+
+    // Entry landed on disk once
+    const countOnDiskAfterFirst = Object.values(h.diskWorldbooks.get('Alice_WB')!.entries).filter(
+      (e) => e.comment === 'Unique 503 Entry',
+    ).length;
+    expect(countOnDiskAfterFirst).toBe(1);
+
+    // Store persisted item as `conflict` (never left `pending`)
+    expect(store.stagingDiffItems.value[0].status).toBe('conflict');
+    const diskAfterFirst = await new ThreadRepository(storeStorage).loadThread(threadId);
+    expect(diskAfterFirst.status === 'ok' ? diskAfterFirst.thread.stagingDiff?.[0].status : null).toBe(
+      'conflict',
+    );
+
+    // Now /api/worldinfo/get is healthy 200 again: clicking Apply directly a SECOND time MUST stay blocked as `conflict` and NEVER insert a 2nd duplicate entry!
+    h.setFailWorldInfoGetOnCall(null);
+    const secondOutcome = await store.applySelectedStagingDiff();
+    expect(secondOutcome.status).toBe('conflict');
+    const countOnDiskAfterRetry = Object.values(h.diskWorldbooks.get('Alice_WB')!.entries).filter(
+      (e) => e.comment === 'Unique 503 Entry',
+    ).length;
+    expect(countOnDiskAfterRetry).toBe(1);
+
+    // Clicking Refresh loads the latest worldbook so user sees the entry on disk, while keeping sticky unconfirmed conflict intact (never auto-resetting to pending!)
+    await store.refreshLatestState();
+    expect(
+      Object.values(store.boundAsset.value!.worldbook!.entries).some(
+        (e) => e.comment === 'Unique 503 Entry',
+      ),
+    ).toBe(true);
+    expect(store.stagingDiffItems.value[0].status).toBe('conflict');
+
+    // --- Part B: card-only greeting_add succeeds on merge-attributes (200), then post-write card read throws HTTP 500 -> conflict + no duplicate on blind retry ---
+    store.clearStagingDiff(false);
+    store.activeThread.value.stagingDiff = [
+      {
+        id: 'greet_add_500',
+        op: {
+          kind: 'greeting_add',
+          value: 'Unique Greeting Added Before Readback Fail',
+        },
+        summary: 'Add Unique Greeting',
+        selected: true,
+        status: 'pending',
+        createdAt: 2,
+        updatedAt: 2,
+      },
+    ];
+    await store.flushSaves();
+
+    // Call #1 pre-write card read succeeds; Call #2 post-write card read fails HTTP 500
+    h.setFailCardGetAfterCalls(1);
+    const cardFirst = await store.applySelectedStagingDiff();
+    expect(cardFirst.status).toBe('conflict');
+    if (cardFirst.status === 'conflict') {
+      expect(cardFirst.conflicts[0].diffId).toBe('greet_add_500');
+      expect(cardFirst.conflicts[0].reason).toContain('写入请求已发出但回读确认失败');
+    }
+    expect(
+      h.diskCards
+        .get('Alice.png')!
+        .data!.alternate_greetings!.filter((g) => g === 'Unique Greeting Added Before Readback Fail'),
+    ).toHaveLength(1);
+
+    // Recover card read; blind second Apply MUST stay blocked as conflict and NOT duplicate greeting!
+    h.setFailCardGetAfterCalls(null);
+    const cardSecond = await store.applySelectedStagingDiff();
+    expect(cardSecond.status).toBe('conflict');
+    expect(
+      h.diskCards
+        .get('Alice.png')!
+        .data!.alternate_greetings!.filter((g) => g === 'Unique Greeting Added Before Readback Fail'),
+    ).toHaveLength(1);
+
+    await store.dispose();
   });
 });

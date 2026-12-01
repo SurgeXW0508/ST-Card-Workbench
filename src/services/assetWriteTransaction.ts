@@ -15,7 +15,12 @@ import {
   verifyCardMatchesMergePayload,
 } from '@/domain/diffEngine';
 import { computeFingerprint } from '@/domain/fingerprint';
-import { HostAssetBridge, stripRedundantJsonData } from './hostAssetBridge';
+import {
+  HostAssetBridge,
+  isPostWriteReadbackError,
+  stripRedundantJsonData,
+  UNCONFIRMED_READBACK_PREFIX,
+} from './hostAssetBridge';
 import { SnapshotRepository } from './snapshotRepository';
 
 export interface ExecuteOpsParams {
@@ -179,13 +184,27 @@ export class AssetWriteTransaction {
 
       const freshAsset = freshRead.asset;
 
-      // 2. Op-level & primary-worldbook-identity conflict evaluation against fresh data (P1-3)
+      // 2. Op-level & primary-worldbook-identity conflict evaluation against fresh data (P1-3 + P1-2)
       const allConflicts = evaluateOpsAgainstFresh(
         params.items,
         freshAsset.card,
         freshAsset.worldbook,
         freshAsset.primaryWorldbookName,
       );
+      // Preserve sticky conflict items (e.g. post-write unconfirmed read-back on non-idempotent add ops)
+      // so blind retries without explicit refresh/rebaseline or forceOverwriteConflictIds never duplicate entries.
+      const detectedIds = new Set(allConflicts.map((c) => c.diffId));
+      for (const item of params.items) {
+        if (item.status === 'conflict' && !detectedIds.has(item.id)) {
+          allConflicts.push({
+            diffId: item.id,
+            summary: item.summary,
+            reason:
+              item.conflictReason ||
+              '该提案处于未确认冲突态，请先点击顶栏「刷新」核对最新内容，再决定移除或重新应用。',
+          });
+        }
+      }
       const overrideSet = params.forceOverwriteConflictIds;
       const blockingConflicts = overrideSet
         ? allConflicts.filter((c) => !overrideSet.has(c.diffId))
@@ -237,6 +256,17 @@ export class AssetWriteTransaction {
       }
       const preWriteSnapshotId = snapCheck.snapshotId;
 
+      const buildUnconfirmedReadbackConflicts = (opIds: readonly string[], detail: string) => {
+        const idSet = new Set(opIds);
+        return params.items
+          .filter((item) => idSet.has(item.id))
+          .map((item) => ({
+            diffId: item.id,
+            summary: item.summary,
+            reason: `${UNCONFIRMED_READBACK_PREFIX}（${detail}），修改可能已在磁盘生效；请先点击顶栏「刷新」核对最新内容，避免重复新增。`,
+          }));
+      };
+
       // 5. Write order: Primary Worldbook FIRST (with read-back verification), then Card merge-attributes
       let worldbookWritten = false;
       if (applied.worldbookChanged) {
@@ -253,6 +283,13 @@ export class AssetWriteTransaction {
           );
           worldbookWritten = true;
         } catch (err) {
+          if (isPostWriteReadbackError(err)) {
+            return {
+              status: 'conflict',
+              conflicts: buildUnconfirmedReadbackConflicts(applied.worldbookOpIds, err.message),
+              freshAsset,
+            };
+          }
           return {
             status: 'error',
             error: err instanceof Error ? err.message : String(err),
@@ -286,10 +323,10 @@ export class AssetWriteTransaction {
         }
       }
 
-      // 6. Post-write fresh read & mandatory card read-back field verification (P1-4 / P1-3)
-      // Whenever `worldbookWritten === true` (even on worldbook-only batches where `cardChanged === false`),
-      // any post-write card read failure MUST settle as `partial_failure` with `appliedIds: worldbookOpIds`
-      // so already-persisted worldbook diffs are accurately marked `applied` and never duplicated on retry!
+      // 6. Post-write fresh read & mandatory card read-back field verification (P1-4 / P1-3 / P1-2)
+      // - Whenever `worldbookWritten === true`, settle as `partial_failure` with `appliedIds: worldbookOpIds`.
+      // - When card-only `merge-attributes` succeeded (`200`) but post-write read-back failed, convert card ops
+      //   to `conflict` (unconfirmed read-back) to block blind duplicate retries.
       let postRead;
       try {
         postRead = await this.bridge.readFreshBoundAsset(params.avatar);
@@ -305,6 +342,13 @@ export class AssetWriteTransaction {
             freshAsset: null,
           };
         }
+        if (applied.cardChanged) {
+          return {
+            status: 'conflict',
+            conflicts: buildUnconfirmedReadbackConflicts(applied.cardOpIds, message),
+            freshAsset,
+          };
+        }
         return { status: 'error', error: message };
       }
 
@@ -318,6 +362,13 @@ export class AssetWriteTransaction {
             preWriteSnapshotId,
             error: `主世界书已验真落盘，但${message}；世界书提案已标记为已应用。`,
             freshAsset: null,
+          };
+        }
+        if (applied.cardChanged) {
+          return {
+            status: 'conflict',
+            conflicts: buildUnconfirmedReadbackConflicts(applied.cardOpIds, message),
+            freshAsset,
           };
         }
         return { status: 'error', error: message };

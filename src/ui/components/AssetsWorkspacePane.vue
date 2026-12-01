@@ -982,7 +982,7 @@ defineExpose({
           style="flex-direction: column; align-items: stretch;"
         >
           <div>
-            <strong>保存冲突（外部已修改同一项），已中止写入：</strong>
+            <strong>检测到保存冲突或写入待核对，已暂停写入：</strong>
             <ul class="st-cw-conflict-list">
               <li v-for="c in store.lastWriteOutcome.value.conflicts" :key="c.diffId">
                 {{ c.summary }}：{{ c.reason }}
@@ -990,16 +990,26 @@ defineExpose({
             </ul>
           </div>
           <div class="st-cw-toolbar-row">
-            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="store.refreshLatestState()">
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              :disabled="store.isWritingAsset.value || store.isGenerating.value"
+              @click="store.refreshLatestState()"
+            >
               1. 重新加载最新资产
             </button>
-            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="openCopyForm(null)">
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              :disabled="store.isWritingAsset.value || store.isGenerating.value"
+              @click="openCopyForm(null)"
+            >
               2. 另存为新副本
             </button>
             <button
               type="button"
               class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
-              :disabled="store.isWritingAsset.value"
+              :disabled="store.isWritingAsset.value || store.isGenerating.value"
               @click="handleForceOverwriteManualConflicts"
             >
               3. 强制覆盖冲突项
@@ -1017,6 +1027,7 @@ defineExpose({
             <button
               type="button"
               class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+              :disabled="store.isWritingAsset.value || store.isGenerating.value"
               @click="handleSkipSnapshotManualSave"
             >
               不留快照继续写入
@@ -1038,7 +1049,7 @@ defineExpose({
               v-if="store.lastWriteOutcome.value.preWriteSnapshotId"
               type="button"
               class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-              :disabled="store.isWritingAsset.value"
+              :disabled="store.isWritingAsset.value || store.isGenerating.value"
               @click="handleExecuteRollback(store.lastWriteOutcome.value.preWriteSnapshotId!)"
             >
               一键回滚至写前快照

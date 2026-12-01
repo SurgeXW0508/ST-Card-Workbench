@@ -234,7 +234,7 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm"
-            :disabled="store.isWritingAsset.value"
+            :disabled="store.isWritingAsset.value || store.isGenerating.value"
             @click="triggerImportBackup"
           >
             从 JSON 合并恢复

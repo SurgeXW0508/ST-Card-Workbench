@@ -72,7 +72,7 @@ import {
   type BoundGenerationTarget,
   type ProtocolContinuationConfig,
 } from '@/services/generationRunner';
-import { HostAssetBridge } from '@/services/hostAssetBridge';
+import { HostAssetBridge, UNCONFIRMED_READBACK_PREFIX } from '@/services/hostAssetBridge';
 import {
   getHostWorkbenchSettings,
   notifyHost,
@@ -286,7 +286,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   let initPromise: Promise<void> | null = null;
   let unsubscribeHostAssets: (() => void) | null = null;
   let assetLoadSeq = 0;
+  let writeTxWriting = false;
   const activeWriteSettlements = new Set<Promise<unknown>>();
+
+  function syncWritingAssetFlag(): void {
+    isWritingAsset.value = writeTxWriting || activeWriteSettlements.size > 0;
+  }
 
   let unsubscribeQueue = persistenceQueue.subscribe((snap) => {
     saveStatus.value = snap.status;
@@ -299,7 +304,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   });
 
   const unsubscribeWriteTx = writeTx.subscribe((writing) => {
-    isWritingAsset.value = writing;
+    writeTxWriting = writing;
+    syncWritingAssetFlag();
   });
 
   const isCoreReadOnly = computed(() => coreReadError.value !== null);
@@ -522,16 +528,31 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function trackAssetWrite<T>(task: () => Promise<T>): Promise<T> {
+    let settleDone!: () => void;
+    const token = new Promise<void>((resolve) => {
+      settleDone = resolve;
+    });
+    activeWriteSettlements.add(token);
+    syncWritingAssetFlag();
+
     let promise: Promise<T>;
     try {
       promise = task();
     } catch (err) {
+      activeWriteSettlements.delete(token);
+      syncWritingAssetFlag();
+      settleDone();
       return Promise.reject(err);
     }
-    const tracked = promise.catch(() => undefined);
-    activeWriteSettlements.add(tracked);
+
+    const tracked = promise.then(
+      () => undefined,
+      () => undefined,
+    );
     void tracked.finally(() => {
-      activeWriteSettlements.delete(tracked);
+      activeWriteSettlements.delete(token);
+      syncWritingAssetFlag();
+      settleDone();
     });
     return promise;
   }
@@ -731,7 +752,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
           item.conflictReason = conflict.reason;
           changed = true;
         }
-      } else if (item.status === 'conflict') {
+      } else if (
+        item.status === 'conflict' &&
+        !item.conflictReason?.startsWith(UNCONFIRMED_READBACK_PREFIX)
+      ) {
         item.status = 'pending';
         item.conflictReason = undefined;
         changed = true;
@@ -1407,8 +1431,11 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (!canMutate() || threadReadError.value !== null) {
       return { ok: false, error: '当前处于只读态或对话加载失败，无法新建角色卡' };
     }
+    if (isGenerating.value) {
+      return { ok: false, error: '正在生成回复，请等待生成结束或先停止后再新建角色卡' };
+    }
     if (isWritingAsset.value) {
-      return { ok: false, error: '正在写入宿主资产，请等待写入完成后再新建角色卡' };
+      return { ok: false, error: '正在写入宿主资产或切换存储，请等待完成后再新建角色卡' };
     }
     const name = params.name.trim();
     if (!name) {
@@ -1582,7 +1609,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   async function triggerOrganizeIntoPatch(excerpt?: string): Promise<void> {
-    if (blockIfGenerating('整理改卡提案')) return;
+    if (blockIfGenerating('整理改卡提案') || blockIfWritingAsset('整理改卡提案')) return;
     if (boundAssetBlockReason.value) {
       threadActionError.value = boundAssetBlockReason.value;
       return;
@@ -1734,6 +1761,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (isGenerating.value) {
       return { status: 'error', error: '正在生成回复，请等待生成结束或先停止后再应用待审提案。' };
     }
+    if (isWritingAsset.value) {
+      return { status: 'error', error: '正在写入宿主资产或切换存储，请等待完成后再应用待审提案。' };
+    }
 
     if (!originAvatar) {
       return { status: 'error', error: '当前会话未绑定角色卡' };
@@ -1873,6 +1903,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const originQueue = persistenceQueue;
     const originRepo = snapshotRepo;
 
+    if (isGenerating.value) {
+      return { status: 'error', error: '正在生成回复，请等待生成结束或先停止后再保存修改。' };
+    }
+    if (isWritingAsset.value) {
+      return { status: 'error', error: '正在写入宿主资产或切换存储，请等待完成后再保存修改。' };
+    }
+
     if (!originAvatar) {
       return { status: 'error', error: '当前会话未绑定角色卡' };
     }
@@ -1956,6 +1993,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const originStorage = storage;
     const originQueue = persistenceQueue;
     const originRepo = snapshotRepo;
+
+    if (isGenerating.value) {
+      return { status: 'error', error: '正在生成回复，请等待生成结束或先停止后再绑定主世界书。' };
+    }
+    if (isWritingAsset.value) {
+      return { status: 'error', error: '正在写入宿主资产或切换存储，请等待完成后再绑定主世界书。' };
+    }
 
     if (!originAvatar) {
       return { status: 'error', error: '当前会话未绑定角色卡' };
@@ -2079,6 +2123,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const originQueue = persistenceQueue;
     const originRepo = snapshotRepo;
 
+    if (isGenerating.value) {
+      return { status: 'error', error: '正在生成回复，请等待生成结束或先停止后再执行回滚。' };
+    }
+    if (isWritingAsset.value) {
+      return { status: 'error', error: '正在写入宿主资产或切换存储，请等待完成后再执行回滚。' };
+    }
+
     if (!originAvatar) {
       return { status: 'error', error: '当前会话未绑定角色卡' };
     }
@@ -2154,6 +2205,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const originStorage = storage;
     const originQueue = persistenceQueue;
     const originRepo = snapshotRepo;
+
+    if (isGenerating.value) {
+      return { ok: false, error: '正在生成回复，请等待生成结束或先停止后再另存为新卡副本。' };
+    }
+    if (isWritingAsset.value) {
+      return { ok: false, error: '正在写入宿主资产或切换存储，请等待完成后再另存为新卡副本。' };
+    }
 
     if (!sourceAvatar) {
       return { ok: false, error: '当前会话未绑定角色卡' };
@@ -2455,6 +2513,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (generationRunner.isRunning()) {
       return '已有生成任务正在进行中。';
     }
+    if (isWritingAsset.value) {
+      return '正在写入宿主资产或切换存储，请等待完成后再发送或重新生成。';
+    }
     if (boundAssetBlockReason.value) {
       return boundAssetBlockReason.value;
     }
@@ -2736,8 +2797,11 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (!canMutate()) {
       return { ok: false, errors: ['工作台处于只读错误态，无法执行合并恢复。'] };
     }
+    if (isGenerating.value) {
+      return { ok: false, errors: ['正在生成回复，请等待生成结束或先停止后再执行合并恢复。'] };
+    }
     if (isWritingAsset.value) {
-      return { ok: false, errors: ['正在写入宿主资产，请等待写入完成后再执行合并恢复。'] };
+      return { ok: false, errors: ['正在写入宿主资产或切换存储，请等待完成后再执行合并恢复。'] };
     }
 
     const originStorage = storage;
@@ -2783,64 +2847,73 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   async function switchStorageMode(nextMode: StorageMode, migrateCurrentData = false): Promise<void> {
     if (disposed || nextMode === storageMode.value) return;
     if (isWritingAsset.value) {
-      throw new Error('正在写入宿主资产，无法切换存储模式，请等待写入完成后重试。');
+      throw new Error('正在写入宿主资产或切换存储，无法切换存储模式，请等待完成后重试。');
     }
 
-    await generationRunner.stopAndWait();
-    if (disposed || isWritingAsset.value) {
-      throw new Error('正在写入宿主资产，无法切换存储模式，请等待写入完成后重试。');
-    }
+    return trackAssetWrite(async () => {
+      await generationRunner.stopAndWait();
+      if (disposed) return;
 
-    if (coreReadError.value === null) {
-      const flushResult = await persistenceQueue.flushAll();
-      if (!flushResult.ok) {
-        const detail = flushResult.errors.map((e) => `${e.fileName}: ${e.message}`).join('；');
-        throw new Error(`源存储落盘失败，已中止切换：${detail}`);
+      if (coreReadError.value === null) {
+        const flushResult = await persistenceQueue.flushAll();
+        if (!flushResult.ok) {
+          const detail = flushResult.errors.map((e) => `${e.fileName}: ${e.message}`).join('；');
+          throw new Error(`源存储落盘失败，已中止切换：${detail}`);
+        }
+      } else if (migrateCurrentData) {
+        throw new Error('当前源存储处于读取错误状态，无法执行迁移；请取消勾选迁移或先修复源存储。');
       }
-    } else if (migrateCurrentData) {
-      throw new Error('当前源存储处于读取错误状态，无法执行迁移；请取消勾选迁移或先修复源存储。');
-    }
 
-    const candidateStorage = storageFactory(nextMode);
-    try {
-      await transferService.verifyStorageReadable(candidateStorage);
+      if (disposed) return;
 
-      if (migrateCurrentData) {
-        await transferService.migrateStorage(
-          storage,
-          candidateStorage,
-          persistenceQueue,
-          snapshotConfig(),
-        );
+      const candidateStorage = storageFactory(nextMode);
+      try {
+        await transferService.verifyStorageReadable(candidateStorage);
+
+        if (migrateCurrentData) {
+          await transferService.migrateStorage(
+            storage,
+            candidateStorage,
+            persistenceQueue,
+            snapshotConfig(),
+          );
+        }
+      } catch (err) {
+        candidateStorage.dispose?.();
+        throw err;
       }
-    } catch (err) {
-      candidateStorage.dispose?.();
-      throw err;
-    }
 
-    // All verification and optional merge-writes succeeded: now commit swap.
-    clearBoundAssetProjection();
-    const previousStorage = storage;
-    const previousQueue = persistenceQueue;
+      if (disposed) {
+        candidateStorage.dispose?.();
+        return;
+      }
 
-    unsubscribeQueue();
-    previousQueue.close();
-    previousStorage.dispose?.();
+      // All verification and optional merge-writes succeeded: now commit swap.
+      clearBoundAssetProjection();
+      const previousStorage = storage;
+      const previousQueue = persistenceQueue;
 
-    storage = candidateStorage;
-    persistenceQueue = new PersistenceQueue(storage);
-    threadRepo = new ThreadRepository(storage);
-    snapshotRepo = new SnapshotRepository(storage);
-    unsubscribeQueue = persistenceQueue.subscribe((snap) => {
-      saveStatus.value = snap.status;
-      lastSaveError.value = snap.lastError;
+      unsubscribeQueue();
+      previousQueue.close();
+      previousStorage.dispose?.();
+
+      storage = candidateStorage;
+      persistenceQueue = new PersistenceQueue(storage);
+      threadRepo = new ThreadRepository(storage);
+      snapshotRepo = new SnapshotRepository(storage);
+      unsubscribeQueue = persistenceQueue.subscribe((snap) => {
+        saveStatus.value = snap.status;
+        lastSaveError.value = snap.lastError;
+      });
+
+      storageMode.value = nextMode;
+      config.storageMode = nextMode;
+      writeLocalStorageMode(nextMode, storagePrefDeps);
+
+      if (!disposed) {
+        await loadFromCurrentStorage();
+      }
     });
-
-    storageMode.value = nextMode;
-    config.storageMode = nextMode;
-    writeLocalStorageMode(nextMode, storagePrefDeps);
-
-    await loadFromCurrentStorage();
   }
 
   /**

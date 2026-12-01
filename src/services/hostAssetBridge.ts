@@ -55,6 +55,31 @@ export type DuplicateCardResult =
   | { status: 'ok'; avatar: string }
   | { status: 'source_missing' };
 
+export const UNCONFIRMED_READBACK_PREFIX = '写入请求已发出但回读确认失败';
+
+/**
+ * Thrown when a host write request itself returned normally, but the immediately following
+ * read-back verification failed (e.g. HTTP 503, transport error, invalid JSON) leaving disk
+ * state unconfirmed (P1-2). Callers convert affected items into existing `conflict` state to
+ * prevent blind duplicate retries of non-idempotent add ops.
+ */
+export class PostWriteReadbackError extends Error {
+  public readonly isPostWriteReadbackUnconfirmed = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'PostWriteReadbackError';
+  }
+}
+
+export function isPostWriteReadbackError(err: unknown): err is PostWriteReadbackError {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      (err as { isPostWriteReadbackUnconfirmed?: unknown }).isPostWriteReadbackUnconfirmed === true,
+  );
+}
+
 const SELF_WRITE_GRACE_MS = 2000;
 
 /**
@@ -496,23 +521,50 @@ export class HostAssetBridge {
         }
       }
 
-      // Mandatory read-back verification against server disk state
-      const verifyResp = await this.fetchImpl('/api/worldinfo/get', {
-        method: 'POST',
-        headers: this.buildJsonHeaders(),
-        body: JSON.stringify({ name }),
-      });
+      // Mandatory read-back verification against server disk state.
+      // Once the save request above returned normally, any transport/HTTP/parse failure here leaves
+      // disk state unconfirmed -> throw PostWriteReadbackError so callers convert ops to `conflict`.
+      let verifyResp: Response;
+      try {
+        verifyResp = await this.fetchImpl('/api/worldinfo/get', {
+          method: 'POST',
+          headers: this.buildJsonHeaders(),
+          body: JSON.stringify({ name }),
+        });
+      } catch (err) {
+        throw new PostWriteReadbackError(
+          `世界书「${name}」写后回读网络异常（${err instanceof Error ? err.message : String(err)}）`,
+        );
+      }
 
       if (!verifyResp.ok) {
-        throw new Error(`世界书「${name}」写后回读失败（HTTP ${verifyResp.status}）`);
+        throw new PostWriteReadbackError(
+          `世界书「${name}」写后回读失败（HTTP ${verifyResp.status}）`,
+        );
       }
 
-      const readBack = (await verifyResp.json()) as RawWorldbookData;
+      let readBack: RawWorldbookData;
+      try {
+        readBack = (await verifyResp.json()) as RawWorldbookData;
+      } catch (err) {
+        throw new PostWriteReadbackError(
+          `世界书「${name}」写后回读 JSON 解析失败（${err instanceof Error ? err.message : String(err)}）`,
+        );
+      }
+
       if (!readBack || typeof readBack !== 'object' || !readBack.entries) {
-        throw new Error(`世界书「${name}」回读数据格式无效，写入未确认`);
+        throw new PostWriteReadbackError(`世界书「${name}」回读数据格式无效，写入未确认`);
       }
 
-      const actualFingerprint = computeFingerprint(readBack);
+      let actualFingerprint: string;
+      try {
+        actualFingerprint = computeFingerprint(readBack);
+      } catch (err) {
+        throw new PostWriteReadbackError(
+          `世界书「${name}」写后回读校验异常（${err instanceof Error ? err.message : String(err)}）`,
+        );
+      }
+
       if (actualFingerprint !== expectedFingerprint) {
         throw new Error(
           `世界书「${name}」写后回读指纹校验不一致，写入可能已被拒绝或失败`,

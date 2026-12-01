@@ -101,6 +101,7 @@ async function handleDeleteThread(): Promise<void> {
 async function handleSend(): Promise<void> {
   if (
     props.store.isGenerating.value ||
+    props.store.isWritingAsset.value ||
     props.store.threadReadError.value !== null ||
     Boolean(props.store.boundAssetBlockReason.value) ||
     !props.store.draftInput.value.trim()
@@ -125,6 +126,7 @@ async function handleQuickPromptClick(chip: ActiveQuickPromptChip): Promise<void
   if (chip.action === 'send') {
     if (
       props.store.isGenerating.value ||
+      props.store.isWritingAsset.value ||
       props.store.threadReadError.value !== null ||
       Boolean(props.store.boundAssetBlockReason.value) ||
       !props.store.generationAvailable.value
@@ -366,7 +368,11 @@ defineExpose({
         v-for="msg in store.activeThread.value.messages"
         :key="msg.id"
         :message="msg"
-        :is-busy="store.isGenerating.value || Boolean(store.boundAssetBlockReason.value)"
+        :is-busy="
+          store.isGenerating.value ||
+          store.isWritingAsset.value ||
+          Boolean(store.boundAssetBlockReason.value)
+        "
         :has-bound-card="Boolean(store.boundAsset.value)"
         @edit="(id, content) => store.editMessage(id, content)"
         @delete="(id) => store.deleteMessage(id)"
@@ -425,6 +431,7 @@ defineExpose({
           :disabled="
             chip.action === 'send' &&
             (store.isGenerating.value ||
+              store.isWritingAsset.value ||
               !store.generationAvailable.value ||
               store.threadReadError.value !== null ||
               Boolean(store.boundAssetBlockReason.value))
@@ -468,6 +475,7 @@ defineExpose({
             :disabled="
               !store.draftInput.value.trim() ||
               !store.generationAvailable.value ||
+              store.isWritingAsset.value ||
               store.threadReadError.value !== null ||
               Boolean(store.boundAssetBlockReason.value)
             "

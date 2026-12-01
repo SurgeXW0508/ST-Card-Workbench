@@ -1742,4 +1742,245 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
 
     await store.dispose();
   });
+
+  it('P1-1 (final closure): keeps isWritingAsset true through post-writeTx persistOriginThread settlement and blocks regenerateAssistantMessage & sendUserMessage so applied diffs never revert to pending', async () => {
+    const files = new Map<string, string>();
+    let holdThreadSave: (() => void) | null = null;
+    let threadSaveEntered: (() => void) | null = null;
+    let targetThreadFile = '';
+
+    const storage: WorkbenchStorageProvider & { files: Map<string, string> } = {
+      mode: 'server_files',
+      files,
+      async loadJson<T>(fileName: string): Promise<T | null> {
+        const raw = files.get(fileName);
+        return raw ? (JSON.parse(raw) as T) : null;
+      },
+      async saveJson<T>(fileName: string, data: T): Promise<void> {
+        if (targetThreadFile && fileName === targetThreadFile && holdThreadSave) {
+          threadSaveEntered?.();
+          await new Promise<void>((resolve) => {
+            holdThreadSave = resolve;
+          });
+        }
+        files.set(fileName, JSON.stringify(data));
+      },
+      async deleteFile(fileName: string): Promise<void> {
+        files.delete(fileName);
+      },
+      async listTrackedFiles(): Promise<string[]> {
+        return Array.from(files.keys()).sort();
+      },
+    };
+
+    const diskCards = new Map<string, RawCharacterCard>([
+      ['Alice.png', JSON.parse(JSON.stringify(makeAsset('Alice.png', 'Alice V0').card))],
+    ]);
+    const diskWbs = new Map<string, RawWorldbookData>([
+      ['Alice_WB', JSON.parse(JSON.stringify(makeAsset('Alice.png', 'Alice V0').worldbook!))],
+    ]);
+
+    const context: SillyTavernContext = {
+      characters: [{ avatar: 'Alice.png', name: 'Alice' }],
+      constants: { unset: DEFAULT_UNSET_SENTINEL },
+      getRequestHeaders: () => ({}),
+      updateWorldInfoList: vi.fn(async () => undefined),
+      getWorldInfoNames: () => Array.from(diskWbs.keys()),
+      saveWorldInfo: vi.fn(async () => undefined),
+      reloadWorldInfoEditor: vi.fn(),
+      getOneCharacter: vi.fn(async () => undefined),
+      getCharacters: vi.fn(async () => undefined),
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (url === '/api/settings/get') {
+        return new Response(JSON.stringify({ world_names: Array.from(diskWbs.keys()) }), { status: 200 });
+      }
+      if (url === '/api/characters/get') {
+        const c = diskCards.get(body.avatar_url);
+        return c ? new Response(JSON.stringify(c), { status: 200 }) : new Response('404', { status: 404 });
+      }
+      if (url === '/api/characters/merge-attributes') {
+        const c = diskCards.get(body.avatar)!;
+        if (body.description !== undefined) c.description = body.description;
+        if (body.data?.description !== undefined) c.data!.description = body.data.description;
+        return new Response('OK', { status: 200 });
+      }
+      if (url === '/api/worldinfo/get') {
+        return new Response(JSON.stringify(diskWbs.get(body.name) ?? { entries: {} }), { status: 200 });
+      }
+      return new Response('404', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const fakeChannel = {
+      checkCapability: () => ({ available: true, reason: null }),
+      generate: vi.fn(async () => ({ content: 'Initial reply', reasoning: '', aborted: false })),
+    };
+
+    const bridge = new HostAssetBridge({ fetchImpl, getContext: () => context });
+    const store = createWorkbenchStore({
+      hostAssetBridge: bridge,
+      channel: fakeChannel as never,
+      storageFactory: () => storage,
+    });
+    await store.initialize();
+    await store.bindActiveThreadToExistingCard('Alice.png', 'Alice');
+    const threadId = store.activeThread.value.id;
+
+    await store.sendUserMessage('Seed message');
+    expect(fakeChannel.generate).toHaveBeenCalledTimes(1);
+    const assistantId = store.activeThread.value.messages[1].id;
+
+    store.activeThread.value.stagingDiff = [
+      {
+        id: 'diff_settle_1',
+        op: {
+          kind: 'card_field_update',
+          field: 'description',
+          edit: { mode: 'full', value: 'Alice V1 Settled' },
+          expectedBefore: 'Alice V0',
+        },
+        summary: 'Update Alice desc',
+        selected: true,
+        status: 'pending',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    await store.flushSaves();
+
+    // Pause AFTER writeTx.executeOps finishes, specifically during persistOriginThread's thread file save!
+    targetThreadFile = getThreadFileName(threadId);
+    holdThreadSave = () => undefined;
+    const settleEnteredPromise = new Promise<void>((r) => {
+      threadSaveEntered = r;
+    });
+
+    const applyPromise = store.applySelectedStagingDiff();
+    // Synchronous lock before first await!
+    expect(store.isWritingAsset.value).toBe(true);
+
+    // Blocked while writeTx is in flight
+    await store.sendUserMessage('Blocked during host write');
+    await store.regenerateAssistantMessage(assistantId);
+    expect(fakeChannel.generate).toHaveBeenCalledTimes(1);
+
+    // Wait until writeTx has already finished and persistOriginThread is now paused on disk write
+    await settleEnteredPromise;
+    expect(store.isWritingAsset.value).toBe(true);
+
+    // MUST STILL block sendUserMessage & regenerateAssistantMessage during settlement gap!
+    await store.sendUserMessage('Blocked during post-writeTx settlement');
+    expect(store.threadActionError.value).toContain('正在写入宿主资产或切换存储');
+    await store.regenerateAssistantMessage(assistantId);
+    expect(store.threadActionError.value).toContain('正在写入宿主资产或切换存储');
+    expect(fakeChannel.generate).toHaveBeenCalledTimes(1);
+
+    // Release settlement write
+    const releaseSave = holdThreadSave as () => void;
+    holdThreadSave = null;
+    releaseSave();
+
+    const applyRes = await applyPromise;
+    expect(applyRes.status).toBe('ok');
+    expect(store.isWritingAsset.value).toBe(false);
+
+    // Applied diff stays applied in memory and on disk (never reverted to pending)
+    expect(store.stagingDiffItems.value[0].status).toBe('applied');
+    const diskThread = await new ThreadRepository(storage).loadThread(threadId);
+    expect(diskThread.status === 'ok' ? diskThread.thread.stagingDiff?.[0].status : null).toBe('applied');
+
+    await store.dispose();
+  });
+
+  it('P2-1 (final closure): locks isWritingAsset across switchStorageMode verification/migration so createNewCardAndBindCurrentThread is synchronously blocked with zero orphan card writes', async () => {
+    const serverStorage = createInMemoryStorage('server_files');
+    const idbFiles = new Map<string, string>();
+    let holdTargetRead: (() => void) | null = null;
+    let targetReadEntered: (() => void) | null = null;
+
+    const idbStorage: WorkbenchStorageProvider = {
+      mode: 'indexeddb',
+      async loadJson<T>(fileName: string): Promise<T | null> {
+        if (holdTargetRead) {
+          targetReadEntered?.();
+          await new Promise<void>((resolve) => {
+            holdTargetRead = resolve;
+          });
+        }
+        const raw = idbFiles.get(fileName);
+        return raw ? (JSON.parse(raw) as T) : null;
+      },
+      async saveJson<T>(fileName: string, data: T): Promise<void> {
+        idbFiles.set(fileName, JSON.stringify(data));
+      },
+      async deleteFile(fileName: string): Promise<void> {
+        idbFiles.delete(fileName);
+      },
+      async listTrackedFiles(): Promise<string[]> {
+        return Array.from(idbFiles.keys()).sort();
+      },
+    };
+
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ world_names: [] }), { status: 200 }));
+    const bridge = new HostAssetBridge({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      getContext: () => ({
+        characters: [],
+        constants: { unset: DEFAULT_UNSET_SENTINEL },
+        getRequestHeaders: () => ({}),
+      }),
+    });
+
+    const store = createWorkbenchStore({
+      hostAssetBridge: bridge,
+      storageFactory: (mode) => (mode === 'server_files' ? serverStorage : idbStorage),
+      storagePreferenceDeps: {
+        localStorageImpl: {
+          getItem: () => null,
+          setItem: () => undefined,
+        },
+        getContext: () => null,
+      },
+    });
+    await store.initialize();
+    expect(store.storageMode.value).toBe('server_files');
+
+    // Arm gate during candidate target storage verification inside switchStorageMode
+    holdTargetRead = () => undefined;
+    const readEnteredPromise = new Promise<void>((r) => {
+      targetReadEntered = r;
+    });
+
+    const switchPromise = store.switchStorageMode('indexeddb', true);
+    expect(store.isWritingAsset.value).toBe(true);
+
+    await readEnteredPromise;
+    expect(store.isWritingAsset.value).toBe(true);
+
+    // Creating a new card during storage switch MUST be synchronously blocked with ZERO host API calls!
+    fetchMock.mockClear();
+    const blockedCreate = await store.createNewCardAndBindCurrentThread({
+      name: 'OrphanBlockedHero',
+      createWorldbook: true,
+    });
+    expect(blockedCreate.ok).toBe(false);
+    if (!blockedCreate.ok) {
+      expect(blockedCreate.error).toContain('正在写入宿主资产或切换存储');
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Release target storage verification -> storage switch completes cleanly
+    const releaseRead = holdTargetRead as () => void;
+    holdTargetRead = null;
+    releaseRead();
+
+    await switchPromise;
+    expect(store.storageMode.value).toBe('indexeddb');
+    expect(store.isWritingAsset.value).toBe(false);
+
+    await store.dispose();
+  });
 });

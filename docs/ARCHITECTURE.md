@@ -63,7 +63,7 @@
 ### Anchor 1 — Host Form, Entry Point & Zero-Intrusion Boundary
 - Implemented as a standalone SillyTavern third-party frontend extension (`public/scripts/extensions/third-party/ST-Card-Workbench`) built with Vue 3, TypeScript, and Vite (`dist/index.js` thin launcher shell + on-demand `dist/workbenchMount.chunk.js` with mount-scoped style injection).
 - **Launcher Entry**: Injects a clean launcher item inside SillyTavern's magic-wand extensions menu (`#extensionsMenu`) plus a standard enable/open control in `#extensions_settings2`, avoiding top-navbar clutter on both desktop and mobile.
-- **Host Capability Separation**: Dispatches isolated authoring LLM requests exclusively through SillyTavern's public `getContext().ChatCompletionService` (zero World Info scan, zero RP lifecycle events); uses `window.TavernHelper` strictly for read-only preset prompt projection in Phase 1 (and script/regex/variable management in Phases 2–4) alongside SillyTavern's native `/api/characters/*` and `/api/worldinfo/*` endpoints.
+- **Host Capability Separation**: Dispatches isolated authoring LLM requests exclusively through SillyTavern's public `getContext().ChatCompletionService` (zero World Info scan, zero RP lifecycle events); performs card, worldbook, and card-scoped regex IO through SillyTavern's native context functions and `/api/characters/*` / `/api/worldinfo/*` endpoints with lossless field-level merges (fresh server reads, `merge-attributes`, raw worldbook structures); uses `window.TavernHelper` only for read-only preset prompt projection and, from Phase 3, script/variable runtime integration—never as a lossy card or worldbook write path.
 - **Idle Zero-Footprint & Zero Startup Body Load**: At SillyTavern startup, only the thin launcher shell executes—zero UI framework, workbench body, stores, or styles are downloaded or parsed until the user clicks open. When closed or disabled, zero Vue instances, DOM/style nodes, background timers, `fetch` wrappers, global `MutationObserver`s, or global tool registrations remain active.
 
 ### Anchor 2 — Pluggable Storage Provider (`WorkbenchStorageProvider`)
@@ -80,10 +80,10 @@
 ### Anchor 4 — Token-Efficient Context & Dual-Mode Authoring Flow
 - **Compact Resident Context + On-Demand Read Tools**:
   - Keeps only lightweight metadata in resident context (character core summary, worldbook table of contents with UID/comment/strategy/keys/token estimate, active MVU Zod Schema source of truth, and script/regex manifest).
-  - Full entry contents or script bodies are fetched on demand via read-only tools (`read_worldbook_entries`, `read_card_fields`, `read_regex_scripts`).
+  - Full entry contents or script bodies are fetched on demand via structured `<cw_read>` blocks parsed from the assistant's final content over the existing streaming channel (bounded auto-continuation; no native `tools` SSE state machine).
 - **Dual Interaction Modes**:
-  - **Brainstorm / Discussion Mode**: Exposes read-only tools only; supports freeform worldbuilding, character design, and external prompt drafting without unsolicited card patches.
-  - **Collaborative Patch Mode / One-Click Organize**: Enables `propose_*_patch` tools that write structured change proposals into a **Staging Diff** queue. Disk writes occur only after explicit user review/selection, creating a reversible snapshot on each apply.
+  - **Brainstorm / Discussion Mode**: Exposes `<cw_read>` only; supports freeform worldbuilding, character design, and external prompt drafting without unsolicited card patches.
+  - **Collaborative Patch Mode / One-Click Organize**: Additionally enables `<cw_patch>` blocks that write structured change proposals into a **Staging Diff** queue. Disk writes occur only after explicit user review/selection, creating a reversible snapshot on each apply.
 
 ### Anchor 5 — Isolated Generation Channel, Collapsible Preset Lens & Modular Prompt Packs
 - **Isolated Active Backend Reuse**: Dispatches silent authoring requests through SillyTavern's public `ChatCompletionService` (`presetToGeneratePayload` + `sendRequest`, honoring host `stream_openai` and `include_reasoning: true`) with zero RP/World Info side effects, single-active-generation runner binding, synchronous `AbortController` stop, and lossless regeneration.
@@ -108,7 +108,7 @@
 1. **Phase 2 — Asset IO, Read Tools, Staging Diff & Snapshot Rollback**:
    - New-card wizard & existing-card loader with baseline snapshots and "Save as Copy".
    - Visual editors for character fields, greetings, worldbook entries, and card-scoped regexes.
-   - Resident index builder, `read_*` / `propose_*_patch` tool loop, Staging Diff reviewer, and multi-step undo snapshots.
+   - Resident index builder, bounded `<cw_read>` / `<cw_patch>` protocol loop, Staging Diff reviewer with op-level conflict checks, and bounded undo snapshots.
 2. **Phase 3 — Modern MVU (Zod) Sync & Live Widget/Status Preview**:
    - One-click MVU base injector, `propose_mvu_patch`, Zod variable-path tree inspector + code editor, and cross-artifact path consistency checks.
    - Isolated HTML/CSS/regex sandbox preview with sample inputs and schema-driven mock variable controls; optional EJS dynamic entry helper.

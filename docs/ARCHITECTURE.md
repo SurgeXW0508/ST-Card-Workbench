@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | **Phase 0** | Repository bootstrap, hygiene check script, and master architecture anchors | **Completed** | `AGENTS.md`, `.gitignore`, `scripts/check-privacy.mjs`, and this ledger established |
 | **Phase 1** | Extension shell (`#extensionsMenu`), thin lazy-load launcher, responsive container, storage abstraction, isolated `ChatCompletionService` streaming chat, Preset Lens, Prompt Packs, and v2 pre-merge hardening | **Completed** | Implemented & hardened on `feat/phase1-foundation` (`vue-tsc`, Vitest, deterministic split `dist/`, bundle gate, privacy check passing) |
-| **Phase 2** | Card/Worldbook/Regex asset IO, on-demand read tools, Staging Diff approval, and snapshot rollback | **Planned** | — |
+| **Phase 2** | Card/Worldbook/Regex asset IO, read-only card scripts, `<cw_read>`/`<cw_patch>` Staging Diff, optimistic sync guard, and snapshot rollback | **Ready for Coding** | Spec locked in [ACTIVE_PHASE_SPEC.md](ACTIVE_PHASE_SPEC.md) |
 | **Phase 3** | Modern MVU (Zod Schema) single-source generation and live sandbox preview for status bars & micro-UI widgets | **Planned** | — |
 | **Phase 4** | Side-docked `[Workbench_Test]` live chat audition, World Info dry-run inspection, and one-click error feedback | **Planned** | — |
 

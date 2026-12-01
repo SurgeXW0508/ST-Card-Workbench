@@ -3,6 +3,9 @@ import type { StorageMode } from '@/types';
 export const CONFIG_FILE_NAME = 'st_cw_config_v1.json';
 export const THREADS_INDEX_FILE_NAME = 'st_cw_threads_index_v1.json';
 export const THREAD_FILE_PREFIX = 'st_cw_thread_';
+export const SNAPSHOTS_MANIFEST_FILE_NAME = 'st_cw_snapshots_manifest_v1.json';
+export const SNAPSHOT_INDEX_PREFIX = 'st_cw_snap_idx_';
+export const SNAPSHOT_DOC_PREFIX = 'st_cw_snap_';
 export const DATA_MAID_ATTACHMENT_KEY = '__st_card_workbench__';
 
 const ASCII_FILENAME_REGEX = /^[a-zA-Z0-9_\-.]+$/;
@@ -18,6 +21,8 @@ export interface WorkbenchStorageProvider {
   saveJson<T>(fileName: string, data: T): Promise<void>;
   deleteFile(fileName: string): Promise<void>;
   listTrackedFiles(): Promise<string[]>;
+  /** Server-files only: merges missing known workbench filenames into Data Maid pointers */
+  reconcileDataMaidPointers?: (expectedFileNames: readonly string[]) => void;
   dispose?: () => void;
 }
 
@@ -62,6 +67,27 @@ export function getThreadFileName(threadId: string): string {
     throw new Error(`Invalid thread ID for storage filename: "${threadId}"`);
   }
   const fileName = `${THREAD_FILE_PREFIX}${threadId}.json`;
+  assertValidStorageFileName(fileName);
+  return fileName;
+}
+
+export function getSnapshotIndexFileName(cardKey: string): string {
+  if (!/^[a-zA-Z0-9_-]{4,64}$/.test(cardKey)) {
+    throw new Error(`Invalid snapshot cardKey: "${cardKey}"`);
+  }
+  const fileName = `${SNAPSHOT_INDEX_PREFIX}${cardKey}.json`;
+  assertValidStorageFileName(fileName);
+  return fileName;
+}
+
+export function getSnapshotDocFileName(cardKey: string, snapshotId: string): string {
+  if (!/^[a-zA-Z0-9_-]{4,64}$/.test(cardKey)) {
+    throw new Error(`Invalid snapshot cardKey: "${cardKey}"`);
+  }
+  if (!/^[a-zA-Z0-9_-]{3,64}$/.test(snapshotId)) {
+    throw new Error(`Invalid snapshot ID: "${snapshotId}"`);
+  }
+  const fileName = `${SNAPSHOT_DOC_PREFIX}${cardKey}_${snapshotId}.json`;
   assertValidStorageFileName(fileName);
   return fileName;
 }

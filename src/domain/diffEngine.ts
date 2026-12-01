@@ -1,0 +1,1092 @@
+import type {
+  EditableCardField,
+  OpConflictItem,
+  PatchOperation,
+  RawCharacterCard,
+  RawWorldbookData,
+  RawWorldbookEntry,
+  RegexScriptData,
+  StagingDiffItem,
+  TextEditSpec,
+} from '@/types';
+import {
+  getCardAlternateGreetings,
+  getCardScopedRegexes,
+  getCardTextField,
+} from './cardCatalogBuilder';
+import { stableStringify } from './fingerprint';
+import {
+  allocateNextWorldbookUid,
+  createDefaultRegexScript,
+  createDefaultWorldbookEntry,
+  parseHostRegexString,
+} from './worldbookDefaults';
+
+export const DEFAULT_UNSET_SENTINEL = '__@@UNSET@@__';
+
+// --- Lightweight Paragraph + Inline Character Diff ---
+
+export interface InlineDiffSegment {
+  type: 'equal' | 'del' | 'ins';
+  text: string;
+}
+
+export interface ParagraphDiffLine {
+  type: 'equal' | 'del' | 'ins' | 'modified';
+  beforeText?: string;
+  afterText?: string;
+  segments?: InlineDiffSegment[];
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function deepClone<T>(value: T): T {
+  if (value === undefined) return value;
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/**
+ * Computes inline character-level diff between two changed lines.
+ * Trims common prefix/suffix first and bounds DP matrix size for predictable speed.
+ */
+export function computeInlineCharDiff(before: string, after: string): InlineDiffSegment[] {
+  if (before === after) {
+    return before ? [{ type: 'equal', text: before }] : [];
+  }
+
+  let prefixLen = 0;
+  const minLen = Math.min(before.length, after.length);
+  while (prefixLen < minLen && before[prefixLen] === after[prefixLen]) {
+    prefixLen++;
+  }
+
+  let suffixLen = 0;
+  while (
+    suffixLen < minLen - prefixLen &&
+    before[before.length - 1 - suffixLen] === after[after.length - 1 - suffixLen]
+  ) {
+    suffixLen++;
+  }
+
+  const prefix = before.slice(0, prefixLen);
+  const suffix = suffixLen > 0 ? before.slice(before.length - suffixLen) : '';
+  const midBefore = before.slice(prefixLen, before.length - suffixLen);
+  const midAfter = after.slice(prefixLen, after.length - suffixLen);
+
+  const segments: InlineDiffSegment[] = [];
+  if (prefix) segments.push({ type: 'equal', text: prefix });
+
+  if (!midBefore && !midAfter) {
+    // nothing in middle
+  } else if (!midBefore) {
+    segments.push({ type: 'ins', text: midAfter });
+  } else if (!midAfter) {
+    segments.push({ type: 'del', text: midBefore });
+  } else if (midBefore.length * midAfter.length <= 80_000) {
+    // Bounded LCS over characters (UTF-16 code units are fine for CJK BMP + ASCII; use Array.from for surrogate safety)
+    const a = Array.from(midBefore);
+    const b = Array.from(midAfter);
+    const n = a.length;
+    const m = b.length;
+
+    if (n * m <= 80_000) {
+      const dp: Uint16Array[] = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+      for (let i = n - 1; i >= 0; i--) {
+        for (let j = m - 1; j >= 0; j--) {
+          if (a[i] === b[j]) {
+            dp[i][j] = dp[i + 1][j + 1] + 1;
+          } else {
+            dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+          }
+        }
+      }
+
+      const midSegs: InlineDiffSegment[] = [];
+      const pushSeg = (type: InlineDiffSegment['type'], ch: string) => {
+        const last = midSegs[midSegs.length - 1];
+        if (last && last.type === type) {
+          last.text += ch;
+        } else {
+          midSegs.push({ type, text: ch });
+        }
+      };
+
+      let i = 0;
+      let j = 0;
+      while (i < n && j < m) {
+        if (a[i] === b[j]) {
+          pushSeg('equal', a[i]);
+          i++;
+          j++;
+        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+          pushSeg('del', a[i]);
+          i++;
+        } else {
+          pushSeg('ins', b[j]);
+          j++;
+        }
+      }
+      while (i < n) pushSeg('del', a[i++]);
+      while (j < m) pushSeg('ins', b[j++]);
+
+      segments.push(...midSegs);
+    } else {
+      segments.push({ type: 'del', text: midBefore });
+      segments.push({ type: 'ins', text: midAfter });
+    }
+  } else {
+    segments.push({ type: 'del', text: midBefore });
+    segments.push({ type: 'ins', text: midAfter });
+  }
+
+  if (suffix) segments.push({ type: 'equal', text: suffix });
+  return segments;
+}
+
+/**
+ * Paragraph/line-level diff with inline character highlights for modified paragraphs.
+ * Pure TypeScript, zero external dependencies, bounded complexity.
+ */
+export function computeParagraphDiff(before: string, after: string): ParagraphDiffLine[] {
+  const aLines = before === '' ? [] : before.split('\n');
+  const bLines = after === '' ? [] : after.split('\n');
+
+  if (aLines.length === 0 && bLines.length === 0) {
+    return [];
+  }
+
+  let prefix = 0;
+  const minLen = Math.min(aLines.length, bLines.length);
+  while (prefix < minLen && aLines[prefix] === bLines[prefix]) {
+    prefix++;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    aLines[aLines.length - 1 - suffix] === bLines[bLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const out: ParagraphDiffLine[] = [];
+  for (let i = 0; i < prefix; i++) {
+    out.push({ type: 'equal', beforeText: aLines[i], afterText: bLines[i] });
+  }
+
+  const midA = aLines.slice(prefix, aLines.length - suffix);
+  const midB = bLines.slice(prefix, bLines.length - suffix);
+
+  const rawOps: Array<{ type: 'equal' | 'del' | 'ins'; text: string }> = [];
+
+  if (midA.length * midB.length <= 40_000) {
+    const n = midA.length;
+    const m = midB.length;
+    const dp: Uint16Array[] = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        if (midA[i] === midB[j]) {
+          dp[i][j] = dp[i + 1][j + 1] + 1;
+        } else {
+          dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (midA[i] === midB[j]) {
+        rawOps.push({ type: 'equal', text: midA[i] });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        rawOps.push({ type: 'del', text: midA[i] });
+        i++;
+      } else {
+        rawOps.push({ type: 'ins', text: midB[j] });
+        j++;
+      }
+    }
+    while (i < n) rawOps.push({ type: 'del', text: midA[i++] });
+    while (j < m) rawOps.push({ type: 'ins', text: midB[j++] });
+  } else {
+    for (const line of midA) rawOps.push({ type: 'del', text: line });
+    for (const line of midB) rawOps.push({ type: 'ins', text: line });
+  }
+
+  // Pair contiguous del+ins runs into modified lines with inline char diff
+  let idx = 0;
+  while (idx < rawOps.length) {
+    if (rawOps[idx].type === 'equal') {
+      out.push({ type: 'equal', beforeText: rawOps[idx].text, afterText: rawOps[idx].text });
+      idx++;
+      continue;
+    }
+
+    const dels: string[] = [];
+    const ins: string[] = [];
+    while (idx < rawOps.length && rawOps[idx].type !== 'equal') {
+      if (rawOps[idx].type === 'del') dels.push(rawOps[idx].text);
+      else ins.push(rawOps[idx].text);
+      idx++;
+    }
+
+    const pairCount = Math.min(dels.length, ins.length);
+    for (let k = 0; k < pairCount; k++) {
+      out.push({
+        type: 'modified',
+        beforeText: dels[k],
+        afterText: ins[k],
+        segments: computeInlineCharDiff(dels[k], ins[k]),
+      });
+    }
+    for (let k = pairCount; k < dels.length; k++) {
+      out.push({ type: 'del', beforeText: dels[k] });
+    }
+    for (let k = pairCount; k < ins.length; k++) {
+      out.push({ type: 'ins', afterText: ins[k] });
+    }
+  }
+
+  for (let i = aLines.length - suffix; i < aLines.length; i++) {
+    out.push({ type: 'equal', beforeText: aLines[i], afterText: aLines[i] });
+  }
+
+  return out;
+}
+
+// --- Text Edit Resolution (Full or Unique Anchor) ---
+
+export type TextEditApplyResult =
+  | { ok: true; value: string }
+  | { ok: false; error: string };
+
+export function applyTextEdit(original: string, edit: TextEditSpec): TextEditApplyResult {
+  if (edit.mode === 'full') {
+    return { ok: true, value: edit.value };
+  }
+
+  const find = edit.find;
+  if (!find) {
+    return { ok: false, error: '局部替换锚点（find）不能为空' };
+  }
+
+  const firstIndex = original.indexOf(find);
+  if (firstIndex === -1) {
+    return { ok: false, error: '局部替换锚点未在原文中命中' };
+  }
+
+  const secondIndex = original.indexOf(find, firstIndex + 1);
+  if (secondIndex !== -1) {
+    return { ok: false, error: '局部替换锚点在原文中命中多处，无法唯一定位' };
+  }
+
+  const value =
+    original.slice(0, firstIndex) +
+    edit.replace +
+    original.slice(firstIndex + find.length);
+
+  return { ok: true, value };
+}
+
+// --- Worldbook Entry Lookup Helper ---
+
+export function findWorldbookEntryKey(
+  worldbook: RawWorldbookData | null,
+  uid: number,
+): string | null {
+  if (!worldbook?.entries || typeof worldbook.entries !== 'object') {
+    return null;
+  }
+  const directKey = String(uid);
+  const direct = worldbook.entries[directKey];
+  if (direct && typeof direct === 'object' && direct.uid === uid) {
+    return directKey;
+  }
+  for (const [k, entry] of Object.entries(worldbook.entries)) {
+    if (entry && typeof entry === 'object' && entry.uid === uid) {
+      return k;
+    }
+  }
+  return null;
+}
+
+export function isWorldbookOperation(op: PatchOperation): boolean {
+  return (
+    op.kind === 'worldbook_add' ||
+    op.kind === 'worldbook_update' ||
+    op.kind === 'worldbook_delete'
+  );
+}
+
+// --- Op-Level Conflict Evaluation ---
+
+function previewValue(value: unknown, maxLen = 120): string {
+  const str = typeof value === 'string' ? value : stableStringify(value);
+  if (str.length <= maxLen) return str;
+  return `${str.slice(0, maxLen)}…`;
+}
+
+export function evaluateSingleOpAgainstFresh(
+  item: StagingDiffItem,
+  freshCard: RawCharacterCard,
+  freshWorldbook: RawWorldbookData | null,
+): OpConflictItem | null {
+  const { op } = item;
+
+  switch (op.kind) {
+    case 'card_field_update': {
+      const actual = getCardTextField(freshCard, op.field);
+      if (actual !== op.expectedBefore) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `角色卡字段「${op.field}」已在外部被修改`,
+          expectedValue: previewValue(op.expectedBefore),
+          actualValue: previewValue(actual),
+        };
+      }
+      if (op.edit.mode === 'anchor') {
+        const res = applyTextEdit(actual, op.edit);
+        if (!res.ok) {
+          return {
+            diffId: item.id,
+            summary: item.summary,
+            reason: `字段「${op.field}」${res.error}`,
+            expectedValue: previewValue(op.edit.find),
+            actualValue: previewValue(actual),
+          };
+        }
+      }
+      return null;
+    }
+
+    case 'greeting_set_main': {
+      const actual = getCardTextField(freshCard, 'first_mes');
+      if (actual !== op.expectedBefore) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: '主开场白（first_mes）已在外部被修改',
+          expectedValue: previewValue(op.expectedBefore),
+          actualValue: previewValue(actual),
+        };
+      }
+      if (op.edit.mode === 'anchor') {
+        const res = applyTextEdit(actual, op.edit);
+        if (!res.ok) {
+          return {
+            diffId: item.id,
+            summary: item.summary,
+            reason: `主开场白${res.error}`,
+            expectedValue: previewValue(op.edit.find),
+            actualValue: previewValue(actual),
+          };
+        }
+      }
+      return null;
+    }
+
+    case 'greeting_add':
+      return null;
+
+    case 'greeting_update': {
+      const alts = getCardAlternateGreetings(freshCard);
+      if (op.index < 0 || op.index >= alts.length) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `额外开场白 #${op.index} 已不存在（当前共 ${alts.length} 条）`,
+          expectedValue: previewValue(op.expectedBefore),
+          actualValue: '（不存在）',
+        };
+      }
+      const actual = alts[op.index];
+      if (actual !== op.expectedBefore) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `额外开场白 #${op.index} 内容已在外部被修改或发生序号漂移`,
+          expectedValue: previewValue(op.expectedBefore),
+          actualValue: previewValue(actual),
+        };
+      }
+      if (op.edit.mode === 'anchor') {
+        const res = applyTextEdit(actual, op.edit);
+        if (!res.ok) {
+          return {
+            diffId: item.id,
+            summary: item.summary,
+            reason: `额外开场白 #${op.index} ${res.error}`,
+            expectedValue: previewValue(op.edit.find),
+            actualValue: previewValue(actual),
+          };
+        }
+      }
+      return null;
+    }
+
+    case 'greeting_delete': {
+      const alts = getCardAlternateGreetings(freshCard);
+      if (op.index < 0 || op.index >= alts.length) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的额外开场白 #${op.index} 已不存在（当前共 ${alts.length} 条）`,
+          expectedValue: previewValue(op.expectedBefore),
+          actualValue: '（不存在）',
+        };
+      }
+      const actual = alts[op.index];
+      if (actual !== op.expectedBefore) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的额外开场白 #${op.index} 已变化或发生序号漂移`,
+          expectedValue: previewValue(op.expectedBefore),
+          actualValue: previewValue(actual),
+        };
+      }
+      return null;
+    }
+
+    case 'worldbook_add': {
+      if (!freshWorldbook) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: '当前角色卡未绑定可用主世界书，无法新增世界书条目',
+        };
+      }
+      return null;
+    }
+
+    case 'worldbook_update': {
+      if (!freshWorldbook) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: '当前角色卡未绑定可用主世界书，无法更新条目',
+        };
+      }
+      const key = findWorldbookEntryKey(freshWorldbook, op.uid);
+      if (!key) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `世界书条目 uid=${op.uid} 已在外部被删除`,
+        };
+      }
+      const entry = freshWorldbook.entries[key];
+      for (const [field, expectedVal] of Object.entries(op.expectedBefore)) {
+        const actualVal = entry[field];
+        if (stableStringify(actualVal) !== stableStringify(expectedVal)) {
+          return {
+            diffId: item.id,
+            summary: item.summary,
+            reason: `世界书条目 uid=${op.uid} 的字段「${field}」已在外部被修改`,
+            expectedValue: previewValue(expectedVal),
+            actualValue: previewValue(actualVal),
+          };
+        }
+      }
+      if (op.contentEdit?.mode === 'anchor') {
+        const res = applyTextEdit(entry.content ?? '', op.contentEdit);
+        if (!res.ok) {
+          return {
+            diffId: item.id,
+            summary: item.summary,
+            reason: `世界书条目 uid=${op.uid} 正文${res.error}`,
+            expectedValue: previewValue(op.contentEdit.find),
+            actualValue: previewValue(entry.content ?? ''),
+          };
+        }
+      }
+      return null;
+    }
+
+    case 'worldbook_delete': {
+      if (!freshWorldbook) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: '当前角色卡未绑定可用主世界书，无法删除条目',
+        };
+      }
+      const key = findWorldbookEntryKey(freshWorldbook, op.uid);
+      if (!key) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的世界书条目 uid=${op.uid} 已不存在`,
+        };
+      }
+      const entry = freshWorldbook.entries[key];
+      if (op.expectedBefore.comment !== undefined && entry.comment !== op.expectedBefore.comment) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的世界书条目 uid=${op.uid} 标题已在外部被修改`,
+          expectedValue: previewValue(op.expectedBefore.comment),
+          actualValue: previewValue(entry.comment),
+        };
+      }
+      if (op.expectedBefore.content !== undefined && entry.content !== op.expectedBefore.content) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的世界书条目 uid=${op.uid} 正文已在外部被修改`,
+          expectedValue: previewValue(op.expectedBefore.content),
+          actualValue: previewValue(entry.content),
+        };
+      }
+      return null;
+    }
+
+    case 'regex_add': {
+      if (!parseHostRegexString(op.script.findRegex)) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `新增正则「${op.script.scriptName}」的查找表达式无法被宿主正则引擎解析`,
+        };
+      }
+      return null;
+    }
+
+    case 'regex_update': {
+      const regexes = getCardScopedRegexes(freshCard);
+      const target = regexes.find((r) => r.id === op.id);
+      if (!target) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `局部正则 id="${op.id}" 已在外部被删除`,
+        };
+      }
+      if (op.patch.findRegex !== undefined && !parseHostRegexString(op.patch.findRegex)) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `局部正则 id="${op.id}" 的新查找表达式无法被宿主正则引擎解析`,
+        };
+      }
+      for (const [field, expectedVal] of Object.entries(op.expectedBefore)) {
+        const actualVal = target[field];
+        if (stableStringify(actualVal) !== stableStringify(expectedVal)) {
+          return {
+            diffId: item.id,
+            summary: item.summary,
+            reason: `局部正则 id="${op.id}" 的字段「${field}」已在外部被修改`,
+            expectedValue: previewValue(expectedVal),
+            actualValue: previewValue(actualVal),
+          };
+        }
+      }
+      return null;
+    }
+
+    case 'regex_delete': {
+      const regexes = getCardScopedRegexes(freshCard);
+      const target = regexes.find((r) => r.id === op.id);
+      if (!target) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的局部正则 id="${op.id}" 已不存在`,
+        };
+      }
+      if (
+        op.expectedBefore.scriptName !== undefined &&
+        target.scriptName !== op.expectedBefore.scriptName
+      ) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的局部正则 id="${op.id}" 名称已在外部被修改`,
+          expectedValue: previewValue(op.expectedBefore.scriptName),
+          actualValue: previewValue(target.scriptName),
+        };
+      }
+      if (
+        op.expectedBefore.findRegex !== undefined &&
+        target.findRegex !== op.expectedBefore.findRegex
+      ) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的局部正则 id="${op.id}" 表达式已在外部被修改`,
+          expectedValue: previewValue(op.expectedBefore.findRegex),
+          actualValue: previewValue(target.findRegex),
+        };
+      }
+      return null;
+    }
+  }
+}
+
+export function evaluateOpsAgainstFresh(
+  items: readonly StagingDiffItem[],
+  freshCard: RawCharacterCard,
+  freshWorldbook: RawWorldbookData | null,
+): OpConflictItem[] {
+  const conflicts: OpConflictItem[] = [];
+  for (const item of items) {
+    const conflict = evaluateSingleOpAgainstFresh(item, freshCard, freshWorldbook);
+    if (conflict) {
+      conflicts.push(conflict);
+    }
+  }
+  return conflicts;
+}
+
+// --- Lossless Application on Fresh Data ---
+
+export interface ApplyOpsOutcome {
+  ok: true;
+  nextCard: RawCharacterCard;
+  nextWorldbook: RawWorldbookData | null;
+  cardChanged: boolean;
+  worldbookChanged: boolean;
+  cardOpIds: string[];
+  worldbookOpIds: string[];
+  characterMergePayload: Record<string, unknown> | null;
+}
+
+export type ApplyOpsResult =
+  | ApplyOpsOutcome
+  | { ok: false; error: string; diffId?: string };
+
+/**
+ * Applies a batch of operations losslessly on top of freshly read card & worldbook data:
+ * - Untouched card fields, unknown V3 fields, legacy fields, and `tavern_helper` are NEVER touched.
+ * - Untouched worldbook entries and unknown entry fields are preserved verbatim.
+ * - Greeting edits execute in deterministic order: update -> delete (descending index) -> add.
+ * - New worldbook UIDs are allocated as `max(fresh uids) + 1`.
+ */
+export function applyOpsToFresh(
+  avatar: string,
+  items: readonly StagingDiffItem[],
+  freshCard: RawCharacterCard,
+  freshWorldbook: RawWorldbookData | null,
+): ApplyOpsResult {
+  const nextCard = deepClone(freshCard);
+  if (!nextCard.data || typeof nextCard.data !== 'object') {
+    nextCard.data = {};
+  }
+  if (!nextCard.data.extensions || typeof nextCard.data.extensions !== 'object') {
+    nextCard.data.extensions = {};
+  }
+
+  const nextWorldbook = freshWorldbook ? deepClone(freshWorldbook) : null;
+  if (nextWorldbook && (!nextWorldbook.entries || typeof nextWorldbook.entries !== 'object')) {
+    nextWorldbook.entries = {};
+  }
+
+  const touchedCardFields = new Set<EditableCardField | 'first_mes' | 'alternate_greetings' | 'regex_scripts'>();
+  const cardOpIds: string[] = [];
+  const worldbookOpIds: string[] = [];
+
+  // Partition greeting ops so they run in exact spec order: update -> delete desc -> add
+  const greetingUpdates: Array<{ id: string; op: Extract<PatchOperation, { kind: 'greeting_update' }> }> = [];
+  const greetingDeletes: Array<{ id: string; op: Extract<PatchOperation, { kind: 'greeting_delete' }> }> = [];
+  const greetingAdds: Array<{ id: string; op: Extract<PatchOperation, { kind: 'greeting_add' }> }> = [];
+
+  for (const item of items) {
+    const { op } = item;
+    if (op.kind === 'greeting_update') {
+      greetingUpdates.push({ id: item.id, op });
+      cardOpIds.push(item.id);
+      continue;
+    }
+    if (op.kind === 'greeting_delete') {
+      greetingDeletes.push({ id: item.id, op });
+      cardOpIds.push(item.id);
+      continue;
+    }
+    if (op.kind === 'greeting_add') {
+      greetingAdds.push({ id: item.id, op });
+      cardOpIds.push(item.id);
+      continue;
+    }
+
+    switch (op.kind) {
+      case 'card_field_update': {
+        const current = getCardTextField(nextCard, op.field);
+        const edited = applyTextEdit(current, op.edit);
+        if (!edited.ok) {
+          return { ok: false, error: `字段「${op.field}」应用失败：${edited.error}`, diffId: item.id };
+        }
+        nextCard.data[op.field] = edited.value;
+        if (op.field === 'description') {
+          nextCard.description = edited.value;
+        } else if (op.field === 'creator_notes') {
+          nextCard.creatorcomment = edited.value;
+        }
+        touchedCardFields.add(op.field);
+        cardOpIds.push(item.id);
+        break;
+      }
+
+      case 'greeting_set_main': {
+        const current = getCardTextField(nextCard, 'first_mes');
+        const edited = applyTextEdit(current, op.edit);
+        if (!edited.ok) {
+          return { ok: false, error: `主开场白应用失败：${edited.error}`, diffId: item.id };
+        }
+        nextCard.first_mes = edited.value;
+        nextCard.data.first_mes = edited.value;
+        touchedCardFields.add('first_mes');
+        cardOpIds.push(item.id);
+        break;
+      }
+
+      case 'worldbook_add': {
+        if (!nextWorldbook) {
+          return { ok: false, error: '未绑定可用主世界书，无法新增条目', diffId: item.id };
+        }
+        const newUid = allocateNextWorldbookUid(nextWorldbook);
+        const created = createDefaultWorldbookEntry(newUid, op.fields);
+        nextWorldbook.entries[String(newUid)] = created;
+        worldbookOpIds.push(item.id);
+        break;
+      }
+
+      case 'worldbook_update': {
+        if (!nextWorldbook) {
+          return { ok: false, error: '未绑定可用主世界书，无法更新条目', diffId: item.id };
+        }
+        const key = findWorldbookEntryKey(nextWorldbook, op.uid);
+        if (!key) {
+          return { ok: false, error: `世界书条目 uid=${op.uid} 不存在`, diffId: item.id };
+        }
+        const target = nextWorldbook.entries[key];
+        const merged: RawWorldbookEntry = { ...target };
+
+        for (const [field, val] of Object.entries(op.fields)) {
+          if (field === 'uid') continue;
+          if (val !== undefined) {
+            merged[field] = deepClone(val);
+          }
+        }
+
+        if (op.contentEdit) {
+          const edited = applyTextEdit(merged.content ?? '', op.contentEdit);
+          if (!edited.ok) {
+            return {
+              ok: false,
+              error: `世界书条目 uid=${op.uid} 正文应用失败：${edited.error}`,
+              diffId: item.id,
+            };
+          }
+          merged.content = edited.value;
+        }
+
+        nextWorldbook.entries[key] = merged;
+        worldbookOpIds.push(item.id);
+        break;
+      }
+
+      case 'worldbook_delete': {
+        if (!nextWorldbook) {
+          return { ok: false, error: '未绑定可用主世界书，无法删除条目', diffId: item.id };
+        }
+        const key = findWorldbookEntryKey(nextWorldbook, op.uid);
+        if (!key) {
+          return { ok: false, error: `世界书条目 uid=${op.uid} 不存在`, diffId: item.id };
+        }
+        delete nextWorldbook.entries[key];
+        worldbookOpIds.push(item.id);
+        break;
+      }
+
+      case 'regex_add': {
+        if (!parseHostRegexString(op.script.findRegex)) {
+          return { ok: false, error: `新增正则「${op.script.scriptName}」表达式无效`, diffId: item.id };
+        }
+        const list = [...getCardScopedRegexes(nextCard)];
+        list.push(createDefaultRegexScript(op.script));
+        nextCard.data.extensions.regex_scripts = list;
+        touchedCardFields.add('regex_scripts');
+        cardOpIds.push(item.id);
+        break;
+      }
+
+      case 'regex_update': {
+        const list = [...getCardScopedRegexes(nextCard)];
+        const idx = list.findIndex((r) => r.id === op.id);
+        if (idx === -1) {
+          return { ok: false, error: `局部正则 id="${op.id}" 不存在`, diffId: item.id };
+        }
+        if (op.patch.findRegex !== undefined && !parseHostRegexString(op.patch.findRegex)) {
+          return { ok: false, error: `局部正则 id="${op.id}" 新表达式无效`, diffId: item.id };
+        }
+        const updated: RegexScriptData = { ...list[idx] };
+        for (const [k, v] of Object.entries(op.patch)) {
+          if (k === 'id') continue;
+          if (v !== undefined) {
+            updated[k] = deepClone(v);
+          }
+        }
+        list[idx] = updated;
+        nextCard.data.extensions.regex_scripts = list;
+        touchedCardFields.add('regex_scripts');
+        cardOpIds.push(item.id);
+        break;
+      }
+
+      case 'regex_delete': {
+        const list = [...getCardScopedRegexes(nextCard)];
+        const idx = list.findIndex((r) => r.id === op.id);
+        if (idx === -1) {
+          return { ok: false, error: `局部正则 id="${op.id}" 不存在`, diffId: item.id };
+        }
+        list.splice(idx, 1);
+        nextCard.data.extensions.regex_scripts = list;
+        touchedCardFields.add('regex_scripts');
+        cardOpIds.push(item.id);
+        break;
+      }
+    }
+  }
+
+  // Apply greeting ops in spec order: update -> delete desc -> add
+  if (greetingUpdates.length > 0 || greetingDeletes.length > 0 || greetingAdds.length > 0) {
+    const alts = [...getCardAlternateGreetings(nextCard)];
+
+    for (const { id, op } of greetingUpdates) {
+      if (op.index < 0 || op.index >= alts.length) {
+        return { ok: false, error: `额外开场白 #${op.index} 越界`, diffId: id };
+      }
+      const edited = applyTextEdit(alts[op.index], op.edit);
+      if (!edited.ok) {
+        return { ok: false, error: `额外开场白 #${op.index} 应用失败：${edited.error}`, diffId: id };
+      }
+      alts[op.index] = edited.value;
+    }
+
+    const sortedDeletes = [...greetingDeletes].sort((a, b) => b.op.index - a.op.index);
+    const deletedIndices = new Set<number>();
+    for (const { id, op } of sortedDeletes) {
+      if (deletedIndices.has(op.index)) continue;
+      if (op.index < 0 || op.index >= alts.length) {
+        return { ok: false, error: `待删除额外开场白 #${op.index} 越界`, diffId: id };
+      }
+      alts.splice(op.index, 1);
+      deletedIndices.add(op.index);
+    }
+
+    for (const { op } of greetingAdds) {
+      if (typeof op.insertIndex === 'number' && Number.isInteger(op.insertIndex)) {
+        const pos = Math.max(0, Math.min(alts.length, op.insertIndex));
+        alts.splice(pos, 0, op.value);
+      } else {
+        alts.push(op.value);
+      }
+    }
+
+    nextCard.data.alternate_greetings = alts;
+    touchedCardFields.add('alternate_greetings');
+  }
+
+  // Construct minimal lossless /api/characters/merge-attributes payload
+  let characterMergePayload: Record<string, unknown> | null = null;
+  if (touchedCardFields.size > 0) {
+    const payload: Record<string, unknown> = { avatar };
+    const dataPatch: Record<string, unknown> = {};
+    const extPatch: Record<string, unknown> = {};
+
+    if (touchedCardFields.has('description')) {
+      const val = getCardTextField(nextCard, 'description');
+      payload.description = val;
+      dataPatch.description = val;
+    }
+    if (touchedCardFields.has('first_mes')) {
+      const val = getCardTextField(nextCard, 'first_mes');
+      payload.first_mes = val;
+      dataPatch.first_mes = val;
+    }
+    if (touchedCardFields.has('creator_notes')) {
+      const val = getCardTextField(nextCard, 'creator_notes');
+      payload.creatorcomment = val;
+      dataPatch.creator_notes = val;
+    }
+    if (touchedCardFields.has('creator')) {
+      dataPatch.creator = getCardTextField(nextCard, 'creator');
+    }
+    if (touchedCardFields.has('character_version')) {
+      dataPatch.character_version = getCardTextField(nextCard, 'character_version');
+    }
+    if (touchedCardFields.has('alternate_greetings')) {
+      dataPatch.alternate_greetings = [...(nextCard.data.alternate_greetings ?? [])];
+    }
+    if (touchedCardFields.has('regex_scripts')) {
+      extPatch.regex_scripts = deepClone(nextCard.data.extensions.regex_scripts ?? []);
+    }
+
+    if (Object.keys(extPatch).length > 0) {
+      dataPatch.extensions = extPatch;
+    }
+    if (Object.keys(dataPatch).length > 0) {
+      payload.data = dataPatch;
+    }
+    characterMergePayload = payload;
+  }
+
+  return {
+    ok: true,
+    nextCard,
+    nextWorldbook,
+    cardChanged: touchedCardFields.size > 0,
+    worldbookChanged: worldbookOpIds.length > 0,
+    cardOpIds,
+    worldbookOpIds,
+    characterMergePayload,
+  };
+}
+
+// --- Deep Unset-Aware Patch for Exact Snapshot Rollback ---
+
+/**
+ * Recursively produces a patch for `/api/characters/merge-attributes` that turns
+ * `currentVal` into `targetVal`, explicitly emitting `unsetSentinel` for any
+ * key present in `currentVal` that is absent in `targetVal`.
+ */
+export function buildDeepMergePatchWithUnset(
+  currentVal: unknown,
+  targetVal: unknown,
+  unsetSentinel = DEFAULT_UNSET_SENTINEL,
+): unknown {
+  if (targetVal === undefined) {
+    return currentVal !== undefined ? unsetSentinel : undefined;
+  }
+
+  if (
+    targetVal === null ||
+    typeof targetVal !== 'object' ||
+    Array.isArray(targetVal)
+  ) {
+    return deepClone(targetVal);
+  }
+
+  if (!isPlainObject(currentVal)) {
+    return deepClone(targetVal);
+  }
+
+  const out: Record<string, unknown> = {};
+  const targetObj = targetVal as Record<string, unknown>;
+
+  for (const [k, v] of Object.entries(targetObj)) {
+    out[k] = buildDeepMergePatchWithUnset(currentVal[k], v, unsetSentinel);
+  }
+  for (const k of Object.keys(currentVal)) {
+    if (!(k in targetObj)) {
+      out[k] = unsetSentinel;
+    }
+  }
+  return out;
+}
+
+/**
+ * Builds an exact lossless rollback payload for `/api/characters/merge-attributes`.
+ * Restores content fields, alternate greetings, legacy/advanced fields, `regex_scripts`,
+ * `tavern_helper` (plus legacy script keys), `depth_prompt`, and `world` binding, while
+ * deliberately preserving operational metadata (avatar, fav, tags, chat pointers).
+ */
+export function buildRollbackMergePayload(
+  avatar: string,
+  currentCard: RawCharacterCard,
+  snapshotCard: RawCharacterCard,
+  targetWorldbookName: string | null,
+  unsetSentinel = DEFAULT_UNSET_SENTINEL,
+): { payload: Record<string, unknown>; tavernHelperChanged: boolean } {
+  const desc = getCardTextField(snapshotCard, 'description');
+  const firstMes = getCardTextField(snapshotCard, 'first_mes');
+  const personality = getCardTextField(snapshotCard, 'personality');
+  const scenario = getCardTextField(snapshotCard, 'scenario');
+  const mesExample = getCardTextField(snapshotCard, 'mes_example');
+  const creatorNotes = getCardTextField(snapshotCard, 'creator_notes');
+  const creator = getCardTextField(snapshotCard, 'creator');
+  const charVersion = getCardTextField(snapshotCard, 'character_version');
+  const sysPrompt = getCardTextField(snapshotCard, 'system_prompt');
+  const postHistory = getCardTextField(snapshotCard, 'post_history_instructions');
+  const altGreetings = getCardAlternateGreetings(snapshotCard);
+
+  const curExt = (isPlainObject(currentCard.data?.extensions)
+    ? currentCard.data?.extensions
+    : {}) as Record<string, unknown>;
+  const snapExt = (isPlainObject(snapshotCard.data?.extensions)
+    ? snapshotCard.data?.extensions
+    : {}) as Record<string, unknown>;
+
+  const extPatch: Record<string, unknown> = {};
+
+  // World binding
+  if (targetWorldbookName !== null) {
+    extPatch.world = targetWorldbookName;
+  } else if ('world' in snapExt) {
+    extPatch.world = snapExt.world;
+  } else if ('world' in curExt) {
+    extPatch.world = unsetSentinel;
+  }
+
+  // Managed content extension keys: exact restore or unset if absent in snapshot
+  const managedExtKeys = [
+    'regex_scripts',
+    'tavern_helper',
+    'TavernHelper_scripts',
+    'TavernHelper_characterScriptVariables',
+    'depth_prompt',
+  ] as const;
+
+  for (const key of managedExtKeys) {
+    const patch = buildDeepMergePatchWithUnset(curExt[key], snapExt[key], unsetSentinel);
+    if (patch !== undefined) {
+      extPatch[key] = patch;
+    }
+  }
+
+  // Detect whether tavern_helper scripts/variables actually differ
+  const curTH = stableStringify({
+    th: curExt.tavern_helper,
+    s: curExt.TavernHelper_scripts,
+    v: curExt.TavernHelper_characterScriptVariables,
+  });
+  const snapTH = stableStringify({
+    th: snapExt.tavern_helper,
+    s: snapExt.TavernHelper_scripts,
+    v: snapExt.TavernHelper_characterScriptVariables,
+  });
+
+  const payload: Record<string, unknown> = {
+    avatar,
+    description: desc,
+    first_mes: firstMes,
+    personality,
+    scenario,
+    mes_example: mesExample,
+    creatorcomment: creatorNotes,
+    data: {
+      description: desc,
+      first_mes: firstMes,
+      personality,
+      scenario,
+      mes_example: mesExample,
+      creator_notes: creatorNotes,
+      creator,
+      character_version: charVersion,
+      system_prompt: sysPrompt,
+      post_history_instructions: postHistory,
+      alternate_greetings: [...altGreetings],
+      extensions: extPatch,
+    },
+  };
+
+  return {
+    payload,
+    tavernHelperChanged: curTH !== snapTH,
+  };
+}

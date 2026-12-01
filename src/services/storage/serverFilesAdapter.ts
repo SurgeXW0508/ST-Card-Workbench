@@ -186,4 +186,21 @@ export class ServerFilesAdapter implements WorkbenchStorageProvider {
     this.hydrateTrackedFromHost();
     return Array.from(this.trackedFiles).sort();
   }
+
+  /**
+   * Mount-time Data Maid pointer self-healing (Phase 2 §2.5 item 4):
+   * Merges missing expected workbench filenames (config, threads index, thread docs,
+   * snapshot manifest/indexes/docs) into `character_attachments['__st_card_workbench__']`
+   * without dropping any already-tracked files. Calls `saveSettingsDebounced()` ONLY
+   * if the pointer list actually changed.
+   */
+  public reconcileDataMaidPointers(expectedFileNames: readonly string[]): void {
+    this.hydrateTrackedFromHost();
+    for (const fileName of expectedFileNames) {
+      if (isValidStorageFileName(fileName)) {
+        this.trackedFiles.add(fileName);
+      }
+    }
+    this.syncDataMaidPointersIfChanged();
+  }
 }

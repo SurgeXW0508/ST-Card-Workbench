@@ -7,6 +7,7 @@ import { copyTextToClipboard } from '../utils/browserIo';
 const props = defineProps<{
   message: WorkbenchMessage;
   isBusy: boolean;
+  hasBoundCard?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -14,6 +15,9 @@ const emit = defineEmits<{
   (e: 'delete', messageId: string): void;
   (e: 'regenerate', messageId: string): void;
   (e: 'pin', message: WorkbenchMessage): void;
+  (e: 'organize-patch', content: string): void;
+  (e: 'quick-fill', target: 'description' | 'greeting_new' | 'worldbook_new', content: string): void;
+  (e: 'open-diff-tab'): void;
 }>();
 
 const isEditing = ref(false);
@@ -21,6 +25,7 @@ const editDraft = ref('');
 const copiedMessage = ref(false);
 const copiedCodeIndex = ref<number | null>(null);
 const pinnedFeedback = ref(false);
+const showQuickFillMenu = ref(false);
 
 const activeTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -41,7 +46,10 @@ onBeforeUnmount(() => {
 
 const segments = computed(() => parseMessageSegments(props.message.content));
 
+const isReadResult = computed(() => props.message.kind === 'read_result');
+
 const roleLabel = computed(() => {
+  if (isReadResult.value) return '按需查阅回填';
   if (props.message.role === 'user') return '你';
   if (props.message.role === 'assistant') return '写卡助手';
   return '系统';
@@ -90,10 +98,36 @@ function handlePin(): void {
     pinnedFeedback.value = false;
   });
 }
+
+function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new'): void {
+  showQuickFillMenu.value = false;
+  emit('quick-fill', target, props.message.content);
+}
 </script>
 
 <template>
+  <!-- Collapsed Read-Result Record (§2.3 item 4) -->
+  <article v-if="isReadResult" class="st-cw-msg st-cw-msg--read-result">
+    <details class="st-cw-read-accordion">
+      <summary class="st-cw-read-summary">
+        <span class="st-cw-badge st-cw-badge--accent">📖 查阅记录</span>
+        <span style="flex: 1 1 auto;">{{ message.readSummary || '已回填只读角色卡数据' }}</span>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+          :disabled="isBusy"
+          @click.stop.prevent="emit('delete', message.id)"
+        >
+          删除
+        </button>
+      </summary>
+      <pre class="st-cw-preview-item-body" style="max-height: 260px;">{{ message.content }}</pre>
+    </details>
+  </article>
+
+  <!-- Normal Chat Message -->
   <article
+    v-else
     class="st-cw-msg"
     :class="{
       'st-cw-msg--user': message.role === 'user',
@@ -112,6 +146,16 @@ function handlePin(): void {
         <span v-else-if="message.status === 'error'" class="st-cw-badge st-cw-badge--danger">
           生成失败
         </span>
+        <button
+          v-if="message.patchSummary"
+          type="button"
+          class="st-cw-badge st-cw-badge--success"
+          style="cursor: pointer;"
+          title="点击打开 Diff 审批队列"
+          @click="emit('open-diff-tab')"
+        >
+          ⚖️ {{ message.patchSummary }} →
+        </button>
       </div>
 
       <div v-if="!isEditing" class="st-cw-msg-actions">
@@ -129,7 +173,25 @@ function handlePin(): void {
           :disabled="!message.content"
           @click="handlePin"
         >
-          {{ pinnedFeedback ? '已固定 ✓' : '📌 固定草稿' }}
+          {{ pinnedFeedback ? '已固定 ✓' : '📌 草稿' }}
+        </button>
+        <button
+          v-if="hasBoundCard && message.content"
+          type="button"
+          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+          @click="showQuickFillMenu = !showQuickFillMenu"
+        >
+          📥 填入资产
+        </button>
+        <button
+          v-if="hasBoundCard && message.role === 'assistant' && message.content"
+          type="button"
+          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+          :disabled="isBusy"
+          title="切换至改卡模式并请模型将此内容整理为结构化 <cw_patch> 提案"
+          @click="emit('organize-patch', message.content)"
+        >
+          🛠️ 整理为提案
         </button>
         <button
           type="button"
@@ -159,6 +221,22 @@ function handlePin(): void {
       </div>
     </header>
 
+    <!-- One-click Quick Fill Bar -->
+    <div v-if="showQuickFillMenu && hasBoundCard" class="st-cw-toolbar-row" style="justify-content: flex-end;">
+      <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleQuickFill('description')">
+        填入角色描述
+      </button>
+      <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleQuickFill('greeting_new')">
+        填入新开场白
+      </button>
+      <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleQuickFill('worldbook_new')">
+        填入新世界书条目
+      </button>
+      <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost" @click="showQuickFillMenu = false">
+        取消
+      </button>
+    </div>
+
     <details v-if="message.reasoning" class="st-cw-reasoning">
       <summary>思考过程 ({{ message.reasoning.length }} 字)</summary>
       <pre class="st-cw-reasoning-body">{{ message.reasoning }}</pre>
@@ -185,6 +263,29 @@ function handlePin(): void {
         :class="message.status === 'error' ? 'st-cw-banner--danger' : 'st-cw-banner--warn'"
       >
         <span>{{ message.errorMessage }}</span>
+      </div>
+
+      <!-- Protocol parse errors / mode notices (§2.3 item 2 & 7) -->
+      <div v-if="message.protocolNotice" class="st-cw-banner st-cw-banner--warn" style="flex-direction: column; align-items: stretch;">
+        <span style="white-space: pre-wrap;">{{ message.protocolNotice }}</span>
+        <div class="st-cw-toolbar-row" style="justify-content: flex-end;">
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            @click="copyFullMessage"
+          >
+            复制原始输出
+          </button>
+          <button
+            v-if="message.role === 'assistant'"
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :disabled="isBusy"
+            @click="emit('regenerate', message.id)"
+          >
+            重新生成
+          </button>
+        </div>
       </div>
 
       <template v-if="segments.length > 0">

@@ -1,4 +1,7 @@
 import type {
+  AuthoringMode,
+  CardBinding,
+  StagingDiffItem,
   ThreadDocument,
   ThreadsIndexDocument,
   WorkbenchConfigDocument,
@@ -15,17 +18,87 @@ export type ThreadLoadResult =
   | { status: 'ok'; thread: ThreadDocument }
   | { status: 'missing' };
 
+export function normalizeCardBinding(raw: unknown): CardBinding | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.avatar !== 'string' || !rec.avatar.trim()) {
+    return null;
+  }
+  const binding: CardBinding = {
+    avatar: rec.avatar,
+    displayName: typeof rec.displayName === 'string' && rec.displayName.trim()
+      ? rec.displayName
+      : rec.avatar,
+  };
+  if (rec.missing === true) {
+    binding.missing = true;
+  }
+  return binding;
+}
+
+export function normalizeAuthoringMode(raw: unknown): AuthoringMode | undefined {
+  if (raw === 'patch' || raw === 'brainstorm') {
+    return raw;
+  }
+  return undefined;
+}
+
+export function normalizeStagingDiff(raw: unknown): StagingDiffItem[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) return [];
+  const result: StagingDiffItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== 'string' || !rec.id.trim()) continue;
+    if (!rec.op || typeof rec.op !== 'object') continue;
+    const cloned = JSON.parse(JSON.stringify(item)) as StagingDiffItem;
+    cloned.selected = typeof cloned.selected === 'boolean' ? cloned.selected : true;
+    cloned.status =
+      cloned.status === 'applied' || cloned.status === 'conflict' || cloned.status === 'pending'
+        ? cloned.status
+        : 'pending';
+    cloned.summary = typeof cloned.summary === 'string' ? cloned.summary : '';
+    cloned.createdAt = typeof cloned.createdAt === 'number' && Number.isFinite(cloned.createdAt)
+      ? cloned.createdAt
+      : Date.now();
+    cloned.updatedAt = typeof cloned.updatedAt === 'number' && Number.isFinite(cloned.updatedAt)
+      ? cloned.updatedAt
+      : cloned.createdAt;
+    result.push(cloned);
+  }
+  return result;
+}
+
 /**
  * Pure normalization applied on every load and import path:
- * converts any stale `'streaming'` message status to `'stopped'`.
+ * converts any stale `'streaming'` message status to `'stopped'` while carrying through
+ * all Phase 2 optional fields (`kind`, `readSummary`, `readTurnRootId`, `patchSummary`, `protocolNotice`).
  */
 export function normalizeThreadMessages(
   messages: readonly WorkbenchMessage[],
 ): WorkbenchMessage[] {
-  return messages.map((msg) => ({
-    ...msg,
-    status: msg.status === 'streaming' ? 'stopped' : (msg.status ?? 'done'),
-  }));
+  return messages.map((msg) => {
+    const out: WorkbenchMessage = {
+      id: msg.id,
+      role: msg.role,
+      content: msg.content,
+      createdAt: typeof msg.createdAt === 'number' && Number.isFinite(msg.createdAt)
+        ? msg.createdAt
+        : Date.now(),
+      status: msg.status === 'streaming' ? 'stopped' : (msg.status ?? 'done'),
+    };
+    if (typeof msg.reasoning === 'string') out.reasoning = msg.reasoning;
+    if (typeof msg.errorMessage === 'string') out.errorMessage = msg.errorMessage;
+    if (msg.kind === 'chat' || msg.kind === 'read_result') out.kind = msg.kind;
+    if (typeof msg.readSummary === 'string') out.readSummary = msg.readSummary;
+    if (typeof msg.readTurnRootId === 'string') out.readTurnRootId = msg.readTurnRootId;
+    if (typeof msg.patchSummary === 'string') out.patchSummary = msg.patchSummary;
+    if (typeof msg.protocolNotice === 'string') out.protocolNotice = msg.protocolNotice;
+    return out;
+  });
 }
 
 export function normalizeThreadDocument(raw: ThreadDocument): ThreadDocument {
@@ -33,13 +106,30 @@ export function normalizeThreadDocument(raw: ThreadDocument): ThreadDocument {
     throw new Error('线程文档结构损坏，缺少必需的 id 或 messages 字段');
   }
 
-  return {
+  const normalized: ThreadDocument = {
     schemaVersion: 1,
     id: raw.id,
     title: typeof raw.title === 'string' && raw.title.trim() ? raw.title : '写卡对话',
     updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now(),
     messages: normalizeThreadMessages(raw.messages),
   };
+
+  const boundCard = normalizeCardBinding(raw.boundCard);
+  if (boundCard !== undefined) {
+    normalized.boundCard = boundCard;
+  }
+
+  const authoringMode = normalizeAuthoringMode(raw.authoringMode);
+  if (authoringMode !== undefined) {
+    normalized.authoringMode = authoringMode;
+  }
+
+  const stagingDiff = normalizeStagingDiff(raw.stagingDiff);
+  if (stagingDiff !== undefined) {
+    normalized.stagingDiff = stagingDiff;
+  }
+
+  return normalized;
 }
 
 /**

@@ -7,12 +7,15 @@ import PromptPreviewDrawer from './PromptPreviewDrawer.vue';
 
 const props = defineProps<{
   store: WorkbenchStore;
+  guardUnsaved?: (action: () => void | Promise<void>) => void;
 }>();
 
 const emit = defineEmits<{
   (e: 'open-preset-tab'): void;
   (e: 'open-packs-tab'): void;
   (e: 'open-scratchpad-tab'): void;
+  (e: 'open-diff-tab'): void;
+  (e: 'open-assets-tab'): void;
 }>();
 
 const messagesEl = ref<HTMLElement | null>(null);
@@ -21,6 +24,14 @@ const composerEl = ref<HTMLTextAreaElement | null>(null);
 const isRenamingThread = ref(false);
 const renameDraft = ref('');
 const confirmDeleteThread = ref(false);
+
+function runGuarded(action: () => void | Promise<void>): void {
+  if (props.guardUnsaved) {
+    props.guardUnsaved(action);
+  } else {
+    void action();
+  }
+}
 
 function scrollToBottom(force = false): void {
   const el = messagesEl.value;
@@ -54,18 +65,27 @@ function submitRenameThread(): void {
   isRenamingThread.value = false;
 }
 
-async function handleSelectThread(event: Event): Promise<void> {
+function handleSelectThread(event: Event): void {
   const target = event.target as HTMLSelectElement;
+  const nextThreadId = target.value;
   confirmDeleteThread.value = false;
-  await props.store.selectThread(target.value);
-  await nextTick();
-  scrollToBottom(true);
+  if (props.store.hasUnsavedAssetDrafts.value) {
+    // Revert select DOM value until user confirms
+    target.value = props.store.threadsIndex.activeThreadId ?? props.store.activeThread.value.id;
+  }
+  runGuarded(async () => {
+    await props.store.selectThread(nextThreadId);
+    await nextTick();
+    scrollToBottom(true);
+  });
 }
 
-async function handleCreateThread(): Promise<void> {
+function handleCreateThread(): void {
   confirmDeleteThread.value = false;
-  await props.store.createThread();
-  composerEl.value?.focus();
+  runGuarded(async () => {
+    await props.store.createThread();
+    composerEl.value?.focus();
+  });
 }
 
 async function handleDeleteThread(): Promise<void> {
@@ -129,6 +149,20 @@ function handlePinMessage(message: WorkbenchMessage): void {
   props.store.pinMessageToScratchpad(message);
 }
 
+function handleQuickFill(
+  target: 'description' | 'greeting_new' | 'worldbook_new',
+  content: string,
+): void {
+  props.store.requestQuickFill(target, content);
+  emit('open-assets-tab');
+}
+
+async function handleOrganizePatch(content: string): Promise<void> {
+  await props.store.triggerOrganizeIntoPatch(content);
+  await nextTick();
+  scrollToBottom(true);
+}
+
 function focusComposer(): void {
   composerEl.value?.focus();
 }
@@ -171,14 +205,14 @@ defineExpose({
             :key="thread.id"
             :value="thread.id"
           >
-            {{ thread.title }} ({{ thread.messageCount }})
+            {{ thread.boundCardName ? `[🃏 ${thread.boundCardName}] ` : '' }}{{ thread.title }} ({{ thread.messageCount }})
           </option>
         </select>
 
         <button
           type="button"
           class="st-cw-btn st-cw-btn--sm"
-          title="新建写卡对话"
+          title="新建未绑卡自由脑暴对话"
           @click="handleCreateThread"
         >
           + 新建
@@ -292,9 +326,12 @@ defineExpose({
         v-if="store.activeThread.value.messages.length === 0"
         class="st-cw-empty-state"
       >
-        <h3>欢迎使用写卡工作台</h3>
-        <p>
-          写卡请求经由酒馆 Chat Completion 服务静默发送，零世界书与普通 RP 副作用。可直接点击下方快捷胶囊，或组合右侧提示词积木开始构思。
+        <h3>{{ store.boundAsset.value ? `已绑定：${store.activeThread.value.boundCard?.displayName}` : '欢迎使用写卡工作台' }}</h3>
+        <p v-if="store.boundAsset.value">
+          常驻角色卡目录已自动注入。默认处于「讨论模式」（仅按需查阅，不输出补丁）；切换为「改卡模式」后，模型生成的 <code>&lt;cw_patch&gt;</code> 会进入右侧 Diff 审批队列。
+        </p>
+        <p v-else>
+          写卡请求经由酒馆 Chat Completion 服务静默发送，零世界书与普通 RP 副作用。可先自由脑暴，或点击顶栏随时绑定已有角色卡 / 新建角色卡。
         </p>
       </div>
 
@@ -303,15 +340,53 @@ defineExpose({
         :key="msg.id"
         :message="msg"
         :is-busy="store.isGenerating.value"
+        :has-bound-card="Boolean(store.boundAsset.value)"
         @edit="(id, content) => store.editMessage(id, content)"
         @delete="(id) => store.deleteMessage(id)"
         @regenerate="(id) => store.regenerateAssistantMessage(id)"
         @pin="handlePinMessage"
+        @organize-patch="handleOrganizePatch"
+        @quick-fill="handleQuickFill"
+        @open-diff-tab="emit('open-diff-tab')"
       />
     </div>
 
-    <!-- Quick-Prompt Capsules & Input Composer -->
+    <!-- Quick-Prompt Capsules, Mode Switch & Input Composer -->
     <div class="st-cw-composer-wrap">
+      <!-- Dual-Mode Bar (only visible when bound to a loaded card) -->
+      <div v-if="store.boundAsset.value" class="st-cw-mode-bar">
+        <div class="st-cw-mode-toggle" role="group" aria-label="写卡协作模式">
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'brainstorm' }"
+            title="讨论模式：允许模型按需 <cw_read> 查阅，不接收 <cw_patch> 补丁"
+            @click="store.setAuthoringMode('brainstorm')"
+          >
+            💭 讨论模式
+          </button>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'patch' }"
+            title="改卡模式：允许模型输出结构化 <cw_patch> 提案进入右侧 Diff 审批队列"
+            @click="store.setAuthoringMode('patch')"
+          >
+            🛠️ 改卡模式
+          </button>
+        </div>
+
+        <button
+          v-if="store.pendingDiffCount.value > 0"
+          type="button"
+          class="st-cw-badge st-cw-badge--success"
+          style="cursor: pointer;"
+          @click="emit('open-diff-tab')"
+        >
+          ⚖️ 待审 Diff ({{ store.pendingDiffCount.value }}) →
+        </button>
+      </div>
+
       <div v-if="store.activeQuickPrompts.value.length > 0" class="st-cw-capsules">
         <button
           v-for="chip in store.activeQuickPrompts.value"
@@ -337,7 +412,11 @@ defineExpose({
           class="st-cw-textarea st-cw-composer-input"
           rows="2"
           :disabled="store.threadReadError.value !== null"
-          placeholder="输入角色灵感、世界观拆解要求或润色需求…（Ctrl/Cmd + Enter 发送）"
+          :placeholder="
+            store.boundAsset.value && store.authoringMode.value === 'patch'
+              ? '输入改卡需求，模型将输出结构化 Diff 提案供勾选落盘…（Ctrl/Cmd + Enter 发送）'
+              : '输入角色灵感、世界观拆解要求或润色需求…（Ctrl/Cmd + Enter 发送）'
+          "
           @keydown="handleComposerKeydown"
         />
 

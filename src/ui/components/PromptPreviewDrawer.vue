@@ -33,6 +33,10 @@ function sourceBadgeClass(badge: string): string {
       return 'st-cw-badge--accent';
     case 'Pack':
       return 'st-cw-badge--success';
+    case 'Card':
+      return 'st-cw-badge--accent';
+    case 'Protocol':
+      return 'st-cw-badge--warn';
     case 'User':
       return 'st-cw-badge--warn';
     default:
@@ -62,6 +66,13 @@ function sourceBadgeClass(badge: string): string {
         </span>
         <span class="st-cw-badge st-cw-badge--success" title="当前启用的提示词积木数">
           积木 {{ store.enabledPacks.value.length }}
+        </span>
+        <span
+          v-if="store.boundAsset.value"
+          class="st-cw-badge st-cw-badge--accent"
+          title="常驻只读角色卡目录与当前协作协议模式"
+        >
+          📇 目录({{ store.authoringMode.value === 'patch' ? '改卡' : '讨论' }})
         </span>
         <span class="st-cw-badge" title="预计组装字符与 Token 估算">
           {{ formatCompactCount(store.assembledPreview.value.totalChars) }} 字 · ~{{ formatCompactCount(store.assembledPreview.value.estimatedTokens) }} tok

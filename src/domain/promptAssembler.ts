@@ -9,6 +9,7 @@ import type {
   WorkbenchMessage,
 } from '@/types';
 import { classifyPresetPrompts } from './presetLens';
+import { compressHistoricalPatchBlocks } from './protocolParser';
 
 export interface AssemblePromptInput {
   presetSnapshot: PresetSnapshot | null | undefined;
@@ -16,6 +17,12 @@ export interface AssemblePromptInput {
   promptPacks: readonly PromptPack[];
   threadHistory: readonly WorkbenchMessage[];
   currentUserInput?: string;
+  /** Phase 2: resident read-only card catalog text (injected only when bound) */
+  residentCardCatalog?: string;
+  /** Phase 2: built-in read/patch protocol guide (injected only when bound) */
+  protocolGuide?: string;
+  /** Phase 2: root user message ID of the currently running read continuation chain */
+  activeReadChainRootId?: string;
 }
 
 const CJK_REGEX = /[\u3000-\u9fff\uac00-\ud7af\uf900-\ufaff]/g;
@@ -67,11 +74,12 @@ function pushItem(
  * Deterministically assembles ordered Chat Completion messages for `ChatCompletionService`:
  * 1. Preset Pre-History Prompts
  * 2. `before_history` Prompt Packs (sorted by `order` asc)
- * 3. Completed Thread History messages (omitting empty, streaming, or errored placeholders)
- * 4. `after_history` Prompt Packs (sorted by `order` asc)
- * 5. Current User Input (when non-empty)
- * 6. Preset Post-History / Tail Prompts (`after chatHistory` + `in_chat` sorted by depth desc, order asc)
- * 7. `post_user` Prompt Packs (sorted by `order` asc)
+ * 3. Resident Card Catalog & Protocol Guide (when active thread is bound to a card)
+ * 4. Completed Thread History messages (compressing historical `read_result` and `<cw_patch>` blocks)
+ * 5. `after_history` Prompt Packs (sorted by `order` asc)
+ * 6. Current User Input (when non-empty)
+ * 7. Preset Post-History / Tail Prompts (`after chatHistory` + `in_chat` sorted by depth desc, order asc)
+ * 8. `post_user` Prompt Packs (sorted by `order` asc)
  */
 export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPromptResult {
   const {
@@ -80,6 +88,9 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
     promptPacks,
     threadHistory,
     currentUserInput = '',
+    residentCardCatalog,
+    protocolGuide,
+    activeReadChainRootId,
   } = input;
 
   const items: AssembledPromptItem[] = [];
@@ -112,18 +123,58 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
     });
   }
 
-  // 3. Thread History (completed non-empty messages only)
+  // 2.5 Resident Card Catalog & Built-in Protocol Guide (card-bound threads only)
+  if (typeof residentCardCatalog === 'string' && residentCardCatalog.trim().length > 0) {
+    pushItem(items, {
+      role: 'system',
+      content: residentCardCatalog,
+      source: 'card_catalog',
+      sourceBadge: 'Card',
+      sourceName: '绑定角色卡常驻目录',
+      placementLabel: 'Card Catalog',
+    });
+  }
+
+  if (typeof protocolGuide === 'string' && protocolGuide.trim().length > 0) {
+    pushItem(items, {
+      role: 'system',
+      content: protocolGuide,
+      source: 'protocol_guide',
+      sourceBadge: 'Protocol',
+      sourceName: '工作台读写协议说明',
+      placementLabel: 'Protocol Guide',
+    });
+  }
+
+  // 3. Thread History (completed non-empty messages only, with Phase 2 history compression)
   threadHistory.forEach((msg, index) => {
     if (!msg || typeof msg.content !== 'string') return;
     if (msg.status === 'error' || msg.status === 'streaming') return;
     if (msg.content.trim().length === 0) return;
 
+    let effectiveContent = msg.content;
+    let sourceName = `消息 #${index + 1}`;
+
+    if (msg.kind === 'read_result') {
+      const inActiveChain =
+        Boolean(activeReadChainRootId) &&
+        msg.readTurnRootId === activeReadChainRootId;
+      if (!inActiveChain) {
+        effectiveContent = `[历史按需查阅已折叠：${msg.readSummary || '曾查阅绑定角色卡正文'}；如需最新内容请重新发起 <cw_read>]`;
+        sourceName = `查阅记录(已折叠) #${index + 1}`;
+      } else {
+        sourceName = `查阅回填(本轮) #${index + 1}`;
+      }
+    } else if (msg.role === 'assistant') {
+      effectiveContent = compressHistoricalPatchBlocks(msg.content, msg.patchSummary);
+    }
+
     pushItem(items, {
       role: msg.role,
-      content: msg.content,
+      content: effectiveContent,
       source: 'history',
       sourceBadge: 'History',
-      sourceName: `消息 #${index + 1}`,
+      sourceName,
       placementLabel: 'History',
     });
   });

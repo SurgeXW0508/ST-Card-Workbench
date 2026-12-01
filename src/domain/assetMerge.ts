@@ -1,7 +1,11 @@
 import type {
+  CardSnapshotDocument,
+  CardSnapshotIndex,
+  CardSnapshotMeta,
   PresetLensProfile,
   PromptPack,
   ScratchpadItem,
+  SnapshotBackupBundle,
   StorageMode,
   ThreadDocument,
   ThreadsIndexDocument,
@@ -10,7 +14,13 @@ import type {
   WorkbenchMessage,
 } from '@/types';
 import { validatePromptPack } from './packTransfer';
-import { getThreadFileName, normalizeThreadMessages } from '@/services/storage';
+import {
+  getThreadFileName,
+  normalizeAuthoringMode,
+  normalizeCardBinding,
+  normalizeStagingDiff,
+  normalizeThreadMessages,
+} from '@/services/storage';
 
 export interface ExistingStorageSnapshot {
   config: WorkbenchConfigDocument | null;
@@ -56,13 +66,20 @@ function cloneScratchpad(item: ScratchpadItem): ScratchpadItem {
 }
 
 function cloneThread(thread: ThreadDocument): ThreadDocument {
-  return {
+  const cloned: ThreadDocument = {
     schemaVersion: 1,
     id: thread.id,
     title: thread.title,
     updatedAt: thread.updatedAt,
     messages: normalizeThreadMessages(thread.messages),
   };
+  const boundCard = normalizeCardBinding(thread.boundCard);
+  if (boundCard !== undefined) cloned.boundCard = boundCard;
+  const authoringMode = normalizeAuthoringMode(thread.authoringMode);
+  if (authoringMode !== undefined) cloned.authoringMode = authoringMode;
+  const stagingDiff = normalizeStagingDiff(thread.stagingDiff);
+  if (stagingDiff !== undefined) cloned.stagingDiff = stagingDiff;
+  return cloned;
 }
 
 /**
@@ -254,12 +271,19 @@ export function mergeWorkbenchData(
     cloneThread,
   ).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 
-  const threadSummaries: ThreadSummary[] = mergedThreads.map((t) => ({
-    id: t.id,
-    title: t.title,
-    updatedAt: t.updatedAt,
-    messageCount: t.messages.length,
-  }));
+  const threadSummaries: ThreadSummary[] = mergedThreads.map((t) => {
+    const summary: ThreadSummary = {
+      id: t.id,
+      title: t.title,
+      updatedAt: t.updatedAt,
+      messageCount: t.messages.length,
+    };
+    if (t.boundCard?.avatar) {
+      summary.boundCardAvatar = t.boundCard.avatar;
+      summary.boundCardName = t.boundCard.displayName;
+    }
+    return summary;
+  });
 
   const mergedThreadIds = new Set(mergedThreads.map((t) => t.id));
   const preservedActiveId = existing.threadsIndex?.activeThreadId;
@@ -288,5 +312,145 @@ export function mergeWorkbenchData(
     config: mergedConfig,
     threadsIndex: mergedIndex,
     threads: mergedThreads,
+  };
+}
+
+/**
+ * Pure non-destructive union merge for Phase 2 card snapshots:
+ * - Takes union by `(cardKey, snapshotId)`.
+ * - If the same card already has an `Initial Baseline` on both sides, preserves the earlier one
+ *   (smallest `createdAt`) as the locked baseline and demotes any later baseline entry to rolling
+ *   so zero snapshot history is lost.
+ */
+export function mergeSnapshotBundles(
+  existing: SnapshotBackupBundle,
+  incoming: SnapshotBackupBundle,
+): SnapshotBackupBundle {
+  const docMap = new Map<string, CardSnapshotDocument>();
+
+  const makeKey = (cardKey: string, id: string) => `${cardKey}::${id}`;
+
+  for (const doc of existing.documents) {
+    docMap.set(makeKey(doc.cardKey, doc.id), JSON.parse(JSON.stringify(doc)) as CardSnapshotDocument);
+  }
+  for (const doc of incoming.documents) {
+    const k = makeKey(doc.cardKey, doc.id);
+    if (!docMap.has(k)) {
+      docMap.set(k, JSON.parse(JSON.stringify(doc)) as CardSnapshotDocument);
+    }
+  }
+
+  // Group indexes & metadata by cardKey
+  const indexMap = new Map<
+    string,
+    { avatar: string; metas: Map<string, CardSnapshotMeta>; updatedAt: number }
+  >();
+
+  const ingestIndex = (idx: CardSnapshotIndex) => {
+    let bucket = indexMap.get(idx.cardKey);
+    if (!bucket) {
+      bucket = {
+        avatar: idx.avatar,
+        metas: new Map<string, CardSnapshotMeta>(),
+        updatedAt: idx.updatedAt ?? Date.now(),
+      };
+      indexMap.set(idx.cardKey, bucket);
+    } else if (bucket.avatar !== idx.avatar) {
+      // Skip mismatched avatar collision
+      return;
+    } else {
+      bucket.updatedAt = Math.max(bucket.updatedAt, idx.updatedAt ?? 0);
+    }
+
+    for (const meta of idx.snapshots) {
+      const prev = bucket.metas.get(meta.id);
+      if (!prev) {
+        bucket.metas.set(meta.id, { ...meta });
+      } else if (meta.isBaseline && !prev.isBaseline) {
+        bucket.metas.set(meta.id, { ...prev, isBaseline: true });
+      }
+    }
+  };
+
+  for (const idx of existing.indexes) ingestIndex(idx);
+  for (const idx of incoming.indexes) ingestIndex(idx);
+
+  // Also ensure any document whose meta wasn't in an index gets synthesized
+  for (const doc of docMap.values()) {
+    let bucket = indexMap.get(doc.cardKey);
+    if (!bucket) {
+      bucket = {
+        avatar: doc.avatar,
+        metas: new Map<string, CardSnapshotMeta>(),
+        updatedAt: doc.createdAt ?? Date.now(),
+      };
+      indexMap.set(doc.cardKey, bucket);
+    }
+    if (bucket.avatar === doc.avatar && !bucket.metas.has(doc.id)) {
+      const wbCount = doc.worldbook?.entries ? Object.keys(doc.worldbook.entries).length : 0;
+      bucket.metas.set(doc.id, {
+        id: doc.id,
+        cardKey: doc.cardKey,
+        isBaseline: doc.isBaseline,
+        label: doc.label,
+        reason: doc.reason,
+        createdAt: doc.createdAt,
+        contentHash: doc.contentHash,
+        primaryWorldbookName: doc.primaryWorldbookName,
+        worldbookEntryCount: wbCount,
+        approxBytes: JSON.stringify(doc).length,
+      });
+    }
+  }
+
+  const mergedIndexes: CardSnapshotIndex[] = [];
+  const mergedDocs: CardSnapshotDocument[] = [];
+
+  for (const [cardKey, bucket] of indexMap.entries()) {
+    // Only keep metadata entries that have a matching document
+    const validMetas: CardSnapshotMeta[] = [];
+    for (const meta of bucket.metas.values()) {
+      const doc = docMap.get(makeKey(cardKey, meta.id));
+      if (doc && doc.avatar === bucket.avatar) {
+        validMetas.push({ ...meta });
+      }
+    }
+
+    // Resolve single locked Initial Baseline: preserve the earliest createdAt
+    const baselines = validMetas
+      .filter((m) => m.isBaseline)
+      .sort((a, b) => a.createdAt - b.createdAt);
+
+    const chosenBaselineId = baselines.length > 0 ? baselines[0].id : null;
+
+    for (const meta of validMetas) {
+      const shouldBeBaseline = meta.id === chosenBaselineId;
+      meta.isBaseline = shouldBeBaseline;
+      const doc = docMap.get(makeKey(cardKey, meta.id));
+      if (doc) {
+        doc.isBaseline = shouldBeBaseline;
+        mergedDocs.push(doc);
+      }
+    }
+
+    // Sort: baseline first, then newest rolling snapshots descending
+    validMetas.sort((a, b) => {
+      if (a.isBaseline !== b.isBaseline) return a.isBaseline ? -1 : 1;
+      return b.createdAt - a.createdAt;
+    });
+
+    mergedIndexes.push({
+      schemaVersion: 1,
+      cardKey,
+      avatar: bucket.avatar,
+      baselineId: chosenBaselineId,
+      snapshots: validMetas,
+      updatedAt: Math.max(bucket.updatedAt, Date.now()),
+    });
+  }
+
+  return {
+    indexes: mergedIndexes,
+    documents: mergedDocs,
   };
 }

@@ -1,19 +1,33 @@
 import type {
+  AuthoringMode,
+  BoundAssetState,
   RolePrompt,
+  StagingDiffItem,
   ThreadDocument,
   ThreadsIndexDocument,
   WorkbenchMessage,
 } from '@/types';
+import { generateSafeId } from '@/domain/fingerprint';
+import {
+  executeReadRequests,
+  parseAssistantProtocolContent,
+} from '@/domain/protocolParser';
 import {
   ChatCompletionChannel,
   defaultChatCompletionChannel,
 } from './chatCompletionChannel';
 import {
   getThreadFileName,
+  normalizeAuthoringMode,
+  normalizeCardBinding,
+  normalizeStagingDiff,
+  normalizeThreadMessages,
   PersistenceQueue,
   THREADS_INDEX_FILE_NAME,
   type WorkbenchStorageProvider,
 } from './storage';
+
+export const DEFAULT_MAX_READ_HOPS = 2;
 
 export interface BoundGenerationTarget {
   /** Originating thread document locked for the entire run */
@@ -26,17 +40,41 @@ export interface BoundGenerationTarget {
   buildBoundIndexSnapshot: (thread: ThreadDocument) => ThreadsIndexDocument;
 }
 
+export interface ProtocolContinuationConfig {
+  /** Bound card asset snapshot locked for this generation chain */
+  boundAsset: BoundAssetState;
+  /** Authoring mode locked when this turn started */
+  authoringMode: AuthoringMode;
+  /** Root user message ID owning this turn's read continuation chain */
+  turnRootUserMessageId: string;
+  /** Max automatic <cw_read> continuation hops (defaults to 2) */
+  maxReadHops?: number;
+  /** Max characters per <cw_read> hop payload */
+  maxReadChars?: number;
+  /** Re-assembles ordered prompts for continuation hops 1..N */
+  buildHopPrompts: (
+    historyBeforePlaceholder: readonly WorkbenchMessage[],
+    activeReadChainRootId: string,
+  ) => readonly RolePrompt[];
+  /** Optional hook fired whenever validated <cw_patch> items enter the thread's Staging Diff queue */
+  onDiffItemsStaged?: (threadId: string, items: StagingDiffItem[]) => void;
+}
+
 export interface SendRunParams {
   target: BoundGenerationTarget;
   userMessage: WorkbenchMessage;
   assistantMessage: WorkbenchMessage;
   orderedPrompts: readonly RolePrompt[];
+  protocol?: ProtocolContinuationConfig;
 }
 
 export interface RegenerateRunParams {
   target: BoundGenerationTarget;
   assistantMessage: WorkbenchMessage;
   orderedPrompts: readonly RolePrompt[];
+  protocol?: ProtocolContinuationConfig;
+  /** Explicit message range `[startIndex, endIndex)` for whole-chain lossless regenerate */
+  chainRange?: { startIndex: number; endIndex: number };
 }
 
 export interface GenerationRunState {
@@ -50,14 +88,37 @@ interface ActiveRunRecord {
   settlement: Promise<void>;
 }
 
-function cloneThreadForPersistence(thread: ThreadDocument): ThreadDocument {
-  return {
+/**
+ * Lossless thread clone for disk persistence:
+ * preserves ALL Phase 1 & Phase 2 optional fields (`boundCard`, `authoringMode`,
+ * `stagingDiff`, and message `kind`/`readSummary`/`readTurnRootId`/`patchSummary`/`protocolNotice`).
+ */
+export function cloneThreadForPersistence(thread: ThreadDocument): ThreadDocument {
+  const cloned: ThreadDocument = {
     schemaVersion: 1,
     id: thread.id,
     title: thread.title,
     updatedAt: thread.updatedAt,
-    messages: thread.messages.map((msg) => ({ ...msg })),
+    messages: normalizeThreadMessages(thread.messages),
   };
+
+  const boundCard = normalizeCardBinding(thread.boundCard);
+  if (boundCard !== undefined) cloned.boundCard = boundCard;
+
+  const authoringMode = normalizeAuthoringMode(thread.authoringMode);
+  if (authoringMode !== undefined) cloned.authoringMode = authoringMode;
+
+  const stagingDiff = normalizeStagingDiff(thread.stagingDiff);
+  if (stagingDiff !== undefined) cloned.stagingDiff = stagingDiff;
+
+  return cloned;
+}
+
+function appendNotice(existing: string | undefined, addition: string): string {
+  const trimmed = addition.trim();
+  if (!trimmed) return existing ?? '';
+  if (!existing || !existing.trim()) return trimmed;
+  return `${existing.trim()}\n${trimmed}`;
 }
 
 /**
@@ -66,7 +127,8 @@ function cloneThreadForPersistence(thread: ThreadDocument): ThreadDocument {
  * - Synchronous AbortController creation before the first await.
  * - Strict binding to originating `{ thread, storage, persistenceQueue }`.
  * - Immediate persistence on send before model response; memory-only stream updates; directed settlement write.
- * - Lossless regenerate: restores original content & reasoning on `stopped` or `error`.
+ * - Bounded `<= 2`-hop `<cw_read>` continuation loop & `<cw_patch>` staging strictly from final `content` (never `reasoning`).
+ * - Whole-chain lossless regenerate: restores original chain & staging diff on `stopped` or `error`.
  * - Stop status determined strictly by local `controller.signal.aborted`.
  */
 export class GenerationRunner {
@@ -116,6 +178,107 @@ export class GenerationRunner {
   }
 
   /**
+   * Executes protocol post-processing on a settled assistant message's FINAL `content`
+   * (never `reasoning`, never called on streaming chunks).
+   * Returns follow-up read result if another continuation hop should run.
+   */
+  private processSettledAssistantProtocol(
+    target: BoundGenerationTarget,
+    assistantMessage: WorkbenchMessage,
+    protocol: ProtocolContinuationConfig,
+    hopCount: number,
+  ): { nextReadMessage: WorkbenchMessage | null } {
+    const parsed = parseAssistantProtocolContent(
+      assistantMessage.content,
+      protocol.authoringMode,
+      protocol.boundAsset,
+      assistantMessage.id,
+    );
+
+    // 1. Handle <cw_patch>
+    if (parsed.brainstormPatchBlocked) {
+      assistantMessage.protocolNotice = appendNotice(
+        assistantMessage.protocolNotice,
+        '当前处于讨论模式，模型输出的 <cw_patch> 未入暂存区；切换到「改卡模式」后可整理为提案。',
+      );
+    } else if (parsed.stagedItems.length > 0) {
+      if (!Array.isArray(target.thread.stagingDiff)) {
+        target.thread.stagingDiff = [];
+      }
+      target.thread.stagingDiff.push(...parsed.stagedItems);
+      assistantMessage.patchSummary = `生成 ${parsed.stagedItems.length} 项待审改卡提案`;
+      protocol.onDiffItemsStaged?.(target.thread.id, parsed.stagedItems);
+    }
+
+    if (parsed.patchErrors.length > 0) {
+      assistantMessage.protocolNotice = appendNotice(
+        assistantMessage.protocolNotice,
+        `改卡提案校验提示：\n- ${parsed.patchErrors.join('\n- ')}`,
+      );
+    }
+
+    // 2. Handle <cw_read>
+    if (!parsed.hasReadBlocks) {
+      return { nextReadMessage: null };
+    }
+
+    if (parsed.readErrors.length > 0 && parsed.readRequests.length === 0) {
+      assistantMessage.protocolNotice = appendNotice(
+        assistantMessage.protocolNotice,
+        `查阅协议解析失败：\n- ${parsed.readErrors.join('\n- ')}`,
+      );
+      return { nextReadMessage: null };
+    }
+
+    if (parsed.readErrors.length > 0) {
+      assistantMessage.protocolNotice = appendNotice(
+        assistantMessage.protocolNotice,
+        `部分查阅请求无效：\n- ${parsed.readErrors.join('\n- ')}`,
+      );
+    }
+
+    const maxHops = protocol.maxReadHops ?? DEFAULT_MAX_READ_HOPS;
+    if (hopCount >= maxHops) {
+      assistantMessage.protocolNotice = appendNotice(
+        assistantMessage.protocolNotice,
+        `已达到单轮自动续读上限（${maxHops} 轮），请继续追问或缩小查阅范围。`,
+      );
+      return { nextReadMessage: null };
+    }
+
+    const readOutcome = executeReadRequests(parsed.readRequests, protocol.boundAsset, {
+      maxChars: protocol.maxReadChars,
+    });
+
+    if (readOutcome.errors.length > 0) {
+      assistantMessage.protocolNotice = appendNotice(
+        assistantMessage.protocolNotice,
+        `查阅提示：${readOutcome.errors.join('；')}`,
+      );
+    }
+
+    if (!readOutcome.ok) {
+      return { nextReadMessage: null };
+    }
+
+    // Tag assistant message as part of this turn's read chain
+    assistantMessage.readTurnRootId = protocol.turnRootUserMessageId;
+
+    const readMessage: WorkbenchMessage = {
+      id: generateSafeId('read'),
+      role: 'user',
+      kind: 'read_result',
+      content: readOutcome.content,
+      readSummary: readOutcome.readSummary,
+      readTurnRootId: protocol.turnRootUserMessageId,
+      createdAt: Date.now(),
+      status: 'done',
+    };
+
+    return { nextReadMessage: readMessage };
+  }
+
+  /**
    * Starts a send generation bound to `params.target`.
    * Synchronously creates AbortController and pushes messages before the first await.
    */
@@ -124,7 +287,7 @@ export class GenerationRunner {
       return Promise.reject(new Error('已有生成任务正在进行中'));
     }
 
-    const { target, userMessage, assistantMessage, orderedPrompts } = params;
+    const { target, userMessage, assistantMessage, orderedPrompts, protocol } = params;
     const controller = new AbortController();
 
     target.thread.messages.push(userMessage, assistantMessage);
@@ -134,37 +297,87 @@ export class GenerationRunner {
       // Persist user message + assistant placeholder immediately on send.
       await this.persistBoundThreadAndIndex(target);
 
-      try {
-        const outcome = await this.channel.generate({
-          orderedPrompts,
-          signal: controller.signal,
-          onProgress: ({ content, reasoning }) => {
-            // Stream deltas update memory only; disk persistence occurs on settlement.
-            if (content) {
-              assistantMessage.content = content;
-            }
-            if (reasoning) {
-              assistantMessage.reasoning = reasoning;
-            }
-          },
-        });
+      let currentAssistant = assistantMessage;
+      let currentPrompts: readonly RolePrompt[] = orderedPrompts;
+      let hopCount = 0;
 
-        if (controller.signal.aborted || outcome.aborted) {
-          assistantMessage.status = 'stopped';
-          assistantMessage.errorMessage = undefined;
-        } else {
-          assistantMessage.content = outcome.content;
-          assistantMessage.reasoning = outcome.reasoning;
-          assistantMessage.status = 'done';
-          assistantMessage.errorMessage = undefined;
+      try {
+        while (true) {
+          const outcome = await this.channel.generate({
+            orderedPrompts: currentPrompts,
+            signal: controller.signal,
+            onProgress: ({ content, reasoning }) => {
+              // Hot path: memory-only text updates; never run protocol parsing or fingerprinting here.
+              if (content) {
+                currentAssistant.content = content;
+              }
+              if (reasoning) {
+                currentAssistant.reasoning = reasoning;
+              }
+            },
+          });
+
+          if (controller.signal.aborted || outcome.aborted) {
+            currentAssistant.status = 'stopped';
+            currentAssistant.errorMessage = undefined;
+            break;
+          }
+
+          currentAssistant.content = outcome.content;
+          currentAssistant.reasoning = outcome.reasoning;
+          currentAssistant.status = 'done';
+          currentAssistant.errorMessage = undefined;
+
+          if (!protocol) {
+            break;
+          }
+
+          const { nextReadMessage } = this.processSettledAssistantProtocol(
+            target,
+            currentAssistant,
+            protocol,
+            hopCount,
+          );
+
+          if (!nextReadMessage || controller.signal.aborted) {
+            break;
+          }
+
+          hopCount++;
+          const nextAssistant: WorkbenchMessage = {
+            id: generateSafeId('msg'),
+            role: 'assistant',
+            kind: 'chat',
+            content: '',
+            reasoning: '',
+            readTurnRootId: protocol.turnRootUserMessageId,
+            createdAt: Date.now(),
+            status: 'streaming',
+          };
+
+          target.thread.messages.push(nextReadMessage, nextAssistant);
+          target.thread.updatedAt = Date.now();
+          await this.persistBoundThreadAndIndex(target);
+
+          if (controller.signal.aborted) {
+            nextAssistant.status = 'stopped';
+            break;
+          }
+
+          const historyBeforeNext = target.thread.messages.slice(0, -1);
+          currentPrompts = protocol.buildHopPrompts(
+            historyBeforeNext,
+            protocol.turnRootUserMessageId,
+          );
+          currentAssistant = nextAssistant;
         }
       } catch (err) {
         if (controller.signal.aborted) {
-          assistantMessage.status = 'stopped';
-          assistantMessage.errorMessage = undefined;
+          currentAssistant.status = 'stopped';
+          currentAssistant.errorMessage = undefined;
         } else {
-          assistantMessage.status = 'error';
-          assistantMessage.errorMessage = err instanceof Error ? err.message : String(err);
+          currentAssistant.status = 'error';
+          currentAssistant.errorMessage = err instanceof Error ? err.message : String(err);
         }
       } finally {
         target.thread.updatedAt = Date.now();
@@ -191,80 +404,216 @@ export class GenerationRunner {
 
   /**
    * Starts a lossless regeneration bound to `params.target`.
-   * Caches original content & reasoning; only replaces on non-empty `done`,
-   * otherwise restores original reply with a non-destructive status notice.
+   * Supports both single assistant messages and whole `<cw_read>` continuation chains:
+   * snapshots the entire original chain; only commits replacement when the chain settles
+   * cleanly with non-empty output, otherwise restores the entire original chain losslessly.
    */
   public startRegenerate(params: RegenerateRunParams): Promise<void> {
     if (this.activeRun) {
       return Promise.reject(new Error('已有生成任务正在进行中'));
     }
 
-    const { target, assistantMessage, orderedPrompts } = params;
+    const { target, assistantMessage, orderedPrompts, protocol } = params;
     const controller = new AbortController();
 
-    const previousContent = assistantMessage.content;
-    const previousReasoning = assistantMessage.reasoning ?? '';
-    const previousStatus =
-      assistantMessage.status && assistantMessage.status !== 'streaming'
-        ? assistantMessage.status
-        : 'done';
-    const previousCreatedAt = assistantMessage.createdAt;
-    const previousUpdatedAt = target.thread.updatedAt;
+    // Determine chain range `[startIndex, endIndex)` in `target.thread.messages`
+    let startIndex: number;
+    let endIndex: number;
 
-    assistantMessage.content = '';
-    assistantMessage.reasoning = '';
-    assistantMessage.status = 'streaming';
-    assistantMessage.errorMessage = undefined;
+    if (params.chainRange) {
+      startIndex = params.chainRange.startIndex;
+      endIndex = params.chainRange.endIndex;
+    } else {
+      const targetIdx = target.thread.messages.findIndex((m) => m.id === assistantMessage.id);
+      if (targetIdx === -1) {
+        return Promise.reject(new Error('未在当前会话中找到待重新生成的消息'));
+      }
+      startIndex = targetIdx;
+      endIndex = targetIdx + 1;
+
+      if (assistantMessage.readTurnRootId) {
+        const rootId = assistantMessage.readTurnRootId;
+        while (
+          startIndex > 0 &&
+          target.thread.messages[startIndex - 1].readTurnRootId === rootId
+        ) {
+          startIndex--;
+        }
+        while (
+          endIndex < target.thread.messages.length &&
+          target.thread.messages[endIndex].readTurnRootId === rootId
+        ) {
+          endIndex++;
+        }
+      }
+    }
+
+    // Snapshot original chain & staging diff length for lossless rollback on abort/error
+    const originalChain: WorkbenchMessage[] = target.thread.messages
+      .slice(startIndex, endIndex)
+      .map((m) => ({ ...m }));
+    const previousUpdatedAt = target.thread.updatedAt;
+    const originalStagingLength = Array.isArray(target.thread.stagingDiff)
+      ? target.thread.stagingDiff.length
+      : 0;
+
+    // Anchor object for hop 0 (reuse `assistantMessage` when single-message regen so external refs stay synced)
+    const firstAssistant: WorkbenchMessage =
+      originalChain.length === 1 && target.thread.messages[startIndex] === assistantMessage
+        ? assistantMessage
+        : {
+            id: generateSafeId('msg'),
+            role: 'assistant',
+            kind: 'chat',
+            content: '',
+            reasoning: '',
+            createdAt: Date.now(),
+            status: 'streaming',
+          };
+
+    firstAssistant.content = '';
+    firstAssistant.reasoning = '';
+    firstAssistant.status = 'streaming';
+    firstAssistant.errorMessage = undefined;
+    firstAssistant.patchSummary = undefined;
+    firstAssistant.protocolNotice = undefined;
+    firstAssistant.readTurnRootId = undefined;
+
+    // Replace original chain range with single fresh streaming placeholder
+    target.thread.messages.splice(startIndex, endIndex - startIndex, firstAssistant);
+    let insertedCount = 1;
+
+    const restoreOriginalChain = (notice: string): void => {
+      // Revert any staging diff items added during the aborted/failed regeneration attempt
+      if (Array.isArray(target.thread.stagingDiff) && target.thread.stagingDiff.length > originalStagingLength) {
+        target.thread.stagingDiff.splice(originalStagingLength);
+      }
+
+      if (originalChain.length === 1 && target.thread.messages[startIndex] === assistantMessage) {
+        const prev = originalChain[0];
+        // Remove any extra hop messages appended inside our slice
+        if (insertedCount > 1) {
+          target.thread.messages.splice(startIndex + 1, insertedCount - 1);
+        }
+        assistantMessage.content = prev.content;
+        assistantMessage.reasoning = prev.reasoning;
+        assistantMessage.status =
+          prev.status && prev.status !== 'streaming' ? prev.status : 'done';
+        assistantMessage.createdAt = prev.createdAt;
+        assistantMessage.readTurnRootId = prev.readTurnRootId;
+        assistantMessage.patchSummary = prev.patchSummary;
+        assistantMessage.protocolNotice = prev.protocolNotice;
+        assistantMessage.errorMessage = notice;
+      } else {
+        const restored = originalChain.map((m) => ({
+          ...m,
+          status: m.status && m.status !== 'streaming' ? m.status : ('done' as const),
+        }));
+        for (let i = restored.length - 1; i >= 0; i--) {
+          if (restored[i].role === 'assistant') {
+            restored[i].errorMessage = notice;
+            break;
+          }
+        }
+        target.thread.messages.splice(startIndex, insertedCount, ...restored);
+      }
+      target.thread.updatedAt = previousUpdatedAt;
+    };
 
     const settlement = (async () => {
       let replaced = false;
+      let currentAssistant = firstAssistant;
+      let currentPrompts: readonly RolePrompt[] = orderedPrompts;
+      let hopCount = 0;
 
       try {
-        const outcome = await this.channel.generate({
-          orderedPrompts,
-          signal: controller.signal,
-          onProgress: ({ content, reasoning }) => {
-            if (content) {
-              assistantMessage.content = content;
-            }
-            if (reasoning) {
-              assistantMessage.reasoning = reasoning;
-            }
-          },
-        });
+        while (true) {
+          const outcome = await this.channel.generate({
+            orderedPrompts: currentPrompts,
+            signal: controller.signal,
+            onProgress: ({ content, reasoning }) => {
+              if (content) {
+                currentAssistant.content = content;
+              }
+              if (reasoning) {
+                currentAssistant.reasoning = reasoning;
+              }
+            },
+          });
 
-        const hasNonEmptyOutput =
-          outcome.content.trim().length > 0 || outcome.reasoning.trim().length > 0;
+          const hasNonEmptyOutput =
+            outcome.content.trim().length > 0 || outcome.reasoning.trim().length > 0;
 
-        if (!controller.signal.aborted && !outcome.aborted && hasNonEmptyOutput) {
-          assistantMessage.content = outcome.content;
-          assistantMessage.reasoning = outcome.reasoning;
-          assistantMessage.status = 'done';
-          assistantMessage.errorMessage = undefined;
-          assistantMessage.createdAt = Date.now();
-          target.thread.updatedAt = Date.now();
-          replaced = true;
-        } else {
-          // Restore previous reply losslessly when stopped or empty.
-          assistantMessage.content = previousContent;
-          assistantMessage.reasoning = previousReasoning;
-          assistantMessage.status = previousStatus;
-          assistantMessage.createdAt = previousCreatedAt;
-          target.thread.updatedAt = previousUpdatedAt;
-          assistantMessage.errorMessage = controller.signal.aborted
-            ? '重生成已停止，已保留原有回复。'
-            : '重生成返回空响应，已保留原有回复。';
+          if (controller.signal.aborted || outcome.aborted) {
+            restoreOriginalChain('重生成已停止，已保留原有回复。');
+            return;
+          }
+
+          if (!hasNonEmptyOutput) {
+            restoreOriginalChain('重生成返回空响应，已保留原有回复。');
+            return;
+          }
+
+          currentAssistant.content = outcome.content;
+          currentAssistant.reasoning = outcome.reasoning;
+          currentAssistant.status = 'done';
+          currentAssistant.errorMessage = undefined;
+          currentAssistant.createdAt = Date.now();
+
+          if (!protocol) {
+            target.thread.updatedAt = Date.now();
+            replaced = true;
+            return;
+          }
+
+          const { nextReadMessage } = this.processSettledAssistantProtocol(
+            target,
+            currentAssistant,
+            protocol,
+            hopCount,
+          );
+
+          if (!nextReadMessage) {
+            target.thread.updatedAt = Date.now();
+            replaced = true;
+            return;
+          }
+
+          if (controller.signal.aborted) {
+            restoreOriginalChain('重生成已停止，已保留原有回复。');
+            return;
+          }
+
+          hopCount++;
+          const nextAssistant: WorkbenchMessage = {
+            id: generateSafeId('msg'),
+            role: 'assistant',
+            kind: 'chat',
+            content: '',
+            reasoning: '',
+            readTurnRootId: protocol.turnRootUserMessageId,
+            createdAt: Date.now(),
+            status: 'streaming',
+          };
+
+          const insertAt = startIndex + insertedCount;
+          target.thread.messages.splice(insertAt, 0, nextReadMessage, nextAssistant);
+          insertedCount += 2;
+
+          const historyBeforeNext = target.thread.messages.slice(0, insertAt + 1);
+          currentPrompts = protocol.buildHopPrompts(
+            historyBeforeNext,
+            protocol.turnRootUserMessageId,
+          );
+          currentAssistant = nextAssistant;
         }
       } catch (err) {
-        assistantMessage.content = previousContent;
-        assistantMessage.reasoning = previousReasoning;
-        assistantMessage.status = previousStatus;
-        assistantMessage.createdAt = previousCreatedAt;
-        target.thread.updatedAt = previousUpdatedAt;
         const reason = err instanceof Error ? err.message : String(err);
-        assistantMessage.errorMessage = controller.signal.aborted
-          ? '重生成已停止，已保留原有回复。'
-          : `重生成失败（${reason}），已保留原有回复。`;
+        restoreOriginalChain(
+          controller.signal.aborted
+            ? '重生成已停止，已保留原有回复。'
+            : `重生成失败（${reason}），已保留原有回复。`,
+        );
       } finally {
         if (replaced) {
           await this.persistBoundThreadAndIndex(target);

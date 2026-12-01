@@ -1,3 +1,5 @@
+import type { AuthoringMode, CardBinding, StagingDiffItem } from './assets';
+
 export type PromptRole = 'system' | 'user' | 'assistant';
 
 export type PromptPlacement = 'before_history' | 'after_history' | 'post_user';
@@ -35,6 +37,8 @@ export interface PresetLensProfile {
 
 export type WorkbenchMessageStatus = 'streaming' | 'done' | 'stopped' | 'error';
 
+export type WorkbenchMessageKind = 'chat' | 'read_result';
+
 export interface WorkbenchMessage {
   id: string;
   role: PromptRole;
@@ -43,6 +47,12 @@ export interface WorkbenchMessage {
   createdAt: number;
   status?: WorkbenchMessageStatus;
   errorMessage?: string;
+  /** Phase 2 optional fields (schemaVersion: 1 backward compatible) */
+  kind?: WorkbenchMessageKind;
+  readSummary?: string;
+  readTurnRootId?: string;
+  patchSummary?: string;
+  protocolNotice?: string;
 }
 
 export interface ThreadSummary {
@@ -50,6 +60,9 @@ export interface ThreadSummary {
   title: string;
   updatedAt: number;
   messageCount: number;
+  /** Phase 2 optional card binding metadata for zero-load card switching */
+  boundCardAvatar?: string;
+  boundCardName?: string;
 }
 
 export interface ThreadsIndexDocument {
@@ -64,6 +77,10 @@ export interface ThreadDocument {
   title: string;
   updatedAt: number;
   messages: WorkbenchMessage[];
+  /** Phase 2 optional fields (schemaVersion: 1 backward compatible) */
+  boundCard?: CardBinding | null;
+  authoringMode?: AuthoringMode;
+  stagingDiff?: StagingDiffItem[];
 }
 
 export interface ScratchpadItem {
@@ -80,9 +97,13 @@ export type PresetSourceMode = 'in_use' | 'named';
 
 export type WorkbenchLayoutMode = 'full' | 'docked';
 
-export type WorkbenchTab = 'chat' | 'packs' | 'preset' | 'scratchpad';
+export type WorkbenchTab = 'chat' | 'assets' | 'diff' | 'config';
 
-export type WorkbenchRightTab = 'packs' | 'preset' | 'scratchpad';
+export type WorkbenchRightTab = 'assets' | 'diff' | 'config';
+
+export type ConfigSubTab = 'packs' | 'preset' | 'scratchpad';
+
+export type AssetSubTab = 'card' | 'worldbook' | 'regex' | 'scripts' | 'snapshots';
 
 export interface WorkbenchConfigDocument {
   schemaVersion: 1;
@@ -107,6 +128,8 @@ export interface RolePrompt {
 export type AssembledPromptSource =
   | 'preset_pre'
   | 'pack_before_history'
+  | 'card_catalog'
+  | 'protocol_guide'
   | 'history'
   | 'pack_after_history'
   | 'user_input'
@@ -115,7 +138,7 @@ export type AssembledPromptSource =
 
 export interface AssembledPromptItem extends RolePrompt {
   source: AssembledPromptSource;
-  sourceBadge: 'Preset' | 'Pack' | 'History' | 'User';
+  sourceBadge: 'Preset' | 'Pack' | 'Card' | 'Protocol' | 'History' | 'User';
   sourceName: string;
   placementLabel: string;
   charCount: number;

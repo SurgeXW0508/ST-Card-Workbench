@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import type { StorageMode } from '@/types';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 import { copyTextToClipboard, downloadJsonFile, readFileAsUtf8Text } from '../utils/browserIo';
@@ -10,13 +10,17 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'insert-to-chat', text: string): void;
+  (e: 'open-assets-tab'): void;
 }>();
 
 const searchQuery = ref('');
 const copiedId = ref<string | null>(null);
 const showStoragePanel = ref(false);
-// Default unchecked per ACTIVE_PHASE_SPEC v2 section 3.4 invariant 4.
+// Default unchecked per Phase 1 v2 invariant.
 const migrateOnSwitch = ref(false);
+// Default checked per Phase 2 §2.5 item 3.
+const includeSnapshotsInBackup = ref(true);
+const snapshotBackupStats = ref<{ totalBytes: number; snapshotCount: number; cardCount: number } | null>(null);
 const isSwitchingStorage = ref(false);
 const backupFeedback = ref<{ type: 'info' | 'danger'; text: string } | null>(null);
 const backupInputEl = ref<HTMLInputElement | null>(null);
@@ -38,6 +42,16 @@ onBeforeUnmount(() => {
   activeTimers.clear();
 });
 
+watch(showStoragePanel, async (open) => {
+  if (open) {
+    try {
+      snapshotBackupStats.value = await props.store.estimateSnapshotBackupStats();
+    } catch {
+      snapshotBackupStats.value = null;
+    }
+  }
+});
+
 const filteredItems = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
   if (!q) return props.store.config.scratchpad;
@@ -47,6 +61,12 @@ const filteredItems = computed(() => {
       item.content.toLowerCase().includes(q),
   );
 });
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 function setBackupFeedback(type: 'info' | 'danger', text: string): void {
   backupFeedback.value = { type, text };
@@ -67,12 +87,24 @@ async function copyNote(id: string, content: string): Promise<void> {
   }
 }
 
+function quickFillFromNote(
+  target: 'description' | 'greeting_new' | 'worldbook_new',
+  title: string,
+  content: string,
+): void {
+  props.store.requestQuickFill(target, content, title);
+  emit('open-assets-tab');
+}
+
 async function handleExportBackup(): Promise<void> {
   try {
-    const json = await props.store.exportFullBackupJson();
+    const json = await props.store.exportFullBackupJson(includeSnapshotsInBackup.value);
     const stamp = new Date().toISOString().slice(0, 10);
     downloadJsonFile(`st_cw_backup_${stamp}.json`, json);
-    setBackupFeedback('info', '已导出完整工作台备份（含积木、滤镜方案、草稿与全部对话）。');
+    setBackupFeedback(
+      'info',
+      `已导出完整工作台备份（含积木、滤镜方案、草稿、全部对话${includeSnapshotsInBackup.value ? '与角色卡快照' : '，未含快照'}）。`,
+    );
   } catch (err) {
     setBackupFeedback('danger', `导出失败：${err instanceof Error ? err.message : String(err)}`);
   }
@@ -92,7 +124,12 @@ async function handleImportBackupFile(event: Event): Promise<void> {
     const text = await readFileAsUtf8Text(file);
     const res = await props.store.importFullBackupJson(text);
     if (res.ok) {
-      setBackupFeedback('info', `合并恢复成功（合并后共 ${res.threadCount} 条对话线程，已有记录已保留）。`);
+      const snapPart = res.snapshotCount > 0 ? `，合并后共 ${res.snapshotCount} 份快照` : '';
+      setBackupFeedback(
+        'info',
+        `合并恢复成功（合并后共 ${res.threadCount} 条对话线程${snapPart}，已有记录已保留）。`,
+      );
+      snapshotBackupStats.value = await props.store.estimateSnapshotBackupStats().catch(() => null);
     } else {
       setBackupFeedback('danger', `合并恢复失败：${res.errors.join('；')}`);
     }
@@ -108,8 +145,9 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
     await props.store.switchStorageMode(nextMode, migrateOnSwitch.value);
     setBackupFeedback(
       'info',
-      `已切换存储适配器至 ${nextMode === 'server_files' ? 'SillyTavern 服务端文件' : '浏览器 IndexedDB'}${migrateOnSwitch.value ? '（已完成非破坏性合并迁移）' : ''}。`,
+      `已切换存储适配器至 ${nextMode === 'server_files' ? 'SillyTavern 服务端文件' : '浏览器 IndexedDB'}${migrateOnSwitch.value ? '（已完成含快照的非破坏性合并迁移）' : ''}。`,
     );
+    snapshotBackupStats.value = await props.store.estimateSnapshotBackupStats().catch(() => null);
   } catch (err) {
     setBackupFeedback('danger', `切换存储失败（原存储与当前状态未受影响）：${err instanceof Error ? err.message : String(err)}`);
   } finally {
@@ -174,10 +212,20 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
 
         <label style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--st-cw-text-secondary); cursor: pointer;">
           <input v-model="migrateOnSwitch" type="checkbox" class="st-cw-checkbox" />
-          <span>切换存储时将当前数据非破坏性合并迁移至目标存储（默认不勾选）</span>
+          <span>切换存储时将当前数据（含全部快照）非破坏性合并迁移至目标存储（默认不勾选）</span>
         </label>
 
         <hr class="st-cw-divider" />
+
+        <label style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--st-cw-text-secondary); cursor: pointer;">
+          <input v-model="includeSnapshotsInBackup" type="checkbox" class="st-cw-checkbox" />
+          <span>
+            导出备份时包含角色卡快照
+            <template v-if="snapshotBackupStats">
+              （{{ snapshotBackupStats.cardCount }} 张卡 · {{ snapshotBackupStats.snapshotCount }} 份 · 约 {{ formatBytes(snapshotBackupStats.totalBytes) }}）
+            </template>
+          </span>
+        </label>
 
         <div class="st-cw-toolbar-row">
           <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleExportBackup">
@@ -196,7 +244,7 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
         </div>
 
         <p class="st-cw-card-desc">
-          说明：恢复为“合并恢复”（按 ID/键取并集，较新 updatedAt 胜，删除不传播），不会清空当前已有资产，且不更改当前存储模式。
+          说明：恢复为“合并恢复”（按 ID/键取并集，同卡保留较早基线，删除不传播），兼容 Phase 1 无快照旧备份，不更改当前存储模式。
         </p>
 
         <div v-if="backupFeedback" class="st-cw-banner" :class="`st-cw-banner--${backupFeedback.type}`">
@@ -215,7 +263,7 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
     <div class="st-cw-panel-scroll">
       <div v-if="filteredItems.length === 0" class="st-cw-empty-state">
         <h3>草稿本还是空的</h3>
-        <p>在对话消息中点击“📌 固定草稿”即可将满意的设定片段沉淀到这里，也可点击上方“+ 新建草稿”随手记录。</p>
+        <p>在对话消息中点击“📌 草稿”即可将满意的设定片段沉淀到这里，也可点击上方“+ 新建草稿”随手记录。</p>
       </div>
 
       <article v-for="item in filteredItems" :key="item.id" class="st-cw-card">
@@ -258,6 +306,32 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
             >
               填入对话
             </button>
+            <template v-if="store.boundAsset.value && item.content">
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                title="填入角色描述"
+                @click="quickFillFromNote('description', item.title, item.content)"
+              >
+                →描述
+              </button>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                title="追加为新额外开场白"
+                @click="quickFillFromNote('greeting_new', item.title, item.content)"
+              >
+                →开场白
+              </button>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                title="填入新世界书条目"
+                @click="quickFillFromNote('worldbook_new', item.title, item.content)"
+              >
+                →世界书
+              </button>
+            </template>
             <button
               type="button"
               class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"

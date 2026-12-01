@@ -1,0 +1,1818 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref, watch } from 'vue';
+import type {
+  AssetSubTab,
+  RawWorldbookEntry,
+  RegexScriptData,
+  StagingDiffItem,
+} from '@/types';
+import {
+  getCardAlternateGreetings,
+  getCardScopedRegexes,
+  getCardTextField,
+  getSortedWorldbookEntries,
+} from '@/domain/cardCatalogBuilder';
+import { normalizeCardScriptsReadOnly } from '@/domain/cardScriptsNormalizer';
+import { deepClone } from '@/domain/diffEngine';
+import { generateSafeId } from '@/domain/fingerprint';
+import {
+  createDefaultRegexScript,
+  parseHostRegexString,
+  REGEX_PLACEMENT,
+  WORLDBOOK_LOGIC_LABELS,
+  WORLDBOOK_POSITION_LABELS,
+  WORLDBOOK_ROLE_LABELS,
+} from '@/domain/worldbookDefaults';
+import type { WorkbenchStore } from '@/state/workbenchStore';
+
+const props = defineProps<{
+  store: WorkbenchStore;
+}>();
+
+const emit = defineEmits<{
+  (e: 'open-card-picker'): void;
+}>();
+
+const activeSubTab = ref<AssetSubTab>('card');
+const feedback = ref<{ type: 'info' | 'warn' | 'danger'; text: string } | null>(null);
+
+// --- Card Editor Draft State ---
+const cardDraft = reactive({
+  description: '',
+  first_mes: '',
+  creator: '',
+  character_version: '',
+  creator_notes: '',
+  alternate_greetings: [] as string[],
+});
+
+const cardBaseline = reactive({
+  description: '',
+  first_mes: '',
+  creator: '',
+  character_version: '',
+  creator_notes: '',
+  alternate_greetings: [] as string[],
+});
+
+// --- Worldbook Editor State ---
+const wbSearch = ref('');
+const selectedWorldbookToBind = ref('');
+const newWorldbookName = ref('');
+const showWorldbookSwitcher = ref(false);
+const editingWbUid = ref<number | 'new' | null>(null);
+const wbDraft = reactive({
+  comment: '',
+  content: '',
+  constant: false,
+  disable: false,
+  keyText: '',
+  keysecondaryText: '',
+  selective: true,
+  selectiveLogic: 0,
+  position: 0,
+  depth: 4,
+  role: 0,
+  order: 100,
+  scanDepthText: '',
+  excludeRecursion: false,
+  preventRecursion: false,
+  delayUntilRecursionText: '0',
+});
+const wbBaselineEntry = ref<RawWorldbookEntry | null>(null);
+
+// --- Regex Editor State ---
+const editingRegexId = ref<string | 'new' | null>(null);
+const rxDraft = reactive({
+  scriptName: '',
+  findRegex: '',
+  replaceString: '',
+  trimStringsText: '',
+  placement: [REGEX_PLACEMENT.AI_OUTPUT] as number[],
+  disabled: false,
+  markdownOnly: false,
+  promptOnly: false,
+  runOnEdit: false,
+  substituteRegex: 0,
+  minDepthText: '',
+  maxDepthText: '',
+});
+const rxBaseline = ref<RegexScriptData | null>(null);
+
+// --- Snapshots & Copy State ---
+const manualSnapLabel = ref('');
+const confirmRollbackId = ref<string | null>(null);
+const copyTargetSnapshotId = ref<string | null>(null);
+const showCopyForm = ref(false);
+const copyNewName = ref('');
+const copyWbName = ref('');
+const copySwitchThread = ref(true);
+
+// Track pending manual ops for conflict force-overwrite or skip-snapshot retries
+const pendingManualOps = ref<StagingDiffItem[] | null>(null);
+
+function syncCardDraftFromAsset(): void {
+  const asset = props.store.boundAsset.value;
+  if (!asset) return;
+  const c = asset.card;
+  const desc = getCardTextField(c, 'description');
+  const firstMes = getCardTextField(c, 'first_mes');
+  const creator = getCardTextField(c, 'creator');
+  const ver = getCardTextField(c, 'character_version');
+  const notes = getCardTextField(c, 'creator_notes');
+  const alts = getCardAlternateGreetings(c);
+
+  cardBaseline.description = desc;
+  cardBaseline.first_mes = firstMes;
+  cardBaseline.creator = creator;
+  cardBaseline.character_version = ver;
+  cardBaseline.creator_notes = notes;
+  cardBaseline.alternate_greetings = [...alts];
+
+  cardDraft.description = desc;
+  cardDraft.first_mes = firstMes;
+  cardDraft.creator = creator;
+  cardDraft.character_version = ver;
+  cardDraft.creator_notes = notes;
+  cardDraft.alternate_greetings = [...alts];
+}
+
+const isCardDirty = computed(() => {
+  if (!props.store.boundAsset.value) return false;
+  if (
+    cardDraft.description !== cardBaseline.description ||
+    cardDraft.first_mes !== cardBaseline.first_mes ||
+    cardDraft.creator !== cardBaseline.creator ||
+    cardDraft.character_version !== cardBaseline.character_version ||
+    cardDraft.creator_notes !== cardBaseline.creator_notes
+  ) {
+    return true;
+  }
+  if (cardDraft.alternate_greetings.length !== cardBaseline.alternate_greetings.length) {
+    return true;
+  }
+  for (let i = 0; i < cardDraft.alternate_greetings.length; i++) {
+    if (cardDraft.alternate_greetings[i] !== cardBaseline.alternate_greetings[i]) {
+      return true;
+    }
+  }
+  return false;
+});
+
+watch(
+  () => [props.store.boundAsset.value?.avatar, props.store.boundAsset.value?.cardFingerprint],
+  () => {
+    syncCardDraftFromAsset();
+    editingWbUid.value = null;
+    editingRegexId.value = null;
+    if (props.store.boundAsset.value) {
+      const charName =
+        getCardTextField(props.store.boundAsset.value.card, 'name') ||
+        props.store.boundAsset.value.avatar;
+      newWorldbookName.value = `${charName}_WB`;
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  () => isCardDirty.value || editingWbUid.value !== null || editingRegexId.value !== null,
+  (dirty) => {
+    props.store.setHasUnsavedAssetDrafts(dirty);
+  },
+  { immediate: true },
+);
+
+// Consume quick-fill requests from Chat bubbles or Scratchpad notes
+watch(
+  () => props.store.pendingQuickFill.value?.nonce,
+  () => {
+    const req = props.store.consumeQuickFill();
+    if (!req || !props.store.boundAsset.value) return;
+
+    if (req.target === 'description') {
+      activeSubTab.value = 'card';
+      cardDraft.description = cardDraft.description.trim()
+        ? `${cardDraft.description.replace(/\s+$/, '')}\n\n${req.content}`
+        : req.content;
+      feedback.value = { type: 'info', text: '已填入角色描述草稿，检查后点击「保存角色卡修改」落盘。' };
+    } else if (req.target === 'greeting_new') {
+      activeSubTab.value = 'card';
+      cardDraft.alternate_greetings.push(req.content);
+      feedback.value = { type: 'info', text: '已追加为新额外开场白草稿，检查后点击「保存角色卡修改」落盘。' };
+    } else if (req.target === 'worldbook_new') {
+      activeSubTab.value = 'worldbook';
+      startCreateWorldbookEntry(req.title || '新世界书条目', req.content);
+      feedback.value = { type: 'info', text: '已预填新世界书条目表单，完善关键词与位置后点击保存。' };
+    }
+  },
+  { immediate: true },
+);
+
+onMounted(() => {
+  void props.store.refreshHostWorldbookNames();
+  if (props.store.activeThread.value.boundCard?.missing) {
+    activeSubTab.value = 'snapshots';
+  }
+});
+
+// --- Computed Views ---
+
+const cardDisplayName = computed(() =>
+  props.store.boundAsset.value
+    ? getCardTextField(props.store.boundAsset.value.card, 'name') ||
+      props.store.boundAsset.value.avatar
+    : props.store.activeThread.value.boundCard?.displayName ?? '',
+);
+
+const legacyFields = computed(() => {
+  const card = props.store.boundAsset.value?.card;
+  if (!card) return [];
+  const list: Array<{ key: string; label: string; value: string }> = [];
+  const defs = [
+    ['personality', '性格 (personality)'],
+    ['scenario', '场景 (scenario)'],
+    ['mes_example', '对话示例 (mes_example)'],
+    ['system_prompt', '系统提示词 (system_prompt)'],
+    ['post_history_instructions', '历史后指令 (post_history_instructions)'],
+  ] as const;
+  for (const [key, label] of defs) {
+    const val = getCardTextField(card, key);
+    if (val.trim()) list.push({ key, label, value: val });
+  }
+  const dp = card.data?.extensions?.depth_prompt;
+  if (dp?.prompt?.trim()) {
+    list.push({
+      key: 'depth_prompt',
+      label: `深度提示词 (depth=${dp.depth ?? 4}, role=${dp.role ?? 'system'})`,
+      value: dp.prompt,
+    });
+  }
+  const tags = Array.isArray(card.data?.tags)
+    ? card.data.tags
+    : Array.isArray(card.tags)
+      ? card.tags
+      : [];
+  if (tags.length > 0) {
+    list.push({ key: 'tags', label: '标签 (tags)', value: tags.join(', ') });
+  }
+  return list;
+});
+
+const hasEmbeddedCharacterBook = computed(() => {
+  const cb = props.store.boundAsset.value?.card.data?.character_book;
+  return Boolean(cb && typeof cb === 'object' && Array.isArray((cb as { entries?: unknown }).entries) && ((cb as { entries: unknown[] }).entries.length > 0));
+});
+
+const worldbookEntries = computed(() =>
+  props.store.boundAsset.value ? getSortedWorldbookEntries(props.store.boundAsset.value) : [],
+);
+
+const filteredWorldbookEntries = computed(() => {
+  const q = wbSearch.value.trim().toLowerCase();
+  if (!q) return worldbookEntries.value;
+  return worldbookEntries.value.filter(
+    (e) =>
+      String(e.uid).includes(q) ||
+      (e.comment ?? '').toLowerCase().includes(q) ||
+      (e.content ?? '').toLowerCase().includes(q) ||
+      (Array.isArray(e.key) && e.key.some((k) => k.toLowerCase().includes(q))),
+  );
+});
+
+const cardRegexList = computed(() =>
+  props.store.boundAsset.value ? getCardScopedRegexes(props.store.boundAsset.value.card) : [],
+);
+
+const rxFindValidationError = computed(() => {
+  if (!rxDraft.findRegex.trim()) return '查找正则不能为空';
+  return parseHostRegexString(rxDraft.findRegex) ? null : '正则表达式语法无法被宿主引擎解析';
+});
+
+const normalizedScriptsInfo = computed(() =>
+  props.store.boundAsset.value
+    ? normalizeCardScriptsReadOnly(props.store.boundAsset.value.card)
+    : { sourceFormat: 'none' as const, scripts: [], variables: null },
+);
+
+const snapshotList = computed(() => props.store.cardSnapshotsIndex.value?.snapshots ?? []);
+
+// --- Card Save Actions ---
+
+function buildCardManualOps(): StagingDiffItem[] {
+  const ops: StagingDiffItem[] = [];
+  const now = Date.now();
+  const pushOp = (op: StagingDiffItem['op'], summary: string) => {
+    ops.push({
+      id: generateSafeId('man'),
+      op,
+      summary,
+      selected: true,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    });
+  };
+
+  if (cardDraft.description !== cardBaseline.description) {
+    pushOp(
+      {
+        kind: 'card_field_update',
+        field: 'description',
+        edit: { mode: 'full', value: cardDraft.description },
+        expectedBefore: cardBaseline.description,
+      },
+      '更新角色描述 (description)',
+    );
+  }
+  if (cardDraft.first_mes !== cardBaseline.first_mes) {
+    pushOp(
+      {
+        kind: 'greeting_set_main',
+        edit: { mode: 'full', value: cardDraft.first_mes },
+        expectedBefore: cardBaseline.first_mes,
+      },
+      '更新主开场白 (first_mes)',
+    );
+  }
+  if (cardDraft.creator !== cardBaseline.creator) {
+    pushOp(
+      {
+        kind: 'card_field_update',
+        field: 'creator',
+        edit: { mode: 'full', value: cardDraft.creator },
+        expectedBefore: cardBaseline.creator,
+      },
+      '更新创作者 (creator)',
+    );
+  }
+  if (cardDraft.character_version !== cardBaseline.character_version) {
+    pushOp(
+      {
+        kind: 'card_field_update',
+        field: 'character_version',
+        edit: { mode: 'full', value: cardDraft.character_version },
+        expectedBefore: cardBaseline.character_version,
+      },
+      '更新版本号 (character_version)',
+    );
+  }
+  if (cardDraft.creator_notes !== cardBaseline.creator_notes) {
+    pushOp(
+      {
+        kind: 'card_field_update',
+        field: 'creator_notes',
+        edit: { mode: 'full', value: cardDraft.creator_notes },
+        expectedBefore: cardBaseline.creator_notes,
+      },
+      '更新创作者注释 (creator_notes)',
+    );
+  }
+
+  // Alternate greetings diff against baseline
+  const oldLen = cardBaseline.alternate_greetings.length;
+  const newLen = cardDraft.alternate_greetings.length;
+  const common = Math.min(oldLen, newLen);
+
+  for (let i = 0; i < common; i++) {
+    if (cardDraft.alternate_greetings[i] !== cardBaseline.alternate_greetings[i]) {
+      pushOp(
+        {
+          kind: 'greeting_update',
+          index: i,
+          edit: { mode: 'full', value: cardDraft.alternate_greetings[i] },
+          expectedBefore: cardBaseline.alternate_greetings[i],
+        },
+        `更新额外开场白 #${i}`,
+      );
+    }
+  }
+  for (let i = oldLen - 1; i >= newLen; i--) {
+    pushOp(
+      {
+        kind: 'greeting_delete',
+        index: i,
+        expectedBefore: cardBaseline.alternate_greetings[i],
+      },
+      `删除额外开场白 #${i}`,
+    );
+  }
+  for (let i = oldLen; i < newLen; i++) {
+    pushOp(
+      {
+        kind: 'greeting_add',
+        value: cardDraft.alternate_greetings[i],
+      },
+      `新增额外开场白 #${i}`,
+    );
+  }
+
+  return ops;
+}
+
+async function runManualOps(
+  ops: StagingDiffItem[],
+  label: string,
+  options?: { forceOverwriteConflictIds?: string[]; skipSnapshotOnFailure?: boolean },
+): Promise<boolean> {
+  feedback.value = null;
+  pendingManualOps.value = ops;
+  const outcome = await props.store.applyManualAssetOps(ops, {
+    ...options,
+    snapshotLabel: label,
+  });
+
+  if (outcome.status === 'ok') {
+    pendingManualOps.value = null;
+    feedback.value = { type: 'info', text: '修改已无损保存至酒馆，并已留存写前快照。' };
+    return true;
+  }
+  return false;
+}
+
+async function handleSaveCard(): Promise<void> {
+  const ops = buildCardManualOps();
+  if (ops.length === 0) {
+    feedback.value = { type: 'info', text: '没有检测到未保存的改动。' };
+    return;
+  }
+  const ok = await runManualOps(ops, '手动编辑角色卡前');
+  if (ok) {
+    syncCardDraftFromAsset();
+  }
+}
+
+function addAlternateGreeting(): void {
+  cardDraft.alternate_greetings.push('');
+}
+
+function removeAlternateGreeting(idx: number): void {
+  cardDraft.alternate_greetings.splice(idx, 1);
+}
+
+// --- Worldbook Actions ---
+
+function splitKeywords(text: string): string[] {
+  return text
+    .split(/[,，]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function startCreateWorldbookEntry(initialComment = '', initialContent = ''): void {
+  editingWbUid.value = 'new';
+  wbBaselineEntry.value = null;
+  wbDraft.comment = initialComment;
+  wbDraft.content = initialContent;
+  wbDraft.constant = false;
+  wbDraft.disable = false;
+  wbDraft.keyText = '';
+  wbDraft.keysecondaryText = '';
+  wbDraft.selective = true;
+  wbDraft.selectiveLogic = 0;
+  wbDraft.position = 0;
+  wbDraft.depth = 4;
+  wbDraft.role = 0;
+  wbDraft.order = 100;
+  wbDraft.scanDepthText = '';
+  wbDraft.excludeRecursion = false;
+  wbDraft.preventRecursion = false;
+  wbDraft.delayUntilRecursionText = '0';
+}
+
+function startEditWorldbookEntry(entry: RawWorldbookEntry): void {
+  editingWbUid.value = entry.uid;
+  wbBaselineEntry.value = deepClone(entry);
+  wbDraft.comment = entry.comment ?? '';
+  wbDraft.content = entry.content ?? '';
+  wbDraft.constant = Boolean(entry.constant);
+  wbDraft.disable = Boolean(entry.disable);
+  wbDraft.keyText = Array.isArray(entry.key) ? entry.key.join(', ') : '';
+  wbDraft.keysecondaryText = Array.isArray(entry.keysecondary) ? entry.keysecondary.join(', ') : '';
+  wbDraft.selective = entry.selective !== false;
+  wbDraft.selectiveLogic = typeof entry.selectiveLogic === 'number' ? entry.selectiveLogic : 0;
+  wbDraft.position = typeof entry.position === 'number' ? entry.position : 0;
+  wbDraft.depth = typeof entry.depth === 'number' ? entry.depth : 4;
+  wbDraft.role = typeof entry.role === 'number' ? entry.role : 0;
+  wbDraft.order = typeof entry.order === 'number' ? entry.order : 100;
+  wbDraft.scanDepthText = entry.scanDepth === null || entry.scanDepth === undefined ? '' : String(entry.scanDepth);
+  wbDraft.excludeRecursion = Boolean(entry.excludeRecursion);
+  wbDraft.preventRecursion = Boolean(entry.preventRecursion);
+  wbDraft.delayUntilRecursionText =
+    typeof entry.delayUntilRecursion === 'boolean'
+      ? (entry.delayUntilRecursion ? '1' : '0')
+      : String(entry.delayUntilRecursion ?? 0);
+}
+
+async function saveWorldbookEntry(): Promise<void> {
+  const scanDepthVal = wbDraft.scanDepthText.trim() === ''
+    ? null
+    : Math.max(0, Number.parseInt(wbDraft.scanDepthText, 10) || 0);
+  const delayRaw = wbDraft.delayUntilRecursionText.trim();
+  const delayVal =
+    wbBaselineEntry.value && typeof wbBaselineEntry.value.delayUntilRecursion === 'boolean' && (delayRaw === 'true' || delayRaw === 'false')
+      ? delayRaw === 'true'
+      : Number.parseInt(delayRaw, 10) || 0;
+
+  const fields: Partial<RawWorldbookEntry> = {
+    comment: wbDraft.comment,
+    content: wbDraft.content,
+    constant: wbDraft.constant,
+    disable: wbDraft.disable,
+    key: splitKeywords(wbDraft.keyText),
+    keysecondary: splitKeywords(wbDraft.keysecondaryText),
+    selective: wbDraft.selective,
+    selectiveLogic: wbDraft.selectiveLogic,
+    position: wbDraft.position,
+    depth: wbDraft.depth,
+    role: wbDraft.role,
+    order: wbDraft.order,
+    scanDepth: scanDepthVal,
+    excludeRecursion: wbDraft.excludeRecursion,
+    preventRecursion: wbDraft.preventRecursion,
+    delayUntilRecursion: delayVal,
+  };
+
+  const now = Date.now();
+  if (editingWbUid.value === 'new') {
+    const item: StagingDiffItem = {
+      id: generateSafeId('man'),
+      op: {
+        kind: 'worldbook_add',
+        fields: { ...fields, content: wbDraft.content },
+      },
+      summary: `新增世界书条目「${wbDraft.comment || '未命名'}」`,
+      selected: true,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+    const ok = await runManualOps([item], '新增世界书条目前');
+    if (ok) editingWbUid.value = null;
+    return;
+  }
+
+  if (typeof editingWbUid.value === 'number' && wbBaselineEntry.value) {
+    const base = wbBaselineEntry.value;
+    const expectedBefore: Partial<RawWorldbookEntry> = {};
+    for (const k of Object.keys(fields)) {
+      expectedBefore[k] = deepClone(base[k]);
+    }
+    const item: StagingDiffItem = {
+      id: generateSafeId('man'),
+      op: {
+        kind: 'worldbook_update',
+        uid: editingWbUid.value,
+        fields,
+        expectedBefore,
+      },
+      summary: `更新世界书条目 uid=${editingWbUid.value}「${wbDraft.comment || base.comment || '未命名'}」`,
+      selected: true,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+    const ok = await runManualOps([item], `编辑世界书条目 uid=${editingWbUid.value} 前`);
+    if (ok) editingWbUid.value = null;
+  }
+}
+
+async function deleteWorldbookEntry(entry: RawWorldbookEntry): Promise<void> {
+  const now = Date.now();
+  const item: StagingDiffItem = {
+    id: generateSafeId('man'),
+    op: {
+      kind: 'worldbook_delete',
+      uid: entry.uid,
+      expectedBefore: {
+        comment: entry.comment,
+        content: entry.content,
+      },
+    },
+    summary: `删除世界书条目 uid=${entry.uid}「${entry.comment || '未命名'}」`,
+    selected: true,
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  };
+  await runManualOps([item], `删除世界书条目 uid=${entry.uid} 前`);
+}
+
+async function handleBindExistingWorldbook(): Promise<void> {
+  if (!selectedWorldbookToBind.value) return;
+  feedback.value = null;
+  const res = await props.store.bindOrCreatePrimaryWorldbook({
+    mode: 'existing',
+    worldbookName: selectedWorldbookToBind.value,
+  });
+  if (res.status === 'ok') {
+    showWorldbookSwitcher.value = false;
+    feedback.value = { type: 'info', text: `已将主世界书绑定为「${res.freshAsset.primaryWorldbookName}」。` };
+  }
+}
+
+async function handleCreateAndBindWorldbook(): Promise<void> {
+  const base = newWorldbookName.value.trim() || `${cardDisplayName.value}_WB`;
+  feedback.value = null;
+  const res = await props.store.bindOrCreatePrimaryWorldbook({
+    mode: 'create_new',
+    worldbookName: base,
+  });
+  if (res.status === 'ok') {
+    showWorldbookSwitcher.value = false;
+    feedback.value = { type: 'info', text: `已新建并绑定专属主世界书「${res.freshAsset.primaryWorldbookName}」。` };
+  }
+}
+
+async function handleImportEmbeddedBook(): Promise<void> {
+  feedback.value = null;
+  const res = await props.store.importEmbeddedCharacterBookAsPrimary(newWorldbookName.value.trim() || undefined);
+  if (res.status === 'ok') {
+    feedback.value = {
+      type: 'info',
+      text: `已将卡内嵌世界书导入为独立主世界书「${res.freshAsset.primaryWorldbookName}」并完成绑定。`,
+    };
+  }
+}
+
+// --- Regex Actions ---
+
+function startCreateRegex(): void {
+  const fresh = createDefaultRegexScript();
+  editingRegexId.value = 'new';
+  rxBaseline.value = null;
+  rxDraft.scriptName = fresh.scriptName;
+  rxDraft.findRegex = '';
+  rxDraft.replaceString = '';
+  rxDraft.trimStringsText = '';
+  rxDraft.placement = [...fresh.placement];
+  rxDraft.disabled = false;
+  rxDraft.markdownOnly = false;
+  rxDraft.promptOnly = false;
+  rxDraft.runOnEdit = false;
+  rxDraft.substituteRegex = 0;
+  rxDraft.minDepthText = '';
+  rxDraft.maxDepthText = '';
+}
+
+function startEditRegex(rx: RegexScriptData): void {
+  editingRegexId.value = rx.id;
+  rxBaseline.value = deepClone(rx);
+  rxDraft.scriptName = rx.scriptName ?? '';
+  rxDraft.findRegex = rx.findRegex ?? '';
+  rxDraft.replaceString = rx.replaceString ?? '';
+  rxDraft.trimStringsText = Array.isArray(rx.trimStrings) ? rx.trimStrings.join('\n') : '';
+  rxDraft.placement = Array.isArray(rx.placement) ? [...rx.placement] : [REGEX_PLACEMENT.AI_OUTPUT];
+  rxDraft.disabled = Boolean(rx.disabled);
+  rxDraft.markdownOnly = Boolean(rx.markdownOnly);
+  rxDraft.promptOnly = Boolean(rx.promptOnly);
+  rxDraft.runOnEdit = Boolean(rx.runOnEdit);
+  rxDraft.substituteRegex = typeof rx.substituteRegex === 'number' ? rx.substituteRegex : 0;
+  rxDraft.minDepthText = rx.minDepth === null || rx.minDepth === undefined ? '' : String(rx.minDepth);
+  rxDraft.maxDepthText = rx.maxDepth === null || rx.maxDepth === undefined ? '' : String(rx.maxDepth);
+}
+
+function toggleRegexPlacement(val: number): void {
+  const idx = rxDraft.placement.indexOf(val);
+  if (idx >= 0) rxDraft.placement.splice(idx, 1);
+  else rxDraft.placement.push(val);
+}
+
+async function saveRegex(): Promise<void> {
+  if (rxFindValidationError.value) {
+    feedback.value = { type: 'danger', text: rxFindValidationError.value };
+    return;
+  }
+  const patch: Partial<RegexScriptData> = {
+    scriptName: rxDraft.scriptName.trim() || '未命名局部正则',
+    findRegex: rxDraft.findRegex,
+    replaceString: rxDraft.replaceString,
+    trimStrings: rxDraft.trimStringsText
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    placement: rxDraft.placement.length > 0 ? [...rxDraft.placement] : [REGEX_PLACEMENT.AI_OUTPUT],
+    disabled: rxDraft.disabled,
+    markdownOnly: rxDraft.markdownOnly,
+    promptOnly: rxDraft.promptOnly,
+    runOnEdit: rxDraft.runOnEdit,
+    substituteRegex: rxDraft.substituteRegex,
+    minDepth: rxDraft.minDepthText.trim() === '' ? null : Number.parseInt(rxDraft.minDepthText, 10),
+    maxDepth: rxDraft.maxDepthText.trim() === '' ? null : Number.parseInt(rxDraft.maxDepthText, 10),
+  };
+
+  const now = Date.now();
+  if (editingRegexId.value === 'new') {
+    const item: StagingDiffItem = {
+      id: generateSafeId('man'),
+      op: {
+        kind: 'regex_add',
+        script: {
+          ...patch,
+          scriptName: patch.scriptName!,
+          findRegex: patch.findRegex!,
+          replaceString: patch.replaceString!,
+        },
+      },
+      summary: `新增局部正则「${patch.scriptName}」`,
+      selected: true,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+    const ok = await runManualOps([item], '新增卡级局部正则前');
+    if (ok) editingRegexId.value = null;
+    return;
+  }
+
+  if (typeof editingRegexId.value === 'string' && rxBaseline.value) {
+    const expectedBefore: Partial<RegexScriptData> = {};
+    for (const k of Object.keys(patch)) {
+      expectedBefore[k] = deepClone(rxBaseline.value[k]);
+    }
+    const item: StagingDiffItem = {
+      id: generateSafeId('man'),
+      op: {
+        kind: 'regex_update',
+        id: editingRegexId.value,
+        patch,
+        expectedBefore,
+      },
+      summary: `修改局部正则「${patch.scriptName}」`,
+      selected: true,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+    const ok = await runManualOps([item], '修改卡级局部正则前');
+    if (ok) editingRegexId.value = null;
+  }
+}
+
+async function deleteRegex(rx: RegexScriptData): Promise<void> {
+  const now = Date.now();
+  const item: StagingDiffItem = {
+    id: generateSafeId('man'),
+    op: {
+      kind: 'regex_delete',
+      id: rx.id,
+      expectedBefore: {
+        scriptName: rx.scriptName,
+        findRegex: rx.findRegex,
+      },
+    },
+    summary: `删除局部正则「${rx.scriptName || rx.id}」`,
+    selected: true,
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  };
+  await runManualOps([item], '删除卡级局部正则前');
+}
+
+// --- Conflict / Snapshot Retry Handlers for Manual Save ---
+
+async function handleForceOverwriteManualConflicts(): Promise<void> {
+  const outcome = props.store.lastWriteOutcome.value;
+  if (!outcome || outcome.status !== 'conflict' || !pendingManualOps.value) return;
+  const ids = outcome.conflicts.map((c) => c.diffId);
+  const ok = await runManualOps(pendingManualOps.value, '强制覆盖冲突保存前', {
+    forceOverwriteConflictIds: ids,
+  });
+  if (ok) {
+    syncCardDraftFromAsset();
+    editingWbUid.value = null;
+    editingRegexId.value = null;
+  }
+}
+
+async function handleSkipSnapshotManualSave(): Promise<void> {
+  if (!pendingManualOps.value) return;
+  const ok = await runManualOps(pendingManualOps.value, '跳过快照继续保存', {
+    skipSnapshotOnFailure: true,
+  });
+  if (ok) {
+    syncCardDraftFromAsset();
+    editingWbUid.value = null;
+    editingRegexId.value = null;
+  }
+}
+
+// --- Snapshot & Save-as-Copy Actions ---
+
+async function handleCreateManualSnapshot(): Promise<void> {
+  feedback.value = null;
+  try {
+    const id = await props.store.createManualSnapshot(manualSnapLabel.value.trim() || undefined);
+    manualSnapLabel.value = '';
+    feedback.value = { type: 'info', text: id ? '快照已保存（若与最新快照完全一致则自动去重）。' : '未创建快照。' };
+  } catch (err) {
+    feedback.value = { type: 'danger', text: `保存快照失败：${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+async function handleExecuteRollback(snapshotId: string): Promise<void> {
+  confirmRollbackId.value = null;
+  feedback.value = null;
+  const res = await props.store.rollbackToSnapshot(snapshotId);
+  if (res.status === 'ok') {
+    feedback.value = {
+      type: 'info',
+      text: res.tavernHelperChanged
+        ? '回滚已完成（已自动留存回滚前快照）。卡内酒馆助手脚本有变更，请重新进入该角色使脚本生效。'
+        : '回滚已完成（已自动留存回滚前快照）。',
+    };
+  }
+}
+
+function openCopyForm(snapshotId: string | null): void {
+  copyTargetSnapshotId.value = snapshotId;
+  const base = cardDisplayName.value || '新角色';
+  copyNewName.value = `${base}_副本`;
+  copyWbName.value = '';
+  copySwitchThread.value = true;
+  showCopyForm.value = true;
+}
+
+async function submitSaveAsCopy(): Promise<void> {
+  if (!copyNewName.value.trim()) return;
+  feedback.value = null;
+  const res = await props.store.saveAsNewCardCopy({
+    newName: copyNewName.value.trim(),
+    snapshotId: copyTargetSnapshotId.value ?? undefined,
+    worldbookBaseName: copyWbName.value.trim() || undefined,
+    switchThreadToCopy: copySwitchThread.value,
+  });
+  if (res.ok) {
+    showCopyForm.value = false;
+    feedback.value = {
+      type: 'info',
+      text: `已另存为新角色卡「${res.newAvatar}」${res.newWorldbookName ? `（独立主世界书：${res.newWorldbookName}）` : ''}${res.usedFallbackCreate ? '（原卡已不存在，已使用默认头像重建）' : ''}。`,
+    };
+  } else {
+    feedback.value = { type: 'danger', text: `另存副本失败：${res.error}` };
+  }
+}
+
+function formatTime(ts: number): string {
+  try {
+    return new Date(ts).toLocaleString();
+  } catch {
+    return String(ts);
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function selectSubTab(tab: AssetSubTab): void {
+  activeSubTab.value = tab;
+}
+
+defineExpose({
+  selectSubTab,
+});
+</script>
+
+<template>
+  <section class="st-cw-panel">
+    <!-- Unbound State -->
+    <div v-if="!store.activeThread.value.boundCard" class="st-cw-empty-state">
+      <h3>当前对话处于自由脑暴态</h3>
+      <p style="margin-bottom: 14px;">
+        尚未绑定目标角色卡。可先在左侧自由构思设定，或随时绑定已有角色卡 / 从当前会话新建一张卡。
+      </p>
+      <div class="st-cw-toolbar-row" style="justify-content: center;">
+        <button type="button" class="st-cw-btn st-cw-btn--primary" @click="emit('open-card-picker')">
+          绑定 / 新建角色卡
+        </button>
+        <button
+          v-if="store.activeHostCharacter.value"
+          type="button"
+          class="st-cw-btn"
+          @click="store.bindActiveThreadToHostActiveCard()"
+        >
+          快修酒馆当前角色：{{ store.activeHostCharacter.value.name }}
+        </button>
+      </div>
+    </div>
+
+    <template v-else>
+      <!-- Asset Sub-Tabs -->
+      <nav class="st-cw-subtabs" aria-label="资产子面板">
+        <button
+          type="button"
+          class="st-cw-subtab"
+          :class="{ 'st-cw-subtab--active': activeSubTab === 'card' }"
+          @click="activeSubTab = 'card'"
+        >
+          角色卡
+        </button>
+        <button
+          type="button"
+          class="st-cw-subtab"
+          :class="{ 'st-cw-subtab--active': activeSubTab === 'worldbook' }"
+          @click="activeSubTab = 'worldbook'"
+        >
+          主世界书 ({{ worldbookEntries.length }})
+        </button>
+        <button
+          type="button"
+          class="st-cw-subtab"
+          :class="{ 'st-cw-subtab--active': activeSubTab === 'regex' }"
+          @click="activeSubTab = 'regex'"
+        >
+          局部正则 ({{ cardRegexList.length }})
+        </button>
+        <button
+          type="button"
+          class="st-cw-subtab"
+          :class="{ 'st-cw-subtab--active': activeSubTab === 'scripts' }"
+          @click="activeSubTab = 'scripts'"
+        >
+          卡内脚本(只读 {{ normalizedScriptsInfo.scripts.length }})
+        </button>
+        <button
+          type="button"
+          class="st-cw-subtab"
+          :class="{ 'st-cw-subtab--active': activeSubTab === 'snapshots' }"
+          @click="activeSubTab = 'snapshots'"
+        >
+          快照 ({{ snapshotList.length }})
+        </button>
+      </nav>
+
+      <div class="st-cw-panel-scroll">
+        <!-- Missing Card Degraded Banner -->
+        <div
+          v-if="store.activeThread.value.boundCard.missing"
+          class="st-cw-banner st-cw-banner--danger"
+          style="flex-direction: column; align-items: stretch;"
+        >
+          <span>
+            <strong>目标角色卡不存在：</strong>
+            「{{ store.activeThread.value.boundCard.avatar }}」已在服务端被删除或改名。当前会话、待审 Diff 与历史快照均完整保留。
+          </span>
+          <div class="st-cw-toolbar-row">
+            <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--primary" @click="activeSubTab = 'snapshots'">
+              从历史快照另存恢复为新卡
+            </button>
+            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="emit('open-card-picker')">
+              重新绑定至现有卡
+            </button>
+          </div>
+        </div>
+
+        <!-- Explicit User-Initiated Regex Authorization Prompt (§2.1 item 5) -->
+        <div
+          v-if="store.pendingRegexAuthAvatar.value"
+          class="st-cw-banner st-cw-banner--warn"
+        >
+          <span>
+            角色卡「{{ store.pendingRegexAuthAvatar.value }}」包含卡级局部正则，需授权后酒馆才会运行。
+          </span>
+          <div class="st-cw-toolbar-row">
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+              @click="store.authorizeCardRegex(store.pendingRegexAuthAvatar.value!)"
+            >
+              一键授权局部正则
+            </button>
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+              @click="store.dismissPendingRegexAuth()"
+            >
+              稍后
+            </button>
+          </div>
+        </div>
+
+        <div v-if="store.assetLoading.value" class="st-cw-banner st-cw-banner--info">
+          <span>正在从服务端新鲜读取角色卡与主世界书…</span>
+        </div>
+
+        <div v-if="store.assetError.value" class="st-cw-banner st-cw-banner--danger">
+          <span>{{ store.assetError.value }}</span>
+        </div>
+
+        <div v-if="feedback" class="st-cw-banner" :class="`st-cw-banner--${feedback.type}`">
+          <span>{{ feedback.text }}</span>
+          <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost" @click="feedback = null">
+            ✕
+          </button>
+        </div>
+
+        <!-- Manual Save Conflict / Snapshot Fail / Partial Failure Banners -->
+        <div
+          v-if="pendingManualOps && store.lastWriteOutcome.value?.status === 'conflict'"
+          class="st-cw-banner st-cw-banner--warn"
+          style="flex-direction: column; align-items: stretch;"
+        >
+          <div>
+            <strong>保存冲突（外部已修改同一项），已中止写入：</strong>
+            <ul class="st-cw-conflict-list">
+              <li v-for="c in store.lastWriteOutcome.value.conflicts" :key="c.diffId">
+                {{ c.summary }}：{{ c.reason }}
+              </li>
+            </ul>
+          </div>
+          <div class="st-cw-toolbar-row">
+            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="store.refreshLatestState()">
+              1. 重新加载最新资产
+            </button>
+            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="openCopyForm(null)">
+              2. 另存为新副本
+            </button>
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+              :disabled="store.isWritingAsset.value"
+              @click="handleForceOverwriteManualConflicts"
+            >
+              3. 强制覆盖冲突项
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-else-if="pendingManualOps && store.lastWriteOutcome.value?.status === 'snapshot_failed'"
+          class="st-cw-banner st-cw-banner--danger"
+          style="flex-direction: column; align-items: stretch;"
+        >
+          <span>写前快照保存失败：{{ store.lastWriteOutcome.value.error }}</span>
+          <div class="st-cw-toolbar-row">
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+              @click="handleSkipSnapshotManualSave"
+            >
+              不留快照继续写入
+            </button>
+            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="store.clearLastWriteOutcome()">
+              取消
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-else-if="store.lastWriteOutcome.value?.status === 'partial_failure'"
+          class="st-cw-banner st-cw-banner--danger"
+          style="flex-direction: column; align-items: stretch;"
+        >
+          <span>{{ store.lastWriteOutcome.value.error }}</span>
+          <div class="st-cw-toolbar-row">
+            <button
+              v-if="store.lastWriteOutcome.value.preWriteSnapshotId"
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+              :disabled="store.isWritingAsset.value"
+              @click="handleExecuteRollback(store.lastWriteOutcome.value.preWriteSnapshotId!)"
+            >
+              一键回滚至写前快照
+            </button>
+            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="store.clearLastWriteOutcome()">
+              关闭提示
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-else-if="store.lastWriteOutcome.value?.status === 'error'"
+          class="st-cw-banner st-cw-banner--danger"
+        >
+          <span>{{ store.lastWriteOutcome.value.error }}</span>
+          <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost" @click="store.clearLastWriteOutcome()">
+            ✕
+          </button>
+        </div>
+
+        <!-- ==================== SUB-TAB 1: CARD ==================== -->
+        <template v-if="activeSubTab === 'card' && store.boundAsset.value">
+          <div class="st-cw-card">
+            <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+              <div>
+                <strong>{{ cardDisplayName }}</strong>
+                <div class="st-cw-card-desc">
+                  <span class="st-cw-mono-hint">{{ store.boundAsset.value.avatar }}</span>
+                  · 已有卡改名请在酒馆原生界面操作（工作台自动跟随）
+                </div>
+              </div>
+              <div class="st-cw-toolbar-row">
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm"
+                  :disabled="!isCardDirty"
+                  @click="syncCardDraftFromAsset"
+                >
+                  放弃未保存修改
+                </button>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                  :disabled="!isCardDirty || store.isWritingAsset.value"
+                  @click="handleSaveCard"
+                >
+                  {{ store.isWritingAsset.value ? '保存中…' : '保存角色卡修改' }}
+                </button>
+              </div>
+            </div>
+
+            <div class="st-cw-form-grid">
+              <div class="st-cw-field">
+                <label>创作者 (creator)</label>
+                <input v-model="cardDraft.creator" class="st-cw-input" type="text" />
+              </div>
+              <div class="st-cw-field">
+                <label>版本号 (character_version)</label>
+                <input v-model="cardDraft.character_version" class="st-cw-input" type="text" />
+              </div>
+              <div class="st-cw-field st-cw-field--full">
+                <label>角色描述 (description · {{ cardDraft.description.length }} 字)</label>
+                <textarea v-model="cardDraft.description" class="st-cw-textarea" rows="8" />
+              </div>
+              <div class="st-cw-field st-cw-field--full">
+                <label>主开场白 (first_mes · {{ cardDraft.first_mes.length }} 字)</label>
+                <textarea v-model="cardDraft.first_mes" class="st-cw-textarea" rows="6" />
+              </div>
+              <div class="st-cw-field st-cw-field--full">
+                <label>创作者注释 (creator_notes)</label>
+                <textarea v-model="cardDraft.creator_notes" class="st-cw-textarea" rows="3" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Alternate Greetings -->
+          <div class="st-cw-card">
+            <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+              <strong>额外开场白 ({{ cardDraft.alternate_greetings.length }})</strong>
+              <button type="button" class="st-cw-btn st-cw-btn--sm" @click="addAlternateGreeting">
+                + 添加额外开场白
+              </button>
+            </div>
+            <p v-if="cardDraft.alternate_greetings.length === 0" class="st-cw-card-desc">
+              暂无额外开场白。
+            </p>
+            <div
+              v-for="(_, idx) in cardDraft.alternate_greetings"
+              :key="idx"
+              class="st-cw-capsule-editor-item"
+            >
+              <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+                <span class="st-cw-badge">开场白 #{{ idx }} ({{ cardDraft.alternate_greetings[idx].length }} 字)</span>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+                  @click="removeAlternateGreeting(idx)"
+                >
+                  删除
+                </button>
+              </div>
+              <textarea
+                v-model="cardDraft.alternate_greetings[idx]"
+                class="st-cw-textarea"
+                rows="4"
+              />
+            </div>
+          </div>
+
+          <!-- Read-only Legacy / Advanced Fields -->
+          <details v-if="legacyFields.length > 0" class="st-cw-card">
+            <summary style="cursor: pointer; font-weight: 600;">
+              遗留与高级字段（只读展示，写入时 100% 无损原样保留 · {{ legacyFields.length }} 项非空）
+            </summary>
+            <div v-for="lf in legacyFields" :key="lf.key" class="st-cw-field" style="margin-top: 8px;">
+              <label>{{ lf.label }}</label>
+              <pre class="st-cw-preview-item-body">{{ lf.value }}</pre>
+            </div>
+          </details>
+        </template>
+
+        <!-- ==================== SUB-TAB 2: PRIMARY WORLDBOOK ==================== -->
+        <template v-else-if="activeSubTab === 'worldbook' && store.boundAsset.value">
+          <!-- Missing Primary Worldbook -->
+          <div
+            v-if="store.boundAsset.value.primaryWorldbookStatus === 'missing'"
+            class="st-cw-banner st-cw-banner--danger"
+            style="flex-direction: column; align-items: stretch;"
+          >
+            <span>
+              <strong>主世界书缺失：</strong>
+              角色卡指向「{{ store.boundAsset.value.primaryWorldbookName }}」，但服务端未找到该文件（不会自动创建空书）。请换绑已有世界书或新建一本专属世界书。
+            </span>
+          </div>
+
+          <!-- Embedded character_book Import Hint -->
+          <div
+            v-if="store.boundAsset.value.primaryWorldbookStatus !== 'loaded' && hasEmbeddedCharacterBook"
+            class="st-cw-banner st-cw-banner--info"
+            style="flex-direction: column; align-items: stretch;"
+          >
+            <span>检测到该角色卡携带内嵌世界书（<code>data.character_book</code>），但尚未绑定独立主世界书。</span>
+            <div class="st-cw-toolbar-row">
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                :disabled="store.isWritingAsset.value"
+                @click="handleImportEmbeddedBook"
+              >
+                一键导入为主世界书并绑定
+              </button>
+            </div>
+          </div>
+
+          <!-- Bind / Create Primary Worldbook Card -->
+          <div
+            v-if="store.boundAsset.value.primaryWorldbookStatus !== 'loaded' || showWorldbookSwitcher"
+            class="st-cw-card"
+          >
+            <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+              <strong>{{ store.boundAsset.value.primaryWorldbookStatus === 'loaded' ? '切换主绑定世界书' : '绑定或新建唯一主世界书' }}</strong>
+              <button
+                v-if="showWorldbookSwitcher"
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+                @click="showWorldbookSwitcher = false"
+              >
+                收起
+              </button>
+            </div>
+
+            <div class="st-cw-field">
+              <label>选择已有世界书</label>
+              <div class="st-cw-toolbar-row">
+                <select v-model="selectedWorldbookToBind" class="st-cw-select" style="flex: 1 1 auto;">
+                  <option value="">-- 请选择世界书 --</option>
+                  <option v-for="wbName in store.hostWorldbookNames.value" :key="wbName" :value="wbName">
+                    {{ wbName }}
+                  </option>
+                </select>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm"
+                  @click="store.refreshHostWorldbookNames()"
+                >
+                  刷新列表
+                </button>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                  :disabled="!selectedWorldbookToBind || store.isWritingAsset.value"
+                  @click="handleBindExistingWorldbook"
+                >
+                  绑定
+                </button>
+              </div>
+            </div>
+
+            <hr class="st-cw-divider" />
+
+            <div class="st-cw-field">
+              <label>或新建专属主世界书（自动查重避免覆盖同名文件）</label>
+              <div class="st-cw-toolbar-row">
+                <input
+                  v-model="newWorldbookName"
+                  class="st-cw-input"
+                  style="flex: 1 1 auto;"
+                  type="text"
+                  placeholder="例如：Alice_WB"
+                />
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                  :disabled="!newWorldbookName.trim() || store.isWritingAsset.value"
+                  @click="handleCreateAndBindWorldbook"
+                >
+                  新建并绑定
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Loaded Primary Worldbook Entries -->
+          <template v-if="store.boundAsset.value.primaryWorldbookStatus === 'loaded'">
+            <div class="st-cw-card">
+              <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+                <div>
+                  <strong>📘 {{ store.boundAsset.value.primaryWorldbookName }}</strong>
+                  <span class="st-cw-badge" style="margin-left: 6px;">{{ worldbookEntries.length }} 条</span>
+                </div>
+                <div class="st-cw-toolbar-row">
+                  <button
+                    type="button"
+                    class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                    @click="startCreateWorldbookEntry()"
+                  >
+                    + 新建条目
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-btn st-cw-btn--sm"
+                    @click="showWorldbookSwitcher = !showWorldbookSwitcher; store.refreshHostWorldbookNames()"
+                  >
+                    换绑世界书
+                  </button>
+                </div>
+              </div>
+
+              <input
+                v-model="wbSearch"
+                class="st-cw-input"
+                type="search"
+                placeholder="按 uid、标题、关键词或正文筛选条目…"
+              />
+            </div>
+
+            <!-- Worldbook Entry Editor -->
+            <div v-if="editingWbUid !== null" class="st-cw-card st-cw-card--active">
+              <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+                <strong>{{ editingWbUid === 'new' ? '新建世界书条目' : `编辑条目 uid=${editingWbUid}` }}</strong>
+                <div class="st-cw-toolbar-row">
+                  <button type="button" class="st-cw-btn st-cw-btn--sm" @click="editingWbUid = null">
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                    :disabled="store.isWritingAsset.value"
+                    @click="saveWorldbookEntry"
+                  >
+                    {{ store.isWritingAsset.value ? '保存中…' : '保存条目' }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="st-cw-form-grid">
+                <div class="st-cw-field st-cw-field--full">
+                  <label>条目标题 (comment)</label>
+                  <input v-model="wbDraft.comment" class="st-cw-input" type="text" />
+                </div>
+
+                <div class="st-cw-field">
+                  <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+                    <input v-model="wbDraft.constant" type="checkbox" class="st-cw-checkbox" />
+                    <span>蓝灯常驻 (constant)</span>
+                  </label>
+                </div>
+
+                <div class="st-cw-field">
+                  <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+                    <input v-model="wbDraft.disable" type="checkbox" class="st-cw-checkbox" />
+                    <span>禁用此条目 (disable)</span>
+                  </label>
+                </div>
+
+                <div class="st-cw-field st-cw-field--full">
+                  <label>主关键词（逗号分隔）</label>
+                  <input v-model="wbDraft.keyText" class="st-cw-input" type="text" placeholder="关键词1, 关键词2" />
+                </div>
+
+                <div class="st-cw-field">
+                  <label>次关键词（逗号分隔）</label>
+                  <input v-model="wbDraft.keysecondaryText" class="st-cw-input" type="text" />
+                </div>
+
+                <div class="st-cw-field">
+                  <label>次关键词逻辑</label>
+                  <select v-model.number="wbDraft.selectiveLogic" class="st-cw-select">
+                    <option v-for="(label, val) in WORLDBOOK_LOGIC_LABELS" :key="val" :value="Number(val)">
+                      {{ label }}
+                    </option>
+                  </select>
+                </div>
+
+                <div class="st-cw-field">
+                  <label>插入位置 (position)</label>
+                  <select v-model.number="wbDraft.position" class="st-cw-select">
+                    <option v-for="(label, val) in WORLDBOOK_POSITION_LABELS" :key="val" :value="Number(val)">
+                      {{ label }}
+                    </option>
+                  </select>
+                </div>
+
+                <div class="st-cw-field">
+                  <label>角色 (role)</label>
+                  <select v-model.number="wbDraft.role" class="st-cw-select">
+                    <option v-for="(label, val) in WORLDBOOK_ROLE_LABELS" :key="val" :value="Number(val)">
+                      {{ label }}
+                    </option>
+                  </select>
+                </div>
+
+                <div class="st-cw-field">
+                  <label>插入深度 (depth) / 顺序 (order)</label>
+                  <div class="st-cw-toolbar-row">
+                    <input v-model.number="wbDraft.depth" class="st-cw-input" type="number" min="0" style="width: 48%;" />
+                    <input v-model.number="wbDraft.order" class="st-cw-input" type="number" style="width: 48%;" />
+                  </div>
+                </div>
+
+                <div class="st-cw-field">
+                  <label>扫描深度 (scanDepth，空=全局默认)</label>
+                  <input v-model="wbDraft.scanDepthText" class="st-cw-input" type="text" placeholder="留空表示默认" />
+                </div>
+
+                <div class="st-cw-field st-cw-field--full">
+                  <div class="st-cw-toolbar-row">
+                    <label style="display: flex; align-items: center; gap: 5px; font-size: 12px;">
+                      <input v-model="wbDraft.excludeRecursion" type="checkbox" class="st-cw-checkbox" />
+                      不可被递归触发
+                    </label>
+                    <label style="display: flex; align-items: center; gap: 5px; font-size: 12px;">
+                      <input v-model="wbDraft.preventRecursion" type="checkbox" class="st-cw-checkbox" />
+                      阻止继续递归
+                    </label>
+                    <label style="display: flex; align-items: center; gap: 5px; font-size: 12px;">
+                      延迟递归：
+                      <input v-model="wbDraft.delayUntilRecursionText" class="st-cw-input" style="width: 60px; padding: 3px 6px;" />
+                    </label>
+                  </div>
+                </div>
+
+                <div class="st-cw-field st-cw-field--full">
+                  <label>条目正文 ({{ wbDraft.content.length }} 字)</label>
+                  <textarea v-model="wbDraft.content" class="st-cw-textarea" rows="7" />
+                </div>
+              </div>
+            </div>
+
+            <!-- Entry List -->
+            <article v-for="entry in filteredWorldbookEntries" :key="entry.uid" class="st-cw-card">
+              <div class="st-cw-card-head">
+                <div>
+                  <div class="st-cw-card-title">
+                    <span class="st-cw-mono-hint">#{{ entry.uid }}</span>
+                    {{ entry.comment || '未命名条目' }}
+                  </div>
+                  <div class="st-cw-card-badges" style="margin-top: 4px;">
+                    <span
+                      class="st-cw-badge"
+                      :class="entry.constant ? 'st-cw-badge--accent' : 'st-cw-badge--success'"
+                    >
+                      {{ entry.constant ? '🔵 蓝灯常驻' : '🟢 绿灯关键词' }}
+                    </span>
+                    <span v-if="entry.disable" class="st-cw-badge st-cw-badge--danger">已禁用</span>
+                    <span class="st-cw-badge">
+                      {{ WORLDBOOK_POSITION_LABELS[entry.position] ?? `pos=${entry.position}` }}{{ entry.position === 4 ? `@D${entry.depth}` : '' }}
+                    </span>
+                    <span class="st-cw-badge">顺序 {{ entry.order }}</span>
+                    <span class="st-cw-badge">{{ (entry.content ?? '').length }} 字</span>
+                  </div>
+                  <div v-if="entry.key?.length" class="st-cw-card-desc" style="margin-top: 4px;">
+                    关键词：{{ entry.key.join(', ') }}
+                  </div>
+                </div>
+
+                <div class="st-cw-toolbar-row">
+                  <button type="button" class="st-cw-btn st-cw-btn--sm" @click="startEditWorldbookEntry(entry)">
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+                    :disabled="store.isWritingAsset.value"
+                    @click="deleteWorldbookEntry(entry)"
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
+            </article>
+          </template>
+        </template>
+
+        <!-- ==================== SUB-TAB 3: CARD-SCOPED REGEX ==================== -->
+        <template v-else-if="activeSubTab === 'regex' && store.boundAsset.value">
+          <div class="st-cw-card">
+            <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+              <div>
+                <strong>卡级局部正则 ({{ cardRegexList.length }})</strong>
+                <div class="st-cw-card-desc">
+                  仅读写当前卡内嵌 <code>data.extensions.regex_scripts</code>，不触碰全局或预设正则。
+                </div>
+              </div>
+              <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--primary" @click="startCreateRegex">
+                + 新建局部正则
+              </button>
+            </div>
+
+            <div
+              v-if="store.boundCardHasRegex.value && !store.boundCardRegexAuthorized.value"
+              class="st-cw-banner st-cw-banner--warn"
+            >
+              <span>此角色卡的局部正则尚未获酒馆授权，前台游玩时不会生效。</span>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                @click="store.authorizeCardRegex(store.boundAsset.value.avatar)"
+              >
+                一键授权运行
+              </button>
+            </div>
+          </div>
+
+          <div v-if="editingRegexId !== null" class="st-cw-card st-cw-card--active">
+            <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+              <strong>{{ editingRegexId === 'new' ? '新建卡级局部正则' : `编辑正则 (${editingRegexId})` }}</strong>
+              <div class="st-cw-toolbar-row">
+                <button type="button" class="st-cw-btn st-cw-btn--sm" @click="editingRegexId = null">
+                  取消
+                </button>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                  :disabled="Boolean(rxFindValidationError) || store.isWritingAsset.value"
+                  @click="saveRegex"
+                >
+                  保存正则
+                </button>
+              </div>
+            </div>
+
+            <div class="st-cw-form-grid">
+              <div class="st-cw-field st-cw-field--full">
+                <label>名称 (scriptName)</label>
+                <input v-model="rxDraft.scriptName" class="st-cw-input" type="text" />
+              </div>
+              <div class="st-cw-field st-cw-field--full">
+                <label>查找正则 (findRegex)</label>
+                <input v-model="rxDraft.findRegex" class="st-cw-input" type="text" placeholder="/pattern/gs" />
+                <span v-if="rxFindValidationError" style="font-size: 12px; color: var(--st-cw-danger);">
+                  {{ rxFindValidationError }}
+                </span>
+              </div>
+              <div class="st-cw-field st-cw-field--full">
+                <label>替换内容 (replaceString)</label>
+                <textarea v-model="rxDraft.replaceString" class="st-cw-textarea" rows="3" />
+              </div>
+              <div class="st-cw-field st-cw-field--full">
+                <label>作用范围 (placement)</label>
+                <div class="st-cw-toolbar-row">
+                  <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+                    <input type="checkbox" class="st-cw-checkbox" :checked="rxDraft.placement.includes(1)" @change="toggleRegexPlacement(1)" />
+                    用户输入
+                  </label>
+                  <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+                    <input type="checkbox" class="st-cw-checkbox" :checked="rxDraft.placement.includes(2)" @change="toggleRegexPlacement(2)" />
+                    AI 输出
+                  </label>
+                  <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+                    <input type="checkbox" class="st-cw-checkbox" :checked="rxDraft.placement.includes(5)" @change="toggleRegexPlacement(5)" />
+                    世界书
+                  </label>
+                  <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+                    <input type="checkbox" class="st-cw-checkbox" :checked="rxDraft.placement.includes(6)" @change="toggleRegexPlacement(6)" />
+                    思维链
+                  </label>
+                </div>
+              </div>
+              <div class="st-cw-field st-cw-field--full">
+                <div class="st-cw-toolbar-row">
+                  <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+                    <input v-model="rxDraft.markdownOnly" type="checkbox" class="st-cw-checkbox" />
+                    仅影响显示 (markdownOnly)
+                  </label>
+                  <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+                    <input v-model="rxDraft.promptOnly" type="checkbox" class="st-cw-checkbox" />
+                    仅影响提示词 (promptOnly)
+                  </label>
+                  <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+                    <input v-model="rxDraft.runOnEdit" type="checkbox" class="st-cw-checkbox" />
+                    编辑时运行
+                  </label>
+                  <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+                    <input v-model="rxDraft.disabled" type="checkbox" class="st-cw-checkbox" />
+                    禁用
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <article v-for="rx in cardRegexList" :key="rx.id" class="st-cw-card">
+            <div class="st-cw-card-head">
+              <div>
+                <div class="st-cw-card-title">{{ rx.scriptName || '未命名正则' }}</div>
+                <div class="st-cw-card-desc st-cw-mono-hint">{{ rx.findRegex }}</div>
+                <div class="st-cw-card-badges" style="margin-top: 4px;">
+                  <span class="st-cw-badge">id: {{ rx.id }}</span>
+                  <span class="st-cw-badge" :class="rx.disabled ? 'st-cw-badge--danger' : 'st-cw-badge--success'">
+                    {{ rx.disabled ? '禁用' : '启用' }}
+                  </span>
+                  <span v-if="rx.markdownOnly" class="st-cw-badge">仅显示</span>
+                  <span v-if="rx.promptOnly" class="st-cw-badge">仅提示词</span>
+                </div>
+              </div>
+              <div class="st-cw-toolbar-row">
+                <button type="button" class="st-cw-btn st-cw-btn--sm" @click="startEditRegex(rx)">
+                  编辑
+                </button>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+                  :disabled="store.isWritingAsset.value"
+                  @click="deleteRegex(rx)"
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+          </article>
+        </template>
+
+        <!-- ==================== SUB-TAB 4: CARD SCRIPTS (READ-ONLY) ==================== -->
+        <template v-else-if="activeSubTab === 'scripts' && store.boundAsset.value">
+          <div class="st-cw-card">
+            <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+              <strong>卡级酒馆助手脚本（只读浏览）</strong>
+              <span class="st-cw-badge">格式：{{ normalizedScriptsInfo.sourceFormat }}</span>
+            </div>
+            <p class="st-cw-card-desc">
+              Phase 2 严格只读展示并 100% 原样无损保留所有 <code>tavern_helper</code> 脚本与变量；AI 可通过 <code>&lt;cw_read&gt;</code> 查阅但禁止提案修改（脚本写入与 MVU 留待 Phase 3）。
+            </p>
+          </div>
+
+          <div v-if="normalizedScriptsInfo.scripts.length === 0" class="st-cw-empty-state">
+            <p>该角色卡未包含卡级酒馆助手脚本。</p>
+          </div>
+
+          <details v-for="sc in normalizedScriptsInfo.scripts" :key="sc.id" class="st-cw-card">
+            <summary style="cursor: pointer; font-weight: 600;">
+              {{ sc.folderPath.length > 0 ? `${sc.folderPath.join('/')}/` : '' }}{{ sc.name }}
+              <span class="st-cw-badge" :class="sc.enabled ? 'st-cw-badge--success' : 'st-cw-badge--danger'" style="margin-left: 6px;">
+                {{ sc.enabled ? '启用' : '禁用' }}
+              </span>
+              <span class="st-cw-badge" style="margin-left: 4px;">{{ sc.content.length }} 字</span>
+            </summary>
+            <pre class="st-cw-preview-item-body" style="margin-top: 8px; max-height: 320px;">{{ sc.content }}</pre>
+          </details>
+
+          <details v-if="normalizedScriptsInfo.variables" class="st-cw-card">
+            <summary style="cursor: pointer; font-weight: 600;">初始变量 (variables · 只读)</summary>
+            <pre class="st-cw-preview-item-body" style="margin-top: 8px;">{{ JSON.stringify(normalizedScriptsInfo.variables, null, 2) }}</pre>
+          </details>
+        </template>
+
+        <!-- ==================== SUB-TAB 5: SNAPSHOTS & SAVE AS COPY ==================== -->
+        <template v-else-if="activeSubTab === 'snapshots'">
+          <!-- IndexedDB Multi-Device Hint (§2.5 item 5) -->
+          <div v-if="store.storageMode.value === 'indexeddb'" class="st-cw-banner st-cw-banner--warn">
+            <span>
+              当前使用浏览器 IndexedDB 存储，快照与会话仅存于本机浏览器；如需多设备共享，请在「配置 → 草稿 → 存储与备份」切换为服务端文件存储。
+            </span>
+          </div>
+
+          <div class="st-cw-card">
+            <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+              <strong>快照管理与另存副本</strong>
+              <span class="st-cw-badge">1 份锁定基线 + 最多 12 份滚动</span>
+            </div>
+
+            <div v-if="store.boundAsset.value" class="st-cw-toolbar-row">
+              <input
+                v-model="manualSnapLabel"
+                class="st-cw-input"
+                style="flex: 1 1 auto;"
+                type="text"
+                placeholder="手动快照备注（选填）…"
+              />
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                :disabled="store.isWritingAsset.value"
+                @click="handleCreateManualSnapshot"
+              >
+                立即存快照
+              </button>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                :disabled="store.isWritingAsset.value"
+                @click="openCopyForm(null)"
+              >
+                当前态另存副本
+              </button>
+            </div>
+          </div>
+
+          <!-- Save-as-Copy Form -->
+          <div v-if="showCopyForm" class="st-cw-card st-cw-card--active">
+            <strong>
+              {{ copyTargetSnapshotId ? '从历史快照另存为新角色卡副本' : '将当前状态另存为新角色卡副本' }}
+            </strong>
+            <p class="st-cw-card-desc">
+              会逐字节复制原 PNG 保留头像（原卡已删时退化为默认头像），并自动创建独立主世界书实现与原卡完全隔离。
+            </p>
+            <div class="st-cw-form-grid">
+              <div class="st-cw-field">
+                <label>新角色名称 *</label>
+                <input v-model="copyNewName" class="st-cw-input" type="text" />
+              </div>
+              <div class="st-cw-field">
+                <label>新主世界书名称（选填）</label>
+                <input v-model="copyWbName" class="st-cw-input" type="text" :placeholder="`${copyNewName.trim() || '新角色'}_WB`" />
+              </div>
+            </div>
+            <label style="display: flex; align-items: center; gap: 6px; font-size: 12px;">
+              <input v-model="copySwitchThread" type="checkbox" class="st-cw-checkbox" />
+              <span>创建后将当前会话切绑至该新副本</span>
+            </label>
+            <div class="st-cw-toolbar-row">
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                :disabled="!copyNewName.trim() || store.isWritingAsset.value"
+                @click="submitSaveAsCopy"
+              >
+                {{ store.isWritingAsset.value ? '正在创建副本…' : '确认另存副本' }}
+              </button>
+              <button type="button" class="st-cw-btn st-cw-btn--sm" @click="showCopyForm = false">
+                取消
+              </button>
+            </div>
+          </div>
+
+          <div v-if="snapshotList.length === 0" class="st-cw-empty-state">
+            <p>暂无已保存的快照。</p>
+          </div>
+
+          <article v-for="snap in snapshotList" :key="snap.id" class="st-cw-card">
+            <div class="st-cw-card-head">
+              <div>
+                <div class="st-cw-card-title">
+                  {{ snap.label }}
+                  <span v-if="snap.isBaseline" class="st-cw-badge st-cw-badge--accent" style="margin-left: 6px;">
+                    🔒 Initial Baseline
+                  </span>
+                </div>
+                <div class="st-cw-card-desc">
+                  {{ formatTime(snap.createdAt) }} ·
+                  世界书 {{ snap.primaryWorldbookName ? `「${snap.primaryWorldbookName}」(${snap.worldbookEntryCount}条)` : '无' }} ·
+                  {{ formatBytes(snap.approxBytes) }} ·
+                  <span class="st-cw-mono-hint">#{{ snap.contentHash.slice(0, 8) }}</span>
+                </div>
+              </div>
+
+              <div class="st-cw-toolbar-row">
+                <button
+                  v-if="store.boundAsset.value"
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm"
+                  :disabled="store.isWritingAsset.value"
+                  @click="confirmRollbackId = confirmRollbackId === snap.id ? null : snap.id"
+                >
+                  一键回滚
+                </button>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm"
+                  :disabled="store.isWritingAsset.value"
+                  @click="openCopyForm(snap.id)"
+                >
+                  另存副本
+                </button>
+                <button
+                  v-if="!snap.isBaseline"
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+                  @click="store.deleteRollingSnapshot(snap.id)"
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+
+            <!-- Rollback Confirmation Banner (§2.4 item 3) -->
+            <div
+              v-if="confirmRollbackId === snap.id"
+              class="st-cw-banner st-cw-banner--warn"
+              style="flex-direction: column; align-items: stretch;"
+            >
+              <span>
+                <strong>确认回滚到此快照？</strong>
+                将先自动留存当前态快照，再恢复该快照的内容字段、遗留字段、局部正则、卡内脚本与主世界书全量条目（不改动头像/收藏/标签/聊天指针）。注意：主世界书将整体恢复，若该世界书被其他角色卡共用也会受影响。
+              </span>
+              <div class="st-cw-toolbar-row">
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+                  :disabled="store.isWritingAsset.value"
+                  @click="handleExecuteRollback(snap.id)"
+                >
+                  确认执行回滚
+                </button>
+                <button type="button" class="st-cw-btn st-cw-btn--sm" @click="confirmRollbackId = null">
+                  取消
+                </button>
+              </div>
+            </div>
+          </article>
+        </template>
+      </div>
+    </template>
+  </section>
+</template>

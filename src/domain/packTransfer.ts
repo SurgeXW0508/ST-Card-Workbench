@@ -1,12 +1,22 @@
 import type {
+  CardSnapshotDocument,
+  CardSnapshotIndex,
   PromptPack,
   PromptPlacement,
   PromptRole,
   QuickPromptAction,
   QuickPromptCapsule,
+  SnapshotBackupBundle,
   ThreadDocument,
   WorkbenchConfigDocument,
+  WorkbenchMessage,
 } from '@/types';
+import {
+  normalizeAuthoringMode,
+  normalizeCardBinding,
+  normalizeStagingDiff,
+} from '@/services/storage/threadRepository';
+import { generateSafeId } from './fingerprint';
 
 const VALID_ROLES = new Set<PromptRole>(['system', 'user', 'assistant']);
 const VALID_PLACEMENTS = new Set<PromptPlacement>(['before_history', 'after_history', 'post_user']);
@@ -32,6 +42,8 @@ export interface WorkbenchBackupEnvelope {
   exportedAt: string;
   config: WorkbenchConfigDocument;
   threads: ThreadDocument[];
+  /** Phase 2 optional card snapshots bundle (omitted in Phase 1 backups or when unchecked) */
+  snapshots?: SnapshotBackupBundle;
 }
 
 export type PackImportResult =
@@ -39,14 +51,16 @@ export type PackImportResult =
   | { ok: false; errors: string[] };
 
 export type BackupImportResult =
-  | { ok: true; config: WorkbenchConfigDocument; threads: ThreadDocument[] }
+  | {
+      ok: true;
+      config: WorkbenchConfigDocument;
+      threads: ThreadDocument[];
+      snapshots?: SnapshotBackupBundle;
+    }
   | { ok: false; errors: string[] };
 
 function createSafeId(prefix: string): string {
-  const rand = typeof globalThis.crypto?.randomUUID === 'function'
-    ? globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12)
-    : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-  return `${prefix}_${rand}`;
+  return generateSafeId(prefix);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -267,6 +281,7 @@ export function parseImportedPromptPacksJson(jsonText: string): PackImportResult
 export function exportWorkbenchBackupJson(
   config: WorkbenchConfigDocument,
   threads: readonly ThreadDocument[],
+  snapshots?: SnapshotBackupBundle,
 ): string {
   const envelope: WorkbenchBackupEnvelope = {
     format: 'st-card-workbench-backup',
@@ -275,7 +290,63 @@ export function exportWorkbenchBackupJson(
     config,
     threads: [...threads],
   };
+  if (snapshots && (snapshots.indexes.length > 0 || snapshots.documents.length > 0)) {
+    envelope.snapshots = snapshots;
+  }
   return JSON.stringify(envelope, null, 2);
+}
+
+function parseSnapshotBackupBundle(
+  raw: unknown,
+  errors: string[],
+): SnapshotBackupBundle | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (!isRecord(raw)) {
+    errors.push('snapshots: must be an object');
+    return undefined;
+  }
+  if (!Array.isArray(raw.indexes) || !Array.isArray(raw.documents)) {
+    errors.push('snapshots: must contain indexes and documents arrays');
+    return undefined;
+  }
+
+  const indexes: CardSnapshotIndex[] = [];
+  raw.indexes.forEach((item, idx) => {
+    if (
+      !isRecord(item) ||
+      typeof item.cardKey !== 'string' ||
+      !/^[a-zA-Z0-9_-]{4,64}$/.test(item.cardKey) ||
+      typeof item.avatar !== 'string' ||
+      !item.avatar.trim() ||
+      !Array.isArray(item.snapshots)
+    ) {
+      errors.push(`snapshots.indexes[${idx}]: invalid snapshot index`);
+      return;
+    }
+    indexes.push(JSON.parse(JSON.stringify(item)) as CardSnapshotIndex);
+  });
+
+  const documents: CardSnapshotDocument[] = [];
+  raw.documents.forEach((item, idx) => {
+    if (
+      !isRecord(item) ||
+      typeof item.id !== 'string' ||
+      !/^[a-zA-Z0-9_-]{3,64}$/.test(item.id) ||
+      typeof item.cardKey !== 'string' ||
+      !/^[a-zA-Z0-9_-]{4,64}$/.test(item.cardKey) ||
+      typeof item.avatar !== 'string' ||
+      !item.avatar.trim() ||
+      !isRecord(item.card)
+    ) {
+      errors.push(`snapshots.documents[${idx}]: invalid snapshot document`);
+      return;
+    }
+    documents.push(JSON.parse(JSON.stringify(item)) as CardSnapshotDocument);
+  });
+
+  return { indexes, documents };
 }
 
 export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
@@ -394,7 +465,7 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
               : msg.status === 'done' || msg.status === 'stopped' || msg.status === 'error'
                 ? msg.status
                 : 'done';
-          messages.push({
+          const normalizedMsg: WorkbenchMessage = {
             id: typeof msg.id === 'string' && msg.id ? msg.id : createSafeId('msg'),
             role: msg.role as PromptRole,
             content: msg.content,
@@ -402,19 +473,36 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
             createdAt: typeof msg.createdAt === 'number' && Number.isFinite(msg.createdAt) ? msg.createdAt : Date.now(),
             status: normalizedStatus,
             errorMessage: typeof msg.errorMessage === 'string' ? msg.errorMessage : undefined,
-          });
+          };
+          if (msg.kind === 'chat' || msg.kind === 'read_result') normalizedMsg.kind = msg.kind;
+          if (typeof msg.readSummary === 'string') normalizedMsg.readSummary = msg.readSummary;
+          if (typeof msg.readTurnRootId === 'string') normalizedMsg.readTurnRootId = msg.readTurnRootId;
+          if (typeof msg.patchSummary === 'string') normalizedMsg.patchSummary = msg.patchSummary;
+          if (typeof msg.protocolNotice === 'string') normalizedMsg.protocolNotice = msg.protocolNotice;
+          messages.push(normalizedMsg);
         });
 
-        threads.push({
+        const threadDoc: ThreadDocument = {
           schemaVersion: 1,
           id: safeId,
           title: typeof rawThread.title === 'string' && rawThread.title.trim() ? rawThread.title : '导入对话',
           updatedAt: typeof rawThread.updatedAt === 'number' && Number.isFinite(rawThread.updatedAt) ? rawThread.updatedAt : Date.now(),
           messages,
-        });
+        };
+
+        const boundCard = normalizeCardBinding(rawThread.boundCard);
+        if (boundCard !== undefined) threadDoc.boundCard = boundCard;
+        const authoringMode = normalizeAuthoringMode(rawThread.authoringMode);
+        if (authoringMode !== undefined) threadDoc.authoringMode = authoringMode;
+        const stagingDiff = normalizeStagingDiff(rawThread.stagingDiff);
+        if (stagingDiff !== undefined) threadDoc.stagingDiff = stagingDiff;
+
+        threads.push(threadDoc);
       });
     }
   }
+
+  const snapshots = parseSnapshotBackupBundle(parsed.snapshots, errors);
 
   if (errors.length > 0) {
     return { ok: false, errors };
@@ -432,5 +520,6 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
       scratchpad,
     },
     threads,
+    snapshots,
   };
 }

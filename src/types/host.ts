@@ -1,3 +1,4 @@
+import type { RawCharacterCard, RawWorldbookData } from './assets';
 import type { PromptRole, RolePrompt, StorageMode, WorkbenchHostSettings } from './models';
 
 export type PresetPromptPosition =
@@ -20,7 +21,7 @@ export interface PresetSnapshot {
 
 /**
  * Read-only TavernHelper preset inspection contract.
- * Generation does NOT use TavernHelper; it uses SillyTavern's ChatCompletionService.
+ * Generation uses SillyTavern's ChatCompletionService; card/worldbook IO uses native endpoints.
  */
 export interface TavernHelperGlobal {
   getPresetNames?: () => string[];
@@ -77,6 +78,7 @@ export interface SillyTavernEventSource {
   once?: (event: string, listener: (...args: unknown[]) => void) => void;
   removeListener: (event: string, listener: (...args: unknown[]) => void) => void;
   off?: (event: string, listener: (...args: unknown[]) => void) => void;
+  emit?: (event: string, ...args: unknown[]) => Promise<void> | void;
 }
 
 export interface CharacterAttachmentPointer {
@@ -90,12 +92,16 @@ export interface LegacyHostWorkbenchSettings extends Partial<WorkbenchHostSettin
 
 export interface SillyTavernExtensionSettings {
   character_attachments?: Record<string, CharacterAttachmentPointer[]>;
+  character_allowed_regex?: string[];
   st_card_workbench?: LegacyHostWorkbenchSettings;
   [key: string]: unknown;
 }
 
 export interface SillyTavernContext {
   mainApi?: string;
+  characters?: RawCharacterCard[];
+  characterId?: number | string;
+  groupId?: string | null;
   ChatCompletionService?: ChatCompletionServiceApi;
   chatCompletionSettings?: ChatCompletionSettings;
   getChatCompletionModel?: (settings?: ChatCompletionSettings | null) => string;
@@ -105,6 +111,17 @@ export interface SillyTavernContext {
   extensionSettings?: SillyTavernExtensionSettings;
   saveSettingsDebounced?: () => void;
   getRequestHeaders?: (options?: { omitContentType?: boolean }) => Record<string, string>;
+  getCharacters?: () => Promise<void>;
+  getOneCharacter?: (avatar: string) => Promise<void>;
+  selectCharacterById?: (id: number | string, options?: { switchMenu?: boolean }) => Promise<void>;
+  saveWorldInfo?: (name: string, data: RawWorldbookData, immediately?: boolean) => Promise<void>;
+  reloadWorldInfoEditor?: (name: string) => void;
+  updateWorldInfoList?: () => Promise<void>;
+  getWorldInfoNames?: () => string[];
+  convertCharacterBook?: (characterBook: Record<string, unknown>) => RawWorldbookData;
+  constants?: {
+    unset?: string;
+  };
 }
 
 export interface SillyTavernGlobal {

@@ -1,0 +1,746 @@
+import type {
+  BoundAssetState,
+  CharacterListItem,
+  RawCharacterCard,
+  RawWorldbookData,
+  SillyTavernContext,
+} from '@/types';
+import { deepClone, DEFAULT_UNSET_SENTINEL } from '@/domain/diffEngine';
+import { computeFingerprint } from '@/domain/fingerprint';
+import { convertCharacterBookFallback } from '@/domain/worldbookDefaults';
+import { getHostContext, getHostRequestHeaders } from './hostContext';
+
+export interface HostAssetBridgeDeps {
+  fetchImpl?: typeof fetch;
+  getContext?: () => SillyTavernContext | null;
+}
+
+export interface HostAssetEventHandlers {
+  onCharacterRenamed?: (oldAvatar: string, newAvatar: string) => void;
+  onCharacterDeleted?: (avatar: string) => void;
+  onCharacterEditedExternal?: (avatar: string) => void;
+  onWorldbookUpdatedExternal?: (name: string) => void;
+}
+
+export interface CreateCharacterCardParams {
+  name: string;
+  description?: string;
+  first_mes?: string;
+  creator?: string;
+  creator_notes?: string;
+  character_version?: string;
+  alternate_greetings?: string[];
+  world?: string;
+}
+
+export type FreshCardReadResult =
+  | { status: 'ok'; card: RawCharacterCard }
+  | { status: 'missing' };
+
+export type FreshWorldbookReadResult =
+  | { status: 'ok'; worldbook: RawWorldbookData }
+  | { status: 'missing' };
+
+export type FreshBoundAssetResult =
+  | { status: 'ok'; asset: BoundAssetState }
+  | { status: 'card_missing' };
+
+export type DuplicateCardResult =
+  | { status: 'ok'; avatar: string }
+  | { status: 'source_missing' };
+
+const SELF_WRITE_GRACE_MS = 2000;
+
+/**
+ * Strips redundant `json_data` mirror before computing card fingerprints so fingerprint
+ * comparisons stay deterministic across SillyTavern versions.
+ */
+export function stripRedundantJsonData(card: RawCharacterCard): RawCharacterCard {
+  const copy = deepClone(card);
+  if ('json_data' in copy) {
+    delete copy.json_data;
+  }
+  return copy;
+}
+
+/**
+ * Native lossless SillyTavern asset IO bridge.
+ * Strictly avoids `window.TavernHelper` card/worldbook write paths and `/api/characters/edit`:
+ * - Explicit case-sensitive `avatar` addressing (never `'current'` or display name).
+ * - Always fresh-reads card & worldbook from server endpoints (never relies on shallow host memory).
+ * - Uses `/api/characters/merge-attributes` for lossless card updates + post-write host sync.
+ * - Uses `saveWorldInfo(..., true)` + immediate `/api/worldinfo/get` read-back fingerprint check.
+ */
+export class HostAssetBridge {
+  private readonly fetchImpl: typeof fetch;
+  private readonly getContextFn: () => SillyTavernContext | null;
+  private readonly activeCardWrites = new Map<string, number>();
+  private readonly recentCardWriteUntil = new Map<string, number>();
+  private readonly activeWorldbookWrites = new Map<string, number>();
+  private readonly recentWorldbookWriteUntil = new Map<string, number>();
+
+  constructor(deps: HostAssetBridgeDeps = {}) {
+    this.fetchImpl = deps.fetchImpl ?? ((...args) => globalThis.fetch(...args));
+    this.getContextFn = deps.getContext ?? getHostContext;
+  }
+
+  private getContext(): SillyTavernContext | null {
+    return this.getContextFn();
+  }
+
+  private buildJsonHeaders(): Record<string, string> {
+    return {
+      'Content-Type': 'application/json',
+      ...getHostRequestHeaders(this.getContext()),
+    };
+  }
+
+  public getUnsetSentinel(): string {
+    const ctx = this.getContext();
+    return typeof ctx?.constants?.unset === 'string' && ctx.constants.unset
+      ? ctx.constants.unset
+      : DEFAULT_UNSET_SENTINEL;
+  }
+
+  private beginCardWrite(avatar: string): void {
+    this.activeCardWrites.set(avatar, (this.activeCardWrites.get(avatar) ?? 0) + 1);
+  }
+
+  private endCardWrite(avatar: string): void {
+    const cur = (this.activeCardWrites.get(avatar) ?? 1) - 1;
+    if (cur <= 0) {
+      this.activeCardWrites.delete(avatar);
+    } else {
+      this.activeCardWrites.set(avatar, cur);
+    }
+    this.recentCardWriteUntil.set(avatar, Date.now() + SELF_WRITE_GRACE_MS);
+  }
+
+  private isSelfCardWrite(avatar: string): boolean {
+    if ((this.activeCardWrites.get(avatar) ?? 0) > 0) return true;
+    const until = this.recentCardWriteUntil.get(avatar) ?? 0;
+    return Date.now() <= until;
+  }
+
+  private beginWorldbookWrite(name: string): void {
+    this.activeWorldbookWrites.set(name, (this.activeWorldbookWrites.get(name) ?? 0) + 1);
+  }
+
+  private endWorldbookWrite(name: string): void {
+    const cur = (this.activeWorldbookWrites.get(name) ?? 1) - 1;
+    if (cur <= 0) {
+      this.activeWorldbookWrites.delete(name);
+    } else {
+      this.activeWorldbookWrites.set(name, cur);
+    }
+    this.recentWorldbookWriteUntil.set(name, Date.now() + SELF_WRITE_GRACE_MS);
+  }
+
+  private isSelfWorldbookWrite(name: string): boolean {
+    if ((this.activeWorldbookWrites.get(name) ?? 0) > 0) return true;
+    const until = this.recentWorldbookWriteUntil.get(name) ?? 0;
+    return Date.now() <= until;
+  }
+
+  /**
+   * Lists host characters using ONLY lightweight fields from `context.characters`.
+   * NEVER fetches full character payloads during search/browse.
+   */
+  public listCharactersLight(): CharacterListItem[] {
+    const ctx = this.getContext();
+    const list = ctx?.characters;
+    if (!Array.isArray(list)) return [];
+
+    const out: CharacterListItem[] = [];
+    for (const ch of list) {
+      if (!ch || typeof ch !== 'object' || typeof ch.avatar !== 'string' || !ch.avatar) {
+        continue;
+      }
+      const tagsRaw = Array.isArray(ch.tags)
+        ? ch.tags
+        : Array.isArray(ch.data?.tags)
+          ? ch.data.tags
+          : [];
+      out.push({
+        avatar: ch.avatar,
+        name: typeof ch.name === 'string' && ch.name.trim()
+          ? ch.name
+          : (typeof ch.data?.name === 'string' && ch.data.name.trim() ? ch.data.name : ch.avatar),
+        tags: tagsRaw.filter((t): t is string => typeof t === 'string'),
+        creator: typeof ch.data?.creator === 'string' ? ch.data.creator : '',
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Returns the currently open non-group host character, or `null` in home/group views.
+   */
+  public getActiveHostCharacter(): { avatar: string; name: string } | null {
+    const ctx = this.getContext();
+    if (!ctx) return null;
+    if (ctx.groupId) return null;
+    if (ctx.characterId === undefined || ctx.characterId === null || ctx.characterId === '') {
+      return null;
+    }
+    const idx = Number(ctx.characterId);
+    if (!Number.isInteger(idx) || idx < 0 || !Array.isArray(ctx.characters)) {
+      return null;
+    }
+    const ch = ctx.characters[idx];
+    if (!ch || typeof ch.avatar !== 'string' || !ch.avatar) {
+      return null;
+    }
+    return {
+      avatar: ch.avatar,
+      name: typeof ch.name === 'string' && ch.name.trim() ? ch.name : ch.avatar,
+    };
+  }
+
+  public isActiveHostCharacter(avatar: string): boolean {
+    const active = this.getActiveHostCharacter();
+    return Boolean(active && active.avatar === avatar);
+  }
+
+  /**
+   * Direct fresh server read of a single character card via `/api/characters/get`.
+   * Ignores shallow host memory objects completely.
+   */
+  public async readFreshCharacter(avatar: string): Promise<FreshCardReadResult> {
+    if (!avatar || typeof avatar !== 'string') {
+      return { status: 'missing' };
+    }
+
+    const response = await this.fetchImpl('/api/characters/get', {
+      method: 'POST',
+      headers: this.buildJsonHeaders(),
+      body: JSON.stringify({ avatar_url: avatar }),
+    });
+
+    if (response.status === 404) {
+      return { status: 'missing' };
+    }
+
+    if (!response.ok) {
+      throw new Error(`读取角色卡「${avatar}」失败（HTTP ${response.status}）`);
+    }
+
+    const text = await response.text();
+    if (!text.trim()) {
+      return { status: 'missing' };
+    }
+
+    const parsed = JSON.parse(text) as RawCharacterCard;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`角色卡「${avatar}」返回了无效 JSON 结构`);
+    }
+    if (typeof parsed.avatar !== 'string' || !parsed.avatar) {
+      parsed.avatar = avatar;
+    }
+    return { status: 'ok', card: parsed };
+  }
+
+  /**
+   * Refreshes and returns the exact list of server worldbook names.
+   * Uses `updateWorldInfoList()` + `getWorldInfoNames()`, with `/api/settings/get` fallback.
+   */
+  public async listWorldbookNames(options: { refresh?: boolean } = {}): Promise<string[]> {
+    const ctx = this.getContext();
+    const shouldRefresh = options.refresh !== false;
+
+    if (shouldRefresh && typeof ctx?.updateWorldInfoList === 'function') {
+      await ctx.updateWorldInfoList();
+    }
+
+    if (typeof ctx?.getWorldInfoNames === 'function') {
+      const names = ctx.getWorldInfoNames();
+      if (Array.isArray(names)) {
+        return names.filter((n): n is string => typeof n === 'string');
+      }
+    }
+
+    // Fallback: SillyTavern's `updateWorldInfoList` reads `world_names` from POST /api/settings/get
+    const response = await this.fetchImpl('/api/settings/get', {
+      method: 'POST',
+      headers: this.buildJsonHeaders(),
+      body: JSON.stringify({}),
+    });
+    if (!response.ok) {
+      throw new Error(`获取世界书列表失败（HTTP ${response.status}）`);
+    }
+    const payload = (await response.json()) as { world_names?: unknown };
+    if (Array.isArray(payload?.world_names)) {
+      return payload.world_names.filter((n): n is string => typeof n === 'string');
+    }
+    return [];
+  }
+
+  /**
+   * Direct fresh server read of a worldbook via `/api/worldinfo/get`.
+   * Verified SillyTavern quirk: `/api/worldinfo/get` returns `{ entries: {} }` even when the file
+   * does NOT exist (`allowDummy = true`), so we ALWAYS verify exact name presence first!
+   */
+  public async readFreshWorldbook(
+    name: string,
+    options: { knownNames?: readonly string[] } = {},
+  ): Promise<FreshWorldbookReadResult> {
+    if (!name || typeof name !== 'string') {
+      return { status: 'missing' };
+    }
+
+    const knownNames = options.knownNames ?? (await this.listWorldbookNames({ refresh: true }));
+    if (!knownNames.includes(name)) {
+      return { status: 'missing' };
+    }
+
+    const response = await this.fetchImpl('/api/worldinfo/get', {
+      method: 'POST',
+      headers: this.buildJsonHeaders(),
+      body: JSON.stringify({ name }),
+    });
+
+    if (response.status === 404) {
+      return { status: 'missing' };
+    }
+    if (!response.ok) {
+      throw new Error(`读取世界书「${name}」失败（HTTP ${response.status}）`);
+    }
+
+    const parsed = (await response.json()) as RawWorldbookData;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`世界书「${name}」返回了无效结构`);
+    }
+    if (!parsed.entries || typeof parsed.entries !== 'object') {
+      parsed.entries = {};
+    }
+    return { status: 'ok', worldbook: parsed };
+  }
+
+  /**
+   * Freshly loads a bound character card + its primary worldbook (if bound) and computes
+   * pure-JS SHA-256 fingerprints.
+   */
+  public async readFreshBoundAsset(avatar: string): Promise<FreshBoundAssetResult> {
+    const cardResult = await this.readFreshCharacter(avatar);
+    if (cardResult.status === 'missing') {
+      return { status: 'card_missing' };
+    }
+
+    const card = cardResult.card;
+    const rawWorldName = card.data?.extensions?.world;
+    const primaryWorldbookName = typeof rawWorldName === 'string' ? rawWorldName.trim() : '';
+
+    const cardFingerprint = computeFingerprint(stripRedundantJsonData(card));
+
+    if (!primaryWorldbookName) {
+      return {
+        status: 'ok',
+        asset: {
+          avatar,
+          card,
+          primaryWorldbookName: '',
+          primaryWorldbookStatus: 'none',
+          worldbook: null,
+          cardFingerprint,
+          worldbookFingerprint: null,
+          loadedAt: Date.now(),
+          externalModified: false,
+        },
+      };
+    }
+
+    const wbResult = await this.readFreshWorldbook(primaryWorldbookName);
+    if (wbResult.status === 'missing') {
+      return {
+        status: 'ok',
+        asset: {
+          avatar,
+          card,
+          primaryWorldbookName,
+          primaryWorldbookStatus: 'missing',
+          worldbook: null,
+          cardFingerprint,
+          worldbookFingerprint: null,
+          loadedAt: Date.now(),
+          externalModified: false,
+        },
+      };
+    }
+
+    return {
+      status: 'ok',
+      asset: {
+        avatar,
+        card,
+        primaryWorldbookName,
+        primaryWorldbookStatus: 'loaded',
+        worldbook: wbResult.worldbook,
+        cardFingerprint,
+        worldbookFingerprint: computeFingerprint(wbResult.worldbook),
+        loadedAt: Date.now(),
+        externalModified: false,
+      },
+    };
+  }
+
+  /**
+   * Losslessly merges character card attributes via `/api/characters/merge-attributes`
+   * (single-card mode), then syncs host memory via `getOneCharacter`, emits `CHARACTER_EDITED`,
+   * and safely refreshes the active native editor form ONLY if this exact card is currently open.
+   */
+  public async mergeCharacterAttributes(
+    avatar: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    this.beginCardWrite(avatar);
+    try {
+      const response = await this.fetchImpl('/api/characters/merge-attributes', {
+        method: 'POST',
+        headers: this.buildJsonHeaders(),
+        body: JSON.stringify({
+          ...payload,
+          avatar,
+        }),
+      });
+
+      if (!response.ok) {
+        const detail = await response.text().catch(() => '');
+        throw new Error(
+          `写入角色卡「${avatar}」失败（HTTP ${response.status}${detail ? `: ${detail.slice(0, 160)}` : ''}）`,
+        );
+      }
+
+      const ctx = this.getContext();
+      if (typeof ctx?.getOneCharacter === 'function') {
+        await ctx.getOneCharacter(avatar);
+      }
+
+      const idx = Array.isArray(ctx?.characters)
+        ? ctx.characters.findIndex((c) => c?.avatar === avatar)
+        : -1;
+
+      if (idx >= 0 && ctx) {
+        const editedEvent =
+          ctx.eventTypes?.CHARACTER_EDITED ??
+          ctx.event_types?.CHARACTER_EDITED ??
+          'character_edited';
+        await ctx.eventSource?.emit?.(editedEvent, {
+          detail: { id: idx, character: ctx.characters?.[idx] },
+        });
+
+        // Refresh native character editor form ONLY when this exact character is currently selected
+        // (verified: `selectCharacterById(sameId, { switchMenu: false })` preserves active chat).
+        if (
+          !ctx.groupId &&
+          ctx.characterId !== undefined &&
+          ctx.characterId !== null &&
+          ctx.characterId !== '' &&
+          String(ctx.characterId) === String(idx) &&
+          typeof ctx.selectCharacterById === 'function'
+        ) {
+          await ctx.selectCharacterById(idx, { switchMenu: false });
+        }
+      }
+    } finally {
+      this.endCardWrite(avatar);
+    }
+  }
+
+  /**
+   * Writes a worldbook via host `saveWorldInfo(name, deepClone, true)` (syncing host cache
+   * and emitting `WORLDINFO_UPDATED`), then ALWAYS reads back `/api/worldinfo/get` and verifies
+   * the SHA-256 fingerprint because SillyTavern's `saveWorldInfo` does not check `response.ok`.
+   */
+  public async saveWorldbookVerified(
+    name: string,
+    data: RawWorldbookData,
+  ): Promise<{ worldbook: RawWorldbookData; fingerprint: string }> {
+    const clone = deepClone(data);
+    if (!clone.entries || typeof clone.entries !== 'object') {
+      clone.entries = {};
+    }
+    const expectedFingerprint = computeFingerprint(clone);
+
+    this.beginWorldbookWrite(name);
+    try {
+      const ctx = this.getContext();
+      if (typeof ctx?.saveWorldInfo === 'function') {
+        await ctx.saveWorldInfo(name, clone, true);
+      } else {
+        const saveResp = await this.fetchImpl('/api/worldinfo/edit', {
+          method: 'POST',
+          headers: this.buildJsonHeaders(),
+          body: JSON.stringify({ name, data: clone }),
+        });
+        if (!saveResp.ok) {
+          throw new Error(`保存世界书「${name}」失败（HTTP ${saveResp.status}）`);
+        }
+      }
+
+      // Mandatory read-back verification against server disk state
+      const verifyResp = await this.fetchImpl('/api/worldinfo/get', {
+        method: 'POST',
+        headers: this.buildJsonHeaders(),
+        body: JSON.stringify({ name }),
+      });
+
+      if (!verifyResp.ok) {
+        throw new Error(`世界书「${name}」写后回读失败（HTTP ${verifyResp.status}）`);
+      }
+
+      const readBack = (await verifyResp.json()) as RawWorldbookData;
+      if (!readBack || typeof readBack !== 'object' || !readBack.entries) {
+        throw new Error(`世界书「${name}」回读数据格式无效，写入未确认`);
+      }
+
+      const actualFingerprint = computeFingerprint(readBack);
+      if (actualFingerprint !== expectedFingerprint) {
+        throw new Error(
+          `世界书「${name}」写后回读指纹校验不一致，写入可能已被拒绝或失败`,
+        );
+      }
+
+      ctx?.reloadWorldInfoEditor?.(name);
+      return { worldbook: readBack, fingerprint: actualFingerprint };
+    } finally {
+      this.endWorldbookWrite(name);
+    }
+  }
+
+  /**
+   * Creates a brand-new worldbook with case-insensitive deduplication against server names.
+   * After writing `/api/worldinfo/edit`, refreshes `updateWorldInfoList()` and verifies the
+   * exact expected name appeared (catches filename sanitization mismatches before card binding).
+   */
+  public async createUniqueWorldbook(
+    requestedBaseName: string,
+    initialData: RawWorldbookData = { entries: {} },
+  ): Promise<{ name: string; worldbook: RawWorldbookData; fingerprint: string }> {
+    const trimmed = requestedBaseName.trim() || 'Workbench_WB';
+    const existingNames = await this.listWorldbookNames({ refresh: true });
+    const lowerSet = new Set(existingNames.map((n) => n.toLowerCase()));
+
+    let candidate = trimmed;
+    let suffix = 2;
+    while (lowerSet.has(candidate.toLowerCase())) {
+      candidate = `${trimmed}_${suffix}`;
+      suffix++;
+    }
+
+    const clone = deepClone(initialData);
+    if (!clone.entries || typeof clone.entries !== 'object') {
+      clone.entries = {};
+    }
+    const expectedFingerprint = computeFingerprint(clone);
+
+    this.beginWorldbookWrite(candidate);
+    try {
+      const createResp = await this.fetchImpl('/api/worldinfo/edit', {
+        method: 'POST',
+        headers: this.buildJsonHeaders(),
+        body: JSON.stringify({ name: candidate, data: clone }),
+      });
+      if (!createResp.ok) {
+        throw new Error(`创建世界书「${candidate}」失败（HTTP ${createResp.status}）`);
+      }
+
+      const refreshedNames = await this.listWorldbookNames({ refresh: true });
+      if (!refreshedNames.includes(candidate)) {
+        throw new Error(
+          `新建世界书「${candidate}」未出现在宿主世界书列表中（名称可能被服务端文件名清洗修改），已中止绑定`,
+        );
+      }
+
+      // Read-back verification
+      const verifyResp = await this.fetchImpl('/api/worldinfo/get', {
+        method: 'POST',
+        headers: this.buildJsonHeaders(),
+        body: JSON.stringify({ name: candidate }),
+      });
+      if (!verifyResp.ok) {
+        throw new Error(`新建世界书「${candidate}」回读校验失败（HTTP ${verifyResp.status}）`);
+      }
+      const readBack = (await verifyResp.json()) as RawWorldbookData;
+      const actualFingerprint = computeFingerprint(readBack);
+      if (actualFingerprint !== expectedFingerprint) {
+        throw new Error(`新建世界书「${candidate}」回读指纹不匹配，已中止绑定`);
+      }
+
+      this.getContext()?.reloadWorldInfoEditor?.(candidate);
+      return { name: candidate, worldbook: readBack, fingerprint: actualFingerprint };
+    } finally {
+      this.endWorldbookWrite(candidate);
+    }
+  }
+
+  /**
+   * Creates a new character card via native `/api/characters/create` using default placeholder
+   * avatar, returns the exact server-generated `avatar` filename, and refreshes host list.
+   */
+  public async createCharacterCard(params: CreateCharacterCardParams): Promise<string> {
+    const chName = params.name.trim();
+    if (!chName) {
+      throw new Error('新建角色卡必须填写角色名称');
+    }
+
+    const response = await this.fetchImpl('/api/characters/create', {
+      method: 'POST',
+      headers: this.buildJsonHeaders(),
+      body: JSON.stringify({
+        ch_name: chName,
+        description: params.description ?? '',
+        first_mes: params.first_mes ?? '',
+        creator: params.creator ?? '',
+        creator_notes: params.creator_notes ?? '',
+        character_version: params.character_version ?? '',
+        alternate_greetings: params.alternate_greetings ?? [],
+        world: params.world ?? '',
+      }),
+    });
+
+    if (!response.ok) {
+      throw new Error(`新建角色卡失败（HTTP ${response.status}）`);
+    }
+
+    const actualAvatar = (await response.text()).trim();
+    if (!actualAvatar) {
+      throw new Error('服务端未返回新建角色卡的 avatar 文件名');
+    }
+
+    await this.getContext()?.getCharacters?.();
+    return actualAvatar;
+  }
+
+  /**
+   * Byte-for-byte duplicates an existing card PNG (preserving avatar image) via native
+   * `/api/characters/duplicate` and returns the server-generated `{ path }` avatar filename.
+   */
+  public async duplicateCharacterCard(sourceAvatar: string): Promise<DuplicateCardResult> {
+    const response = await this.fetchImpl('/api/characters/duplicate', {
+      method: 'POST',
+      headers: this.buildJsonHeaders(),
+      body: JSON.stringify({ avatar_url: sourceAvatar }),
+    });
+
+    if (response.status === 404) {
+      return { status: 'source_missing' };
+    }
+    if (!response.ok) {
+      throw new Error(`复制角色卡「${sourceAvatar}」失败（HTTP ${response.status}）`);
+    }
+
+    const data = (await response.json()) as { path?: unknown };
+    if (typeof data?.path !== 'string' || !data.path.trim()) {
+      throw new Error('复制角色卡成功但服务端未返回新文件 path');
+    }
+
+    await this.getContext()?.getCharacters?.();
+    return { status: 'ok', avatar: data.path.trim() };
+  }
+
+  /**
+   * Converts embedded `data.character_book` into SillyTavern World Info structure using
+   * host `convertCharacterBook` when available, with lossless fallback.
+   */
+  public convertEmbeddedCharacterBook(characterBook: Record<string, unknown>): RawWorldbookData {
+    const ctx = this.getContext();
+    if (typeof ctx?.convertCharacterBook === 'function') {
+      return ctx.convertCharacterBook(deepClone(characterBook));
+    }
+    return convertCharacterBookFallback(characterBook);
+  }
+
+  /**
+   * Checks whether SillyTavern has authorized card-scoped regex scripts for `avatar`.
+   */
+  public isCardRegexAuthorized(avatar: string): boolean {
+    const allowed = this.getContext()?.extensionSettings?.character_allowed_regex;
+    return Array.isArray(allowed) && allowed.includes(avatar);
+  }
+
+  /**
+   * Explicit user-initiated authorization of card-scoped regex scripts for `avatar`.
+   * NEVER call silently without a user button click.
+   */
+  public authorizeCardRegex(avatar: string): boolean {
+    const ctx = this.getContext();
+    if (!ctx?.extensionSettings || !avatar) {
+      return false;
+    }
+    if (!Array.isArray(ctx.extensionSettings.character_allowed_regex)) {
+      ctx.extensionSettings.character_allowed_regex = [];
+    }
+    if (!ctx.extensionSettings.character_allowed_regex.includes(avatar)) {
+      ctx.extensionSettings.character_allowed_regex.push(avatar);
+      ctx.saveSettingsDebounced?.();
+    }
+    return true;
+  }
+
+  /**
+   * Subscribes to SillyTavern host asset events while the workbench is mounted.
+   * Filters self-triggered edits/worldbook updates and removes all listeners on `dispose()`.
+   */
+  public subscribeHostAssetEvents(handlers: HostAssetEventHandlers): () => void {
+    const ctx = this.getContext();
+    const eventSource = ctx?.eventSource;
+    if (!eventSource || typeof eventSource.on !== 'function') {
+      return () => undefined;
+    }
+
+    const types = ctx.eventTypes ?? ctx.event_types ?? {};
+    const RENAMED = types.CHARACTER_RENAMED ?? 'character_renamed';
+    const DELETED = types.CHARACTER_DELETED ?? 'characterDeleted';
+    const EDITED = types.CHARACTER_EDITED ?? 'character_edited';
+    const WI_UPDATED = types.WORLDINFO_UPDATED ?? 'worldinfo_updated';
+
+    const onRenamed = (...args: unknown[]) => {
+      const oldAvatar = typeof args[0] === 'string' ? args[0] : '';
+      const newAvatar = typeof args[1] === 'string' ? args[1] : '';
+      if (oldAvatar && newAvatar && oldAvatar !== newAvatar) {
+        handlers.onCharacterRenamed?.(oldAvatar, newAvatar);
+      }
+    };
+
+    const onDeleted = (...args: unknown[]) => {
+      const payload = args[0] as { character?: { avatar?: string }; avatar?: string } | undefined;
+      const avatar = payload?.character?.avatar ?? payload?.avatar ?? '';
+      if (typeof avatar === 'string' && avatar) {
+        handlers.onCharacterDeleted?.(avatar);
+      }
+    };
+
+    const onEdited = (...args: unknown[]) => {
+      const payload = args[0] as
+        | { detail?: { character?: { avatar?: string } }; character?: { avatar?: string } }
+        | undefined;
+      const avatar = payload?.detail?.character?.avatar ?? payload?.character?.avatar ?? '';
+      if (typeof avatar === 'string' && avatar && !this.isSelfCardWrite(avatar)) {
+        handlers.onCharacterEditedExternal?.(avatar);
+      }
+    };
+
+    const onWorldbookUpdated = (...args: unknown[]) => {
+      const name = typeof args[0] === 'string' ? args[0] : '';
+      if (name && !this.isSelfWorldbookWrite(name)) {
+        handlers.onWorldbookUpdatedExternal?.(name);
+      }
+    };
+
+    eventSource.on(RENAMED, onRenamed);
+    eventSource.on(DELETED, onDeleted);
+    eventSource.on(EDITED, onEdited);
+    eventSource.on(WI_UPDATED, onWorldbookUpdated);
+
+    return () => {
+      const remove = eventSource.removeListener?.bind(eventSource) ?? eventSource.off?.bind(eventSource);
+      if (!remove) return;
+      remove(RENAMED, onRenamed);
+      remove(DELETED, onDeleted);
+      remove(EDITED, onEdited);
+      remove(WI_UPDATED, onWorldbookUpdated);
+    };
+  }
+}
+
+export const defaultHostAssetBridge = new HostAssetBridge();

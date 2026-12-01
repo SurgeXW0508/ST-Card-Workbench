@@ -1,11 +1,25 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
-import type { WorkbenchRightTab, WorkbenchTab } from '@/types';
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import type {
+  AssetSubTab,
+  ConfigSubTab,
+  WorkbenchRightTab,
+  WorkbenchTab,
+} from '@/types';
 import type { WorkbenchStore } from '@/state/workbenchStore';
+import CardPickerModal from './components/CardPickerModal.vue';
 import ChatPane from './components/ChatPane.vue';
 import PresetLensPane from './components/PresetLensPane.vue';
 import PromptPacksPane from './components/PromptPacksPane.vue';
 import ScratchpadPane from './components/ScratchpadPane.vue';
+
+// Lazy-loaded heavy Phase 2 panes (pay at point of use, deterministic [name].chunk.js)
+const AssetsWorkspacePane = defineAsyncComponent(
+  () => import('./components/AssetsWorkspacePane.vue'),
+);
+const StagingDiffPane = defineAsyncComponent(
+  () => import('./components/StagingDiffPane.vue'),
+);
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -17,10 +31,54 @@ const emit = defineEmits<{
 
 const isMobileViewport = ref(false);
 const activeSingleTab = ref<WorkbenchTab>('chat');
-const activeRightTab = ref<WorkbenchRightTab>('packs');
+const activeRightTab = ref<WorkbenchRightTab>('assets');
+const activeConfigSubTab = ref<ConfigSubTab>('packs');
+const showCardPicker = ref(false);
+const pendingGuardedAction = ref<(() => void | Promise<void>) | null>(null);
+
 const chatPaneRef = ref<InstanceType<typeof ChatPane> | null>(null);
+const assetsPaneRef = ref<{ selectSubTab?: (tab: AssetSubTab) => void } | null>(null);
 
 let mediaQueryList: MediaQueryList | null = null;
+
+function guardUnsavedAction(action: () => void | Promise<void>): void {
+  if (props.store.hasUnsavedAssetDrafts.value) {
+    pendingGuardedAction.value = action;
+    return;
+  }
+  void action();
+}
+
+async function confirmPendingGuardedAction(): Promise<void> {
+  const fn = pendingGuardedAction.value;
+  pendingGuardedAction.value = null;
+  props.store.setHasUnsavedAssetDrafts(false);
+  if (fn) {
+    await fn();
+  }
+}
+
+function cancelPendingGuardedAction(): void {
+  pendingGuardedAction.value = null;
+}
+
+function handleRequestClose(): void {
+  guardUnsavedAction(() => {
+    emit('close');
+  });
+}
+
+function handleRequestRefresh(): void {
+  guardUnsavedAction(async () => {
+    await props.store.refreshLatestState();
+  });
+}
+
+function handleOpenCardPicker(): void {
+  guardUnsavedAction(() => {
+    showCardPicker.value = true;
+  });
+}
 
 function handleViewportChange(ev?: MediaQueryListEvent): void {
   isMobileViewport.value = ev ? ev.matches : Boolean(mediaQueryList?.matches);
@@ -28,6 +86,14 @@ function handleViewportChange(ev?: MediaQueryListEvent): void {
 
 function handleKeydown(ev: KeyboardEvent): void {
   if (ev.key !== 'Escape') return;
+  if (showCardPicker.value) {
+    showCardPicker.value = false;
+    return;
+  }
+  if (pendingGuardedAction.value) {
+    pendingGuardedAction.value = null;
+    return;
+  }
   const target = ev.target;
   if (
     target instanceof HTMLInputElement ||
@@ -36,7 +102,7 @@ function handleKeydown(ev: KeyboardEvent): void {
   ) {
     return;
   }
-  emit('close');
+  handleRequestClose();
 }
 
 onMounted(() => {
@@ -72,7 +138,10 @@ function toggleDesktopLayout(): void {
   props.store.setLayoutMode(next);
 }
 
-function openTab(tab: WorkbenchTab): void {
+function openTab(tab: WorkbenchTab, configSub?: ConfigSubTab): void {
+  if (configSub) {
+    activeConfigSubTab.value = configSub;
+  }
   if (isDualPane.value) {
     if (tab !== 'chat') {
       activeRightTab.value = tab;
@@ -80,6 +149,12 @@ function openTab(tab: WorkbenchTab): void {
   } else {
     activeSingleTab.value = tab;
   }
+}
+
+async function openAssetsSubTab(subTab: AssetSubTab): Promise<void> {
+  openTab('assets');
+  await nextTick();
+  assetsPaneRef.value?.selectSubTab?.(subTab);
 }
 
 function handleInsertToChat(text: string): void {
@@ -109,6 +184,13 @@ const saveStatusLabel = computed(() => {
       return '';
   }
 });
+
+const boundCardLabel = computed(() => {
+  const b = props.store.activeThread.value.boundCard;
+  if (!b?.avatar) return '未绑卡 · 自由脑暴';
+  if (b.missing) return `⚠️ 卡缺失：${b.displayName}`;
+  return `🃏 ${b.displayName}`;
+});
 </script>
 
 <template>
@@ -127,6 +209,29 @@ const saveStatusLabel = computed(() => {
             <i class="fa-solid fa-compass-drafting" />
           </span>
           <span class="st-cw-brand-title">写卡工作台</span>
+
+          <button
+            v-if="!store.isLoading.value && !store.isCoreReadOnly.value"
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-card-pill"
+            :class="{
+              'st-cw-card-pill--bound': Boolean(store.boundAsset.value),
+              'st-cw-btn--danger': Boolean(store.activeThread.value.boundCard?.missing),
+            }"
+            :title="store.activeThread.value.boundCard?.avatar || '点击绑定已有角色卡或新建角色卡'"
+            @click="handleOpenCardPicker"
+          >
+            {{ boundCardLabel }}
+          </button>
+
+          <span
+            v-if="store.boundAsset.value?.externalModified"
+            class="st-cw-badge st-cw-badge--warn"
+            :title="store.boundAsset.value.externalModifiedReason"
+          >
+            外部已修改，建议刷新
+          </span>
+
           <span
             v-if="saveStatusLabel"
             class="st-cw-badge"
@@ -142,6 +247,17 @@ const saveStatusLabel = computed(() => {
 
         <div class="st-cw-header-actions">
           <button
+            v-if="!store.isLoading.value && !store.isCoreReadOnly.value"
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :disabled="store.isWritingAsset.value || store.assetLoading.value"
+            title="从服务端刷新最新绑定卡、主世界书与会话状态"
+            @click="handleRequestRefresh"
+          >
+            🔄 刷新
+          </button>
+
+          <button
             v-if="!isMobileViewport"
             type="button"
             class="st-cw-btn st-cw-btn--sm"
@@ -155,17 +271,40 @@ const saveStatusLabel = computed(() => {
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
             title="关闭写卡工作台并释放运行时资源"
-            @click="emit('close')"
+            @click="handleRequestClose"
           >
             ✕ 关闭
           </button>
         </div>
       </header>
 
+      <!-- Unsaved Asset Drafts Guard Banner (§2.2 item 5) -->
+      <div v-if="pendingGuardedAction" style="padding: 8px 12px 0;">
+        <div class="st-cw-banner st-cw-banner--warn">
+          <span>资产编辑器存在未保存修改，继续操作将丢弃这些未落盘草稿。是否确认继续？</span>
+          <div class="st-cw-toolbar-row">
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+              @click="confirmPendingGuardedAction"
+            >
+              丢弃并继续
+            </button>
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              @click="cancelPendingGuardedAction"
+            >
+              返回编辑
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- Loading State -->
       <div v-if="store.isLoading.value" class="st-cw-empty-state">
         <h3>正在载入写卡工作台…</h3>
-        <p>正在读取提示词积木、预设滤镜配置与历史对话。</p>
+        <p>正在读取提示词积木、预设滤镜配置、历史对话与绑定角色卡。</p>
       </div>
 
       <!-- Core Read Error State (Read-Only Protection: zero overwrite, zero auto-save) -->
@@ -215,9 +354,12 @@ const saveStatusLabel = computed(() => {
             <ChatPane
               ref="chatPaneRef"
               :store="store"
-              @open-preset-tab="openTab('preset')"
-              @open-packs-tab="openTab('packs')"
-              @open-scratchpad-tab="openTab('scratchpad')"
+              :guard-unsaved="guardUnsavedAction"
+              @open-preset-tab="openTab('config', 'preset')"
+              @open-packs-tab="openTab('config', 'packs')"
+              @open-scratchpad-tab="openTab('config', 'scratchpad')"
+              @open-diff-tab="openTab('diff')"
+              @open-assets-tab="openTab('assets')"
             />
           </div>
 
@@ -226,37 +368,86 @@ const saveStatusLabel = computed(() => {
               <button
                 type="button"
                 class="st-cw-tab"
-                :class="{ 'st-cw-tab--active': activeRightTab === 'packs' }"
-                @click="activeRightTab = 'packs'"
+                :class="{ 'st-cw-tab--active': activeRightTab === 'assets' }"
+                @click="activeRightTab = 'assets'"
               >
-                🧱 积木 ({{ store.enabledPacks.value.length }})
+                🗂️ 资产
               </button>
               <button
                 type="button"
                 class="st-cw-tab"
-                :class="{ 'st-cw-tab--active': activeRightTab === 'preset' }"
-                @click="activeRightTab = 'preset'"
+                :class="{ 'st-cw-tab--active': activeRightTab === 'diff' }"
+                @click="activeRightTab = 'diff'"
               >
-                🎛️ 预设滤镜 ({{ store.retainedPresetEntryCount.value }})
+                ⚖️ Diff
+                <span
+                  v-if="store.pendingDiffCount.value > 0"
+                  class="st-cw-badge st-cw-badge--success"
+                >
+                  {{ store.pendingDiffCount.value }}
+                </span>
               </button>
               <button
                 type="button"
                 class="st-cw-tab"
-                :class="{ 'st-cw-tab--active': activeRightTab === 'scratchpad' }"
-                @click="activeRightTab = 'scratchpad'"
+                :class="{ 'st-cw-tab--active': activeRightTab === 'config' }"
+                @click="activeRightTab = 'config'"
               >
-                📋 草稿 ({{ store.config.scratchpad.length }})
+                ⚙️ 配置
               </button>
             </nav>
 
             <div class="st-cw-pane st-cw-pane--single">
-              <PromptPacksPane v-if="activeRightTab === 'packs'" :store="store" />
-              <PresetLensPane v-else-if="activeRightTab === 'preset'" :store="store" />
-              <ScratchpadPane
-                v-else
+              <AssetsWorkspacePane
+                v-if="activeRightTab === 'assets'"
+                ref="assetsPaneRef"
                 :store="store"
-                @insert-to-chat="handleInsertToChat"
+                @open-card-picker="handleOpenCardPicker"
               />
+              <StagingDiffPane
+                v-else-if="activeRightTab === 'diff'"
+                :store="store"
+                @open-card-picker="handleOpenCardPicker"
+                @open-snapshots="openAssetsSubTab('snapshots')"
+              />
+              <div v-else class="st-cw-panel">
+                <nav class="st-cw-subtabs" aria-label="配置子面板">
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'packs' }"
+                    @click="activeConfigSubTab = 'packs'"
+                  >
+                    🧱 积木 ({{ store.enabledPacks.value.length }})
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'preset' }"
+                    @click="activeConfigSubTab = 'preset'"
+                  >
+                    🎛️ 预设滤镜 ({{ store.retainedPresetEntryCount.value }})
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'scratchpad' }"
+                    @click="activeConfigSubTab = 'scratchpad'"
+                  >
+                    📋 草稿 ({{ store.config.scratchpad.length }})
+                  </button>
+                </nav>
+                <div class="st-cw-pane st-cw-pane--single">
+                  <PromptPacksPane v-if="activeConfigSubTab === 'packs'" :store="store" />
+                  <PresetLensPane v-else-if="activeConfigSubTab === 'preset'" :store="store" />
+                  <ScratchpadPane
+                    v-else
+                    :store="store"
+                    @insert-to-chat="handleInsertToChat"
+                    @open-assets-tab="openTab('assets')"
+                  />
+                </div>
+              </div>
             </div>
           </div>
         </main>
@@ -275,26 +466,32 @@ const saveStatusLabel = computed(() => {
             <button
               type="button"
               class="st-cw-tab"
-              :class="{ 'st-cw-tab--active': activeSingleTab === 'packs' }"
-              @click="activeSingleTab = 'packs'"
+              :class="{ 'st-cw-tab--active': activeSingleTab === 'assets' }"
+              @click="activeSingleTab = 'assets'"
             >
-              🧱 积木
+              🗂️ 资产
             </button>
             <button
               type="button"
               class="st-cw-tab"
-              :class="{ 'st-cw-tab--active': activeSingleTab === 'preset' }"
-              @click="activeSingleTab = 'preset'"
+              :class="{ 'st-cw-tab--active': activeSingleTab === 'diff' }"
+              @click="activeSingleTab = 'diff'"
             >
-              🎛️ 预设滤镜
+              ⚖️ Diff
+              <span
+                v-if="store.pendingDiffCount.value > 0"
+                class="st-cw-badge st-cw-badge--success"
+              >
+                {{ store.pendingDiffCount.value }}
+              </span>
             </button>
             <button
               type="button"
               class="st-cw-tab"
-              :class="{ 'st-cw-tab--active': activeSingleTab === 'scratchpad' }"
-              @click="activeSingleTab = 'scratchpad'"
+              :class="{ 'st-cw-tab--active': activeSingleTab === 'config' }"
+              @click="activeSingleTab = 'config'"
             >
-              📋 草稿
+              ⚙️ 配置
             </button>
           </nav>
 
@@ -304,21 +501,75 @@ const saveStatusLabel = computed(() => {
                 v-if="activeSingleTab === 'chat'"
                 ref="chatPaneRef"
                 :store="store"
-                @open-preset-tab="openTab('preset')"
-                @open-packs-tab="openTab('packs')"
-                @open-scratchpad-tab="openTab('scratchpad')"
+                :guard-unsaved="guardUnsavedAction"
+                @open-preset-tab="openTab('config', 'preset')"
+                @open-packs-tab="openTab('config', 'packs')"
+                @open-scratchpad-tab="openTab('config', 'scratchpad')"
+                @open-diff-tab="openTab('diff')"
+                @open-assets-tab="openTab('assets')"
               />
-              <PromptPacksPane v-else-if="activeSingleTab === 'packs'" :store="store" />
-              <PresetLensPane v-else-if="activeSingleTab === 'preset'" :store="store" />
-              <ScratchpadPane
-                v-else
+              <AssetsWorkspacePane
+                v-else-if="activeSingleTab === 'assets'"
+                ref="assetsPaneRef"
                 :store="store"
-                @insert-to-chat="handleInsertToChat"
+                @open-card-picker="handleOpenCardPicker"
               />
+              <StagingDiffPane
+                v-else-if="activeSingleTab === 'diff'"
+                :store="store"
+                @open-card-picker="handleOpenCardPicker"
+                @open-snapshots="openAssetsSubTab('snapshots')"
+              />
+              <div v-else class="st-cw-panel">
+                <nav class="st-cw-subtabs" aria-label="配置子面板">
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'packs' }"
+                    @click="activeConfigSubTab = 'packs'"
+                  >
+                    🧱 积木
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'preset' }"
+                    @click="activeConfigSubTab = 'preset'"
+                  >
+                    🎛️ 预设滤镜
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'scratchpad' }"
+                    @click="activeConfigSubTab = 'scratchpad'"
+                  >
+                    📋 草稿
+                  </button>
+                </nav>
+                <div class="st-cw-pane st-cw-pane--single">
+                  <PromptPacksPane v-if="activeConfigSubTab === 'packs'" :store="store" />
+                  <PresetLensPane v-else-if="activeConfigSubTab === 'preset'" :store="store" />
+                  <ScratchpadPane
+                    v-else
+                    :store="store"
+                    @insert-to-chat="handleInsertToChat"
+                    @open-assets-tab="openTab('assets')"
+                  />
+                </div>
+              </div>
             </div>
           </main>
         </template>
       </template>
+
+      <!-- Card Binding / Switch / Create Modal -->
+      <CardPickerModal
+        v-if="showCardPicker"
+        :store="store"
+        @close="showCardPicker = false"
+        @bound="openTab('assets')"
+      />
     </div>
   </div>
 </template>

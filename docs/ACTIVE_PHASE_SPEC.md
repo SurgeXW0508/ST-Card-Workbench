@@ -1,62 +1,41 @@
-# Active Phase Specification — Phase 2 合入前最终收口契约（减法封版）
+# Active Phase Specification — Phase 2 终局封口补丁（总互斥锁 + 回读不确定转冲突）
 
-> **交接定位**：本文档是 `feat/phase2-card-assets-and-diff` 合入 `main` 前的最终收口契约（基于 `f4b15d8`）。遵循 [AGENTS.md](../AGENTS.md) §3 个人工具尺度：**本轮严禁引入新状态机、严禁顺手做大范围文件拆分搬家重构**；统一采用「删掉激进冗余逻辑 + 补齐入口硬互斥 + 定点修正判据」的百行级减法方案封版。
+> **交接定位**：本文档是 `feat/phase2-card-assets-and-diff`（基于 `4cffb99`）合入 `main` 前的最后一项轻量封口契约。**严格控制在几十行以内收口，禁止新增状态枚举、禁止新增对账状态机、禁止大范围重构。**
 >
-> **活文档收口规则**：验证全绿并获准合入 `main` 时，将最终基线同步至 [docs/ARCHITECTURE.md](ARCHITECTURE.md)，并在合入时移除本文件。
+> **活文档收口规则**：验证全绿并获准合入 `main` 时，同步 [docs/ARCHITECTURE.md](ARCHITECTURE.md) 并在合入时移除本文件。
 
 ---
 
-## 1. 收口范围与实施红线
+## 1. 修复范围（仅此三项，一次性封口）
 
-### 1.1 本轮收口项（In Scope）
-1. **服务端权威世界书名单与 UTF-8 字节级重名后缀安全（P1-1 + P2-3）**：消除宿主 `updateWorldInfoList` 非 2xx 静默沿用旧缓存导致的同名书覆盖，以及 240 字节中文书名重名时的死循环。
-2. **统一宿主写动作门禁、新建卡首行绑会话与关窗结算闭环（P1-2 + P1-3）**：消除新建角色卡中途切会话绑错目标、只写世界书后读卡失败吞掉已应用状态，以及写入中途关窗漏存会话结算。
-3. **快照减法收口：移除盲目扫盘删孤儿、复用单队列与保护唯一内嵌书（P1-4① + P1-4②）**：消除备份恢复与手动快照互删文件，以及快照记录缺失主世界书名时回滚误删 `data.character_book`。
-4. **重生成期间硬互斥 + 全量 Diff 快照还原，以及斜杠正则感知的关键词分词（P2-1 + P2-2）**：消除多跳重生成交叉删改 Diff 的残留与手动编辑关键词拆坏 `/fox{1,2}/`。
-
-### 1.2 实施克制红线（Strict Restraints）
-- **只做减法与单点收口**：不新增后台覆盖层、不新增跨页同步协议、不在本轮拆分重组 `workbenchStore.ts`（结构拆分留待合入 `main` 后的下一阶段干净起点执行）。
-- **保持薄启动壳与双门禁**：`dist/index.js <= 15 KB`、无哈希 chunk、零独立 CSS、隐私扫描 0 findings 不变。
+1. **三类重异步动作全程两两硬互斥（P1-1 + P2-1）**：废除早期“写卡期间允许继续生成”的无益并发假设，将「对话生成/重生成」「宿主资产写动作（含写后会话落盘结算全程）」「存储模式切换/迁移」收口为同一把互斥门禁，彻底消灭交叉点击竞态。
+2. **写请求已发出但回读校验失败时复用现成 `conflict` 拦截盲目重试（P1-2）**：不引入“写入待确认”新状态机；当写请求本身未报错但紧随其后的写后回读（如 `503`）失败时，将涉及的待审项转为现成的 `conflict` 状态并提示先刷新核对，防止用户盲点重试导致 `worldbook_add` 等非幂等新增重复写入。
 
 ---
 
-## 2. 收敛方向与核心不变量
+## 2. 核心不变量
 
-### 2.1 服务端权威世界书名单与有界 UTF-8 去重（单一方向）
-- **已核实宿主事实**：SillyTavern `updateWorldInfoList()` 在 `/api/settings/get` 返回非 2xx 时不抛错、静默保留内存旧 `world_names`。依赖该缓存查重会在刷新失败时漏检同名世界书并直接覆盖磁盘原文件。
-- **核心不变量**：
-  1. **刷新强制直读服务端并验 HTTP 状态**：当 `listWorldbookNames({ refresh: true })`（含新建世界书查重、写后确认、新鲜读取主世界书存在性判定）执行时，必须直接请求 `POST /api/settings/get` 并检查 `response.ok`——非 2xx 或响应缺少有效 `world_names` 数组时**直接抛错中止**，绝不回退读取宿主内存 `getWorldInfoNames()` 旧缓存（仅在请求成功后可顺带调用 `ctx.updateWorldInfoList()` 同步酒馆原生下拉框 UI）。
-  2. **按 UTF-8 字节预算截断基名 + 有界循环兜底**：`createUniqueWorldbook` 在追加 `_2, _3...` 去重后缀时，必须按 **UTF-8 字节上限减去后缀字节长度**（`MAX_WORLDBOOK_NAME_UTF8_BYTES - utf8Bytes(suffixTag)`）截断基名后再做安全清洗（禁止用按 UTF-16 码元计数的 `.slice(0, 180)` 截断后去和 240 字节上限比较）；同时设置明确的最大尝试次数上限（如 `1000` 次，超限抛错），保证任何输入下绝不发生死循环。
+### 2.1 全程互斥门禁（覆盖至会话结算完毕）
+1. **忙碌态覆盖完整结算周期**：Store 的 `isWritingAsset` 忙碌标志不仅覆盖底层 `AssetWriteTransaction` 执行期，**必须从 Store 动作入口同步置位，一直保持到写后 `originThread` 状态更新入队（`persistOriginThread`）或存储切换重载全部完成为止**（即与 `trackAssetWrite` / `activeWriteSettlements` 同生命周期），消除“`writeTx` 刚结束、`originThread` 尚未改完 `applied` 的微任务空隙内 `isWritingAsset` 提前变回 `false`”的窗口。
+2. **存储切换纳入同一互斥锁**：`switchStorageMode`（含目标库校验、可选数据迁移、旧队列关闭与新库加载全程）纳入同一 `trackAssetWrite` 忙碌门禁；执行期间禁止新建角色卡、绑卡、写资产、发消息或再次切换存储。
+3. **生成与写资产双向硬拦截**：
+   - 在 `checkPreSendGuards()`（统一门控 `sendUserMessage`、`regenerateAssistantMessage`、`triggerOrganizeIntoPatch`）中显式拦截 `isWritingAsset.value === true`（界面同步禁用发送/重生成/整理提案按钮）；
+   - 在所有宿主资产写动作入口（`applySelectedStagingDiff`、`applyManualAssetOps`、`bindOrCreatePrimaryWorldbook`、`createNewCardAndBindCurrentThread`、`rollbackToSnapshot`、`saveAsNewCardCopy`、`importFullBackupJson`）中同步拦截 `isGenerating.value === true`。
 
-### 2.2 统一宿主写门禁、首行锁定原会话与关窗结算闭环（单一方向）
-- **核心不变量**：
-  1. **新建角色卡纳入同一写互斥与首行会话锁定**：`createNewCardAndBindCurrentThread` 必须在入口首个 `await` 之前同步锁定 `originThread`、`originStorage` 与 `originQueue`，并纳入与改卡/换绑/回滚相同的单一宿主写互斥状态（`isWritingAsset` 为真，期间阻断切会话、新建/删除会话、换绑与存储切换）；网络创建完成后，绑定信息与标题更新严格写回 `originThread` 并持久化至 `originStorage`，仅当当前视图仍停留在 `originThread` 时才刷新 `boundAsset` 视图，彻底杜绝绑到中途切过去的会话 B。
-  2. **只要世界书已验真落盘就保留其已应用状态**：在 `AssetWriteTransaction.executeOps` 中，一旦 `worldbookWritten === true`（`saveWorldbookVerified` 已完成写后指纹验真），后续无论是在写角色卡阶段失败，还是在写后 `readFreshBoundAsset` 回读角色卡时抛错或返回非 `ok`（哪怕本次 `applied.cardChanged === false` 仅修改了世界书），都必须返回 `partial_failure`（或携带 `appliedIds: applied.worldbookOpIds` 的等价结果），让已落盘的世界书 Diff 项准确标记为 `applied`，绝不留在 `pending` 诱发重试重复新增条目。
-  3. **关窗等待在途写动作完成会话入队后再排空关闭**：Store 级所有会改写宿主资产并回写会话状态的动作（Diff 应用、手动保存、新建卡绑会话、换绑世界书、回滚、另存副本、备份合并恢复）统一登记当前在途结算 Promise；`dispose()` 在停止生成后、`persistenceQueue.flushAll()` 与 `close()` 之前，必须先 `await` 该在途写动作完成（含其写后将 `originThread` 变更压入 `persistenceQueue` 的收尾步骤，该落盘入队不得因 `disposed === true` 被提前跳过，仅跳过视图刷新），确保写卡中途关窗不丢会话结算。
-
-### 2.3 快照减法收口與唯一内嵌世界书保护（单一方向）
-- **核心不变量**：
-  1. **删除日常写快照的盲目全盘孤儿清理（做减法）**：从 `SnapshotRepository.createSnapshot` 中**直接移除**遍历 `listTrackedFiles()` 删除“不在本次内存 `keptIdSet` 内的同卡文件”的逻辑，仅精确删除本次超出滚动上限（`> 12`）而被淘汰的 `evictedRolling` 已知快照文件；同时让当前活动存储上的备份合并恢复（`importFullBackupJson`）走同一宿主写门禁并复用 Store 现有的同一个 `SnapshotRepository` 实例，从根源消除跨队列误删刚恢复或并发写入快照的可能。
-  2. **按“实际存在独立世界书数据”判定是否保留 `data.character_book`**：在 `buildRollbackMergePayload`（及回滚/另存副本调用方）中，区分“卡扩展字段里写了世界书名字”与“目标状态实际拥有独立世界书数据”（回滚时为 `snapshotDoc.worldbook !== null`，另存副本时为已实际创建出独立主世界书）：
-     - 凡目标状态**无实际独立世界书数据**（例如快照记录了缺失的 `primaryWorldbookName`，故 `snapshotDoc.worldbook === null` 且快照卡内保留了唯一一份 `data.character_book`），回滚与另存副本都必须完整保留/恢复 `snapshotCard.data.character_book`，**严禁仅因 `extensions.world` 字符串非空就把卡内唯一的 `character_book` 置为 unset 删除**。
-
-### 2.4 重生成硬互斥全量还原与正则关键词安全分词（单一方向）
-- **核心不变量**：
-  1. **生成期间锁住会话 Diff/模式变更 + 全量 `originalStagingDiff` 快照还原（做减法）**：
-     - 当 `isGenerating` 为真时，Store 与 UI 直接禁止修改当前生成会话的 `stagingDiff`（增删、勾选、清空、微调、重设基线）以及切换「讨论/改卡」模式（生成结束后再改）。
-     - 将 `GenerationRunner` 重生成覆盖层中按 `originalStagingLength` 数组长度截断的做法，直接替换为缓存重生成启动前的**完整 `originalStagingDiff` 深拷贝数组**：运行期间旁路持久化克隆与中止/报错还原时，均直接用该完整快照整组还原 `stagingDiff`，不再做易错的长度算术。
-  2. **跳过斜杠正则内部逗号的关键词分词**：将手动世界书编辑器的关键词拆分函数改为识别 `/pattern/flags` 斜杠正则字面量（处理反斜杠转义 `\/`，并用宿主同款规则校验闭合后的 `/pattern/flags` 是否为合法正则）：位于合法斜杠正则字面量内部的 `,` / `，` 不作分隔符，仅在正则外部的逗号处切分（若以 `/` 开头但并非合法闭合正则，则按普通逗号切分），使在 `/fox{1,2}/` 后追加普通词时原正则毫发无损。
+### 2.2 写后回读不确定态复用 `conflict` 防重插（零新状态）
+1. **区分“写前/写中失败”与“写后回读未确认”**：
+   - 在 `saveWorldbookVerified` 中，若保存调用（`saveWorldInfo` 或 `/api/worldinfo/edit`）已正常返回，而在随后的 `/api/worldinfo/get` 回读校验阶段发生 HTTP 错误（如 `503`）、无效响应或校验异常，抛出带明确“写后回读未确认”标记的错误（同样适用于角色卡 `merge-attributes` 返回 `200` 后紧接着 `readFreshBoundAsset` 回读请求本身报错的场景）。
+2. **转为现成 `conflict` 阻断盲目二次新增**：
+   - 在 `executeOps` 捕获上述“写已发出、回读未确认”错误时，不将其当作普通未发出写入的 `error` 留作勾选 `pending` 态，而是将本次已发出写入但未能回读确认的操作项返回为**现成的 `conflict` 结果**（冲突原因明确提示：“写入请求已发出但回读确认失败，修改可能已在磁盘生效；请先点击顶栏「刷新」核对最新内容，避免重复新增”）。
+   - Store 收到后按既有 `conflict` 分支持久化到 `originThread.stagingDiff`，无需新增任何状态枚举或后台自动对账逻辑，用户点一次顶栏「刷新」即可看清是否已落盘。
 
 ---
 
 ## 3. 验证与收口清单
 
 1. **`npm run verify` 全绿**：`vue-tsc`、全部测试、`vite build`、`check:bundle` 与 `check:privacy`（0 findings）全部通过。
-2. **新增合成回归测试**（纯合成数据，禁止真实卡、预设、路径或凭据）：
-   - **P1-1 & P2-3**：模拟 `/api/settings/get` 返回 HTTP `500`（即使宿主 `getWorldInfoNames()` 缓存非空），`createUniqueWorldbook` 立即抛错且零 `/api/worldinfo/edit` 请求；传入 80 个汉字（240 UTF-8 字节）且同名已存在的世界书名，能正常按字节截断生成 `_2` 后缀并成功返回，不死循环。
-   - **P1-2**：在会话 A 发起 `createNewCardAndBindCurrentThread`，网络请求未返回前尝试切会话被拦截，且即便模拟强制切换当前视图到会话 B，返回后新卡也只绑定在会话 A、会话 B 原绑定纹丝不动。
-   - **P1-3**：① 仅勾选世界书 Diff 应用，`saveWorldbookVerified` 成功后模拟写后回读角色卡抛错，结果仍将世界书 Diff 标为 `applied` 并持久化；② 在 `applySelectedStagingDiff` 写盘期间调用 `dispose()` 关闭工作台，关闭完成后存储中的原会话已将成功项持久化为 `applied`。
-   - **P1-4**：① 备份恢复（含快照）与手动拍快照交替/紧接执行，恢复出的历史快照文件零丢失；② 快照含非空 `primaryWorldbookName: "Missing_WB"`、`worldbook: null` 且 `card.data.character_book` 非空，执行回滚后回读卡片的 `data.character_book` 完整保留未被 unset。
-   - **P2-1 & P2-2**：① 重生成期间禁止 `removeDiffItem` / `setAuthoringMode`，且多跳重生成第 1 跳产生临时提案、第 2 跳失败后内存与磁盘 `stagingDiff` 均精确等于重生成前快照；② 关键词框将 `"/fox{1,2}/i, wolf"` 解析为 `["/fox{1,2}/i", "wolf"]`。
-3. **架构台账同步与推送**：
-   - 简要同步 [docs/ARCHITECTURE.md](ARCHITECTURE.md) 对应描述（移除“每次写快照扫盘删孤儿”的过期表述，补充服务端权威世界书名单校验），验证通过后提交并推送至 `origin/feat/phase2-card-assets-and-diff`；未经用户显式授权不得合入 `main`。
+2. **合成回归测试（3 例）**：
+   - **P1-1**：`applySelectedStagingDiff` 执行及会话结算尚未全部完成期间，调用 `regenerateAssistantMessage` 与 `sendUserMessage` 均被同步拦截，已应用的提案绝不退回 `pending`。
+   - **P1-2**：勾选 `worldbook_add` 应用，模拟保存成功但紧随其后的 `/api/worldinfo/get` 返回一次 `503`：该提案转为 `conflict`（含刷新核对提示），再次直接点「应用已勾选」不会重复插入第二条。
+   - **P2-1**：`switchStorageMode` 正在校验/迁移目标存储期间，调用 `createNewCardAndBindCurrentThread` 被同步拦截，不发生无归属建卡。
+3. **提交与推送**：简要同步 [docs/ARCHITECTURE.md](ARCHITECTURE.md) 中“生成与宿主资产写/存储切换双向互斥”的表述，验证通过后自动提交并推送至 `origin/feat/phase2-card-assets-and-diff`；未经用户显式授权不得合入 `main`。

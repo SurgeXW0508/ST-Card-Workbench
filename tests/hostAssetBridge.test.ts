@@ -147,6 +147,7 @@ function createSyntheticHostHarness() {
   let worldNamesCache = Array.from(diskWorldbooks.keys());
   let silentSaveWorldInfoFailure = false;
   let sanitizeWorldNameOnCreate: ((name: string) => string) | null = null;
+  let settingsGetOverride: (() => Response) | null = null;
 
   function deepMergeAttributes(target: Record<string, unknown>, patch: Record<string, unknown>): void {
     for (const [key, val] of Object.entries(patch)) {
@@ -226,6 +227,15 @@ function createSyntheticHostHarness() {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const body = init?.body ? JSON.parse(String(init.body)) : {};
+
+    if (url === '/api/settings/get') {
+      if (settingsGetOverride) {
+        return settingsGetOverride();
+      }
+      return new Response(JSON.stringify({ world_names: Array.from(diskWorldbooks.keys()) }), {
+        status: 200,
+      });
+    }
 
     if (url === '/api/characters/get') {
       const card = diskCards.get(body.avatar_url);
@@ -311,6 +321,9 @@ function createSyntheticHostHarness() {
     },
     setSanitizeWorldNameOnCreate: (fn: ((name: string) => string) | null) => {
       sanitizeWorldNameOnCreate = fn;
+    },
+    setSettingsGetOverride: (fn: (() => Response) | null) => {
+      settingsGetOverride = fn;
     },
   };
 }
@@ -650,5 +663,55 @@ describe('HostAssetBridge — native lossless SillyTavern asset IO', () => {
     for (const set of h.listeners.values()) {
       expect(set.size).toBe(0);
     }
+  });
+
+  it('P1-1 & P2-3: aborts createUniqueWorldbook on HTTP 500 /api/settings/get without stale cache fallback, and truncates 240-byte CJK names by UTF-8 byte budget without infinite loop', async () => {
+    const h = createSyntheticHostHarness();
+    const { getUtf8ByteLength, MAX_WORLDBOOK_NAME_UTF8_BYTES } = await import('@/domain/worldbookDefaults');
+
+    // Confirm host memory cache is non-empty (stale cache trap!)
+    expect(h.context.getWorldInfoNames!()).toContain('Alice_WB');
+
+    // P1-1: /api/settings/get returns HTTP 500 -> MUST throw immediately with ZERO /api/worldinfo/edit calls
+    h.setSettingsGetOverride(() => new Response('Internal server error', { status: 500 }));
+    h.fetchImpl.mockClear();
+
+    await expect(h.bridge.listWorldbookNames({ refresh: true })).rejects.toThrow(/HTTP 500/);
+    await expect(
+      h.bridge.createUniqueWorldbook('Alice_WB', { entries: {} }),
+    ).rejects.toThrow(/HTTP 500/);
+
+    const editCallsOn500 = h.fetchImpl.mock.calls.filter(
+      ([url]) => String(url) === '/api/worldinfo/edit',
+    );
+    expect(editCallsOn500).toHaveLength(0);
+    expect(h.diskWorldbooks.get('Alice_WB')!.entries['0'].content).toBe('Ancient stone castle.');
+
+    // Also reject HTTP 200 payload missing valid `world_names` array
+    h.setSettingsGetOverride(() => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await expect(
+      h.bridge.createUniqueWorldbook('Alice_WB', { entries: {} }),
+    ).rejects.toThrow(/缺少有效的 world_names/);
+
+    // Restore healthy /api/settings/get
+    h.setSettingsGetOverride(null);
+
+    // P2-3: 80 CJK characters = exactly 240 UTF-8 bytes; existing duplicate must truncate stem to 79 CJK chars + "_2" (239 bytes)
+    const cjk240 = '龙'.repeat(80);
+    expect(getUtf8ByteLength(cjk240)).toBe(240);
+    expect(MAX_WORLDBOOK_NAME_UTF8_BYTES).toBe(240);
+    h.diskWorldbooks.set(cjk240, { entries: {} });
+
+    const created = await h.bridge.createUniqueWorldbook(cjk240, { entries: {} });
+    const expectedName = `${'龙'.repeat(79)}_2`;
+    expect(created.name).toBe(expectedName);
+    expect(getUtf8ByteLength(created.name)).toBeLessThanOrEqual(MAX_WORLDBOOK_NAME_UTF8_BYTES);
+    expect(h.diskWorldbooks.has(cjk240)).toBe(true);
+    expect(h.diskWorldbooks.has(expectedName)).toBe(true);
+
+    // Also verify second collision creates "_3" cleanly
+    const created3 = await h.bridge.createUniqueWorldbook(cjk240, { entries: {} });
+    expect(created3.name).toBe(`${'龙'.repeat(79)}_3`);
+    expect(getUtf8ByteLength(created3.name)).toBeLessThanOrEqual(MAX_WORLDBOOK_NAME_UTF8_BYTES);
   });
 });

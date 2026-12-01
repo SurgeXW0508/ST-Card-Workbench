@@ -20,6 +20,7 @@ import {
   createDefaultRegexScript,
   createDefaultWorldbookEntry,
   parseHostRegexString,
+  splitWorldbookKeywords,
 } from './worldbookDefaults';
 
 export const DEFAULT_UNSET_SENTINEL = '__@@UNSET@@__';
@@ -1048,6 +1049,7 @@ export function buildRollbackMergePayload(
   snapshotCard: RawCharacterCard,
   targetWorldbookName: string | null,
   unsetSentinel = DEFAULT_UNSET_SENTINEL,
+  options: { hasStandaloneWorldbookData?: boolean } = {},
 ): { payload: Record<string, unknown>; tavernHelperChanged: boolean } {
   const desc = getCardTextField(snapshotCard, 'description');
   const firstMes = getCardTextField(snapshotCard, 'first_mes');
@@ -1122,14 +1124,18 @@ export function buildRollbackMergePayload(
     extensions: extPatch,
   };
 
-  // Preserve embedded `data.character_book` when target state has NO standalone primary worldbook (P1-5 item 2)
+  // Preserve embedded `data.character_book` whenever target state has NO actual standalone worldbook data (P1-4②).
+  // Never unset unique embedded `data.character_book` merely because `extensions.world` holds a missing book name!
   const resolvedWorldName =
     targetWorldbookName !== null
       ? targetWorldbookName
       : typeof snapExt.world === 'string'
         ? snapExt.world
         : '';
-  const hasStandaloneWorldbook = Boolean(resolvedWorldName.trim());
+  const hasStandaloneWorldbook =
+    options.hasStandaloneWorldbookData !== undefined
+      ? options.hasStandaloneWorldbookData
+      : Boolean(resolvedWorldName.trim());
   const curCharBook = currentCard.data?.character_book;
   const snapCharBook = snapshotCard.data?.character_book;
 
@@ -1319,13 +1325,6 @@ export function parseWorldbookDelayValue(rawText: string): boolean | number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
 }
 
-function splitKeywordsList(text: string): string[] {
-  return text
-    .split(/[,，]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
 /**
  * Produces a strictly dirty-field-only `worldbook_update` operation by comparing
  * `currentForm` against `initialForm`. Untouched fields (e.g. regex keywords containing
@@ -1359,10 +1358,10 @@ export function buildIncrementalWorldbookUpdateOp(
     recordChange('disable', currentForm.disable);
   }
   if (currentForm.keyText !== initialForm.keyText) {
-    recordChange('key', splitKeywordsList(currentForm.keyText));
+    recordChange('key', splitWorldbookKeywords(currentForm.keyText));
   }
   if (currentForm.keysecondaryText !== initialForm.keysecondaryText) {
-    recordChange('keysecondary', splitKeywordsList(currentForm.keysecondaryText));
+    recordChange('keysecondary', splitWorldbookKeywords(currentForm.keysecondaryText));
   }
   if (currentForm.selective !== initialForm.selective) {
     recordChange('selective', currentForm.selective);

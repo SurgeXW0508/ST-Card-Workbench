@@ -16,6 +16,7 @@ import {
 } from '@/domain/diffEngine';
 import {
   parseHostRegexString,
+  splitWorldbookKeywords,
   WORLDBOOK_LOGIC_LABELS,
   WORLDBOOK_POSITION_LABELS,
   WORLDBOOK_ROLE_LABELS,
@@ -239,6 +240,7 @@ let initialEditRegexFind = '';
 let initialEditRegexReplace = '';
 
 function startTweak(item: StagingDiffItem): void {
+  if (props.store.isGenerating.value) return;
   editError.value = null;
   editingDiffId.value = item.id;
   const op = item.op;
@@ -299,6 +301,7 @@ function startTweak(item: StagingDiffItem): void {
 }
 
 function saveTweak(item: StagingDiffItem): void {
+  if (props.store.isGenerating.value) return;
   editError.value = null;
 
   if (
@@ -323,20 +326,14 @@ function saveTweak(item: StagingDiffItem): void {
       op.value = editTextDraft.value;
     } else if (op.kind === 'worldbook_add') {
       op.fields.comment = editCommentDraft.value;
-      op.fields.key = editKeysDraft.value
-        .split(/[,，]/)
-        .map((s) => s.trim())
-        .filter(Boolean);
+      op.fields.key = splitWorldbookKeywords(editKeysDraft.value);
       op.fields.content = editTextDraft.value;
     } else if (op.kind === 'worldbook_update') {
       if (editCommentDraft.value !== initialEditComment) {
         op.fields.comment = editCommentDraft.value;
       }
       if (editKeysDraft.value !== initialEditKeys) {
-        op.fields.key = editKeysDraft.value
-          .split(/[,，]/)
-          .map((s) => s.trim())
-          .filter(Boolean);
+        op.fields.key = splitWorldbookKeywords(editKeysDraft.value);
       }
       if (editTextDraft.value !== initialEditText) {
         op.contentEdit = { mode: 'full', value: editTextDraft.value };
@@ -465,6 +462,7 @@ function getKindLabel(op: PatchOperation): string {
             :disabled="
               selectedPendingCount === 0 ||
               store.isWritingAsset.value ||
+              store.isGenerating.value ||
               !store.boundAsset.value
             "
             @click="handleApplySelected()"
@@ -474,7 +472,7 @@ function getKindLabel(op: PatchOperation): string {
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm"
-            :disabled="items.length === 0"
+            :disabled="items.length === 0 || store.isGenerating.value"
             @click="store.setAllDiffItemsSelected(true)"
           >
             全选
@@ -482,7 +480,7 @@ function getKindLabel(op: PatchOperation): string {
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-            :disabled="items.length === 0"
+            :disabled="items.length === 0 || store.isGenerating.value"
             @click="store.setAllDiffItemsSelected(false)"
           >
             取消全选
@@ -493,7 +491,7 @@ function getKindLabel(op: PatchOperation): string {
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-            :disabled="items.length === 0"
+            :disabled="items.length === 0 || store.isGenerating.value"
             @click="store.clearStagingDiff(true)"
           >
             清理已应用
@@ -501,7 +499,7 @@ function getKindLabel(op: PatchOperation): string {
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
-            :disabled="items.length === 0"
+            :disabled="items.length === 0 || store.isGenerating.value"
             @click="store.clearStagingDiff(false)"
           >
             清空队列
@@ -697,7 +695,7 @@ function getKindLabel(op: PatchOperation): string {
                   type="checkbox"
                   class="st-cw-checkbox"
                   :checked="item.selected"
-                  :disabled="item.status === 'applied'"
+                  :disabled="item.status === 'applied' || store.isGenerating.value"
                   @change="store.toggleDiffItemSelected(item.id)"
                 />
                 <span class="st-cw-card-title">{{ item.summary }}</span>
@@ -720,6 +718,7 @@ function getKindLabel(op: PatchOperation): string {
               <button
                 type="button"
                 class="st-cw-btn st-cw-btn--sm"
+                :disabled="store.isGenerating.value"
                 @click="store.rebaselineDiffItem(item.id)"
               >
                 按当前基线重新核对
@@ -762,6 +761,7 @@ function getKindLabel(op: PatchOperation): string {
                 <button
                   type="button"
                   class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                  :disabled="store.isGenerating.value"
                   @click="saveTweak(item)"
                 >
                   保存微调
@@ -833,6 +833,7 @@ function getKindLabel(op: PatchOperation): string {
                   v-if="item.status !== 'applied' && canInlineTweak(item.op)"
                   type="button"
                   class="st-cw-btn st-cw-btn--sm"
+                  :disabled="store.isGenerating.value"
                   @click="startTweak(item)"
                 >
                   微调内容
@@ -840,6 +841,7 @@ function getKindLabel(op: PatchOperation): string {
                 <button
                   type="button"
                   class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+                  :disabled="store.isGenerating.value"
                   @click="store.removeDiffItem(item.id)"
                 >
                   移除

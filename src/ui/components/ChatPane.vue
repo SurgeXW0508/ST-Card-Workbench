@@ -387,6 +387,7 @@ defineExpose({
             type="button"
             class="st-cw-btn st-cw-btn--sm"
             :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'brainstorm' }"
+            :disabled="store.isGenerating.value"
             title="讨论模式：允许模型按需 <cw_read> 查阅，不接收 <cw_patch> 补丁"
             @click="store.setAuthoringMode('brainstorm')"
           >
@@ -396,6 +397,7 @@ defineExpose({
             type="button"
             class="st-cw-btn st-cw-btn--sm"
             :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'patch' }"
+            :disabled="store.isGenerating.value"
             title="改卡模式：允许模型输出结构化 <cw_patch> 提案进入右侧 Diff 审批队列"
             @click="store.setAuthoringMode('patch')"
           >

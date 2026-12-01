@@ -24,6 +24,7 @@ import { generateSafeId } from '@/domain/fingerprint';
 import {
   parseHostRegexString,
   REGEX_PLACEMENT,
+  splitWorldbookKeywords,
   WORLDBOOK_LOGIC_LABELS,
   WORLDBOOK_POSITION_LABELS,
   WORLDBOOK_ROLE_LABELS,
@@ -442,13 +443,6 @@ function removeAlternateGreeting(idx: number): void {
 
 // --- Worldbook Actions ---
 
-function splitKeywords(text: string): string[] {
-  return text
-    .split(/[,，]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
 function startCreateWorldbookEntry(initialComment = '', initialContent = ''): void {
   const fresh = createWorldbookEntryFormState(null, {
     comment: initialComment,
@@ -485,8 +479,8 @@ async function saveWorldbookEntry(): Promise<void> {
       content: cur.content,
       constant: cur.constant,
       disable: cur.disable,
-      key: splitKeywords(cur.keyText),
-      keysecondary: splitKeywords(cur.keysecondaryText),
+      key: splitWorldbookKeywords(cur.keyText),
+      keysecondary: splitWorldbookKeywords(cur.keysecondaryText),
       selective: cur.selective,
       selectiveLogic: cur.selectiveLogic,
       position: cur.position,

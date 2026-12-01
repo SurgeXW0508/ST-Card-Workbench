@@ -155,6 +155,7 @@ export class AssetTransferService {
     incomingConfig: WorkbenchConfigDocument,
     incomingThreads: readonly ThreadDocument[],
     incomingSnapshots?: SnapshotBackupBundle,
+    targetSnapshotRepo?: SnapshotRepository | null,
   ): Promise<MergedWorkbenchData & { mergedSnapshotCount: number }> {
     const validation = validateTransferData({
       config: incomingConfig,
@@ -214,7 +215,7 @@ export class AssetTransferService {
       incomingSnapshots &&
       (incomingSnapshots.indexes.length > 0 || incomingSnapshots.documents.length > 0)
     ) {
-      const targetSnapRepo = new SnapshotRepository(targetStorage);
+      const targetSnapRepo = targetSnapshotRepo ?? new SnapshotRepository(targetStorage);
       const mergedSnaps = await targetSnapRepo.mergeAndWriteSnapshots(incomingSnapshots);
       mergedSnapshotCount = mergedSnaps.documents.length;
     }
@@ -231,6 +232,7 @@ export class AssetTransferService {
     targetStorage: WorkbenchStorageProvider,
     jsonText: string,
     targetQueue?: PersistenceQueue | null,
+    targetSnapshotRepo?: SnapshotRepository | null,
   ): Promise<RestoreOutcome> {
     const parsed = parseWorkbenchBackupJson(jsonText);
     if (!parsed.ok) {
@@ -261,6 +263,7 @@ export class AssetTransferService {
         parsed.config,
         parsed.threads,
         parsed.snapshots,
+        targetSnapshotRepo,
       );
       return {
         ok: true,

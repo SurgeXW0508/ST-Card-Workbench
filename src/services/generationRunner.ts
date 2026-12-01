@@ -7,6 +7,7 @@ import type {
   ThreadsIndexDocument,
   WorkbenchMessage,
 } from '@/types';
+import { deepClone } from '@/domain/diffEngine';
 import { generateSafeId } from '@/domain/fingerprint';
 import {
   executeReadRequests,
@@ -93,7 +94,7 @@ interface ActiveRegenerateOverlay {
   startIndex: number;
   getInsertedCount: () => number;
   originalChain: WorkbenchMessage[];
-  originalStagingLength: number;
+  originalStagingDiff: StagingDiffItem[] | undefined;
   sideSaveTriggered: boolean;
 }
 
@@ -138,7 +139,7 @@ function appendNotice(existing: string | undefined, addition: string): string {
  * - Immediate persistence on send before model response; memory-only stream updates; directed settlement write.
  * - Bounded `<= 2`-hop `<cw_read>` continuation loop & `<cw_patch>` staging strictly from final `content` (never `reasoning`).
  * - Whole-chain lossless regenerate with persistence isolation: side saves during regen NEVER write empty
- *   streaming placeholders to disk; abort/error restores original chain and reconciles disk state.
+ *   streaming placeholders to disk; abort/error restores full original chain & stagingDiff snapshot and reconciles disk state.
  * - Stop status determined strictly by local `controller.signal.aborted`.
  */
 export class GenerationRunner {
@@ -152,10 +153,10 @@ export class GenerationRunner {
   }
 
   /**
-   * Produces a persistence-safe clone of `thread` (P1-6):
-   * while a regeneration is in flight for `thread.id`, substitutes the original pre-regeneration
-   * message chain and stagingDiff length so concurrent side saves (e.g. toggling brainstorm/patch
-   * mode, editing diff checkboxes, renaming thread) NEVER flush an empty streaming placeholder to disk.
+   * Produces a persistence-safe clone of `thread` (P1-6 + P2-1):
+   * while a regeneration is in flight for `thread.id`, substitutes the full pre-regeneration
+   * message chain and `originalStagingDiff` snapshot so concurrent side saves (e.g. thread rename)
+   * NEVER flush an empty streaming placeholder or uncommitted mid-hop diff items to disk.
    */
   public cloneThreadSafeForPersistence(thread: ThreadDocument): ThreadDocument {
     const cloned = cloneThreadForPersistence(thread);
@@ -164,11 +165,10 @@ export class GenerationRunner {
       overlay.sideSaveTriggered = true;
       const restored = normalizeThreadMessages(overlay.originalChain);
       cloned.messages.splice(overlay.startIndex, overlay.getInsertedCount(), ...restored);
-      if (
-        Array.isArray(cloned.stagingDiff) &&
-        cloned.stagingDiff.length > overlay.originalStagingLength
-      ) {
-        cloned.stagingDiff.splice(overlay.originalStagingLength);
+      if (overlay.originalStagingDiff !== undefined) {
+        cloned.stagingDiff = deepClone(overlay.originalStagingDiff);
+      } else {
+        delete cloned.stagingDiff;
       }
     }
     return cloned;
@@ -482,14 +482,14 @@ export class GenerationRunner {
       }
     }
 
-    // Snapshot original chain & staging diff length for lossless rollback on abort/error
+    // Snapshot original chain & full stagingDiff array for lossless rollback on abort/error (P2-1)
     const originalChain: WorkbenchMessage[] = target.thread.messages
       .slice(startIndex, endIndex)
       .map((m) => ({ ...m }));
     const previousUpdatedAt = target.thread.updatedAt;
-    const originalStagingLength = Array.isArray(target.thread.stagingDiff)
-      ? target.thread.stagingDiff.length
-      : 0;
+    const originalStagingDiff: StagingDiffItem[] | undefined = Array.isArray(target.thread.stagingDiff)
+      ? deepClone(target.thread.stagingDiff)
+      : undefined;
 
     // Anchor object for hop 0 (reuse `assistantMessage` when single-message regen so external refs stay synced)
     const firstAssistant: WorkbenchMessage =
@@ -517,22 +517,24 @@ export class GenerationRunner {
     target.thread.messages.splice(startIndex, endIndex - startIndex, firstAssistant);
     let insertedCount = 1;
 
-    // P1-6: Register persistence overlay synchronously so any side save during regen
-    // writes `originalChain` rather than the temporary empty placeholder.
+    // P1-6 + P2-1: Register persistence overlay synchronously so any side save during regen
+    // writes `originalChain` and full `originalStagingDiff` rather than temporary placeholders.
     const regenOverlay: ActiveRegenerateOverlay = {
       threadId: target.thread.id,
       startIndex,
       getInsertedCount: () => insertedCount,
       originalChain,
-      originalStagingLength,
+      originalStagingDiff,
       sideSaveTriggered: false,
     };
     this.activeRegenerate = regenOverlay;
 
     const restoreOriginalChain = (notice: string): void => {
-      // Revert any staging diff items added during the aborted/failed regeneration attempt
-      if (Array.isArray(target.thread.stagingDiff) && target.thread.stagingDiff.length > originalStagingLength) {
-        target.thread.stagingDiff.splice(originalStagingLength);
+      // Restore full pre-regeneration stagingDiff snapshot (zero length arithmetic!)
+      if (originalStagingDiff !== undefined) {
+        target.thread.stagingDiff = deepClone(originalStagingDiff);
+      } else {
+        delete target.thread.stagingDiff;
       }
 
       if (originalChain.length === 1 && target.thread.messages[startIndex] === assistantMessage) {

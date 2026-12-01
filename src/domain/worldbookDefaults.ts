@@ -253,6 +253,96 @@ export function createDefaultRegexScript(
   };
 }
 
+// --- Worldbook Slash-Regex Keyword Splitter (Mirrors SillyTavern `parseRegexFromString`) ---
+
+/**
+ * Mirrors SillyTavern's `parseRegexFromString` (`public/scripts/world-info.js:3032`)
+ * for `/pattern/flags` worldbook trigger keywords.
+ */
+export function parseWorldbookSlashRegex(input: string): RegExp | null {
+  const match = input.match(/^\/([\s\S]+?)\/([gimsuy]*)$/);
+  if (!match) return null;
+  const [, rawPattern, flags] = match;
+  if (/(^|[^\\])\//.test(rawPattern)) {
+    return null;
+  }
+  try {
+    return new RegExp(rawPattern.replace(/\\\//g, '/'), flags);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Splits a comma-separated worldbook keyword string while preserving commas inside valid
+ * `/pattern/flags` regex literals (e.g. `"/fox{1,2}/i, wolf"` -> `["/fox{1,2}/i", "wolf"]`).
+ * Unclosed or invalid `/...` tokens fall back cleanly to ordinary comma splitting.
+ */
+export function splitWorldbookKeywords(text: string): string[] {
+  if (typeof text !== 'string' || !text.trim()) {
+    return [];
+  }
+  const result: string[] = [];
+  const len = text.length;
+  let i = 0;
+
+  while (i < len) {
+    while (i < len && (text[i] === ',' || text[i] === '，' || /\s/.test(text[i]))) {
+      i++;
+    }
+    if (i >= len) break;
+
+    if (text[i] === '/') {
+      let j = i + 1;
+      let escaped = false;
+      let closingSlash = -1;
+      while (j < len) {
+        const ch = text[j];
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '/') {
+          closingSlash = j;
+          break;
+        }
+        j++;
+      }
+
+      if (closingSlash > i + 1) {
+        let flagsEnd = closingSlash + 1;
+        while (flagsEnd < len && /[a-zA-Z]/.test(text[flagsEnd])) {
+          flagsEnd++;
+        }
+        let afterFlags = flagsEnd;
+        while (afterFlags < len && /\s/.test(text[afterFlags])) {
+          afterFlags++;
+        }
+        if (afterFlags === len || text[afterFlags] === ',' || text[afterFlags] === '，') {
+          const candidate = text.slice(i, flagsEnd);
+          if (parseWorldbookSlashRegex(candidate)) {
+            result.push(candidate);
+            i = afterFlags < len ? afterFlags + 1 : len;
+            continue;
+          }
+        }
+      }
+    }
+
+    let end = i;
+    while (end < len && text[end] !== ',' && text[end] !== '，') {
+      end++;
+    }
+    const token = text.slice(i, end).trim();
+    if (token) {
+      result.push(token);
+    }
+    i = end < len ? end + 1 : len;
+  }
+
+  return result;
+}
+
 // --- Worldbook Filename Sanitization (Mirrors SillyTavern `sanitize-filename`) ---
 
 const ILLEGAL_FILENAME_RE = /[/?<>\\:*|"]/g;
@@ -260,18 +350,24 @@ const CONTROL_FILENAME_RE = /[\x00-\x1f\x80-\x9f]/g;
 const DOTS_ONLY_RE = /^\.+$/;
 const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
 const WINDOWS_TRAILING_RE = /[. ]+$/;
-// Leave headroom below 255-byte filesystem cap for `.json` + dedup suffix `_99`
-const MAX_WORLDBOOK_NAME_UTF8_BYTES = 240;
+// Leave headroom below 255-byte filesystem cap for `.json` + dedup suffix
+export const MAX_WORLDBOOK_NAME_UTF8_BYTES = 240;
 
-function truncateUtf8Bytes(input: string, maxBytes: number): string {
-  const encoder = new TextEncoder();
-  if (encoder.encode(input).length <= maxBytes) {
+const utf8Encoder = new TextEncoder();
+
+export function getUtf8ByteLength(input: string): number {
+  return utf8Encoder.encode(input).length;
+}
+
+export function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  if (utf8Encoder.encode(input).length <= maxBytes) {
     return input;
   }
   let out = '';
   let usedBytes = 0;
   for (const ch of Array.from(input)) {
-    const chBytes = encoder.encode(ch).length;
+    const chBytes = utf8Encoder.encode(ch).length;
     if (usedBytes + chBytes > maxBytes) {
       break;
     }

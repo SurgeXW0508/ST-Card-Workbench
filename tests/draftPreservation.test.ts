@@ -96,6 +96,9 @@ describe('§2.7 Unsaved Asset Editor Draft Preservation across Tab Switches & La
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (url === '/api/settings/get') {
+        return new Response(JSON.stringify({ world_names: Array.from(diskWbs.keys()) }), { status: 200 });
+      }
       if (url === '/api/characters/get') {
         const c = diskCards.get(body.avatar_url);
         return c ? new Response(JSON.stringify(c), { status: 200 }) : new Response('404', { status: 404 });

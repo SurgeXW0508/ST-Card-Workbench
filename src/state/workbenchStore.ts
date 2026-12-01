@@ -282,9 +282,11 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   const assetEditorDraft = reactive<AssetEditorDraftState>(createEmptyAssetEditorDraft());
 
   let disposed = false;
+  let disposePromise: Promise<void> | null = null;
   let initPromise: Promise<void> | null = null;
   let unsubscribeHostAssets: (() => void) | null = null;
   let assetLoadSeq = 0;
+  const activeWriteSettlements = new Set<Promise<unknown>>();
 
   let unsubscribeQueue = persistenceQueue.subscribe((snap) => {
     saveStatus.value = snap.status;
@@ -511,6 +513,29 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     return true;
   }
 
+  function blockIfGenerating(actionLabel?: string): boolean {
+    if (!isGenerating.value) return false;
+    threadActionError.value = actionLabel
+      ? `正在生成回复，暂不允许${actionLabel}，请等待生成结束或先停止。`
+      : '正在生成回复，请等待生成结束或先停止后再操作。';
+    return true;
+  }
+
+  function trackAssetWrite<T>(task: () => Promise<T>): Promise<T> {
+    let promise: Promise<T>;
+    try {
+      promise = task();
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const tracked = promise.catch(() => undefined);
+    activeWriteSettlements.add(tracked);
+    void tracked.finally(() => {
+      activeWriteSettlements.delete(tracked);
+    });
+    return promise;
+  }
+
   function snapshotConfig(): WorkbenchConfigDocument {
     return {
       schemaVersion: 1,
@@ -686,9 +711,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     targetThread: ThreadDocument = activeThread.value,
     targetQueue: PersistenceQueue = persistenceQueue,
     targetStorage: WorkbenchStorageProvider = storage,
-  ): void {
+    options?: { allowDuringDispose?: boolean; immediate?: boolean; skipSave?: boolean },
+  ): Promise<void> {
     const list = targetThread.stagingDiff;
-    if (!asset || !Array.isArray(list) || list.length === 0) return;
+    if (!asset || !Array.isArray(list) || list.length === 0) return Promise.resolve();
 
     let changed = false;
     for (const item of list) {
@@ -712,13 +738,24 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       }
     }
 
-    if (changed) {
-      if (targetThread === activeThread.value && targetStorage === storage) {
-        void enqueueActiveThreadSave();
-      } else {
-        void persistOriginThread(targetThread, targetStorage, targetQueue, false);
+    if (changed && !options?.skipSave) {
+      if (
+        !options?.allowDuringDispose &&
+        targetThread === activeThread.value &&
+        targetStorage === storage
+      ) {
+        return enqueueActiveThreadSave(options?.immediate ?? false);
       }
+      return persistOriginThread(
+        targetThread,
+        targetStorage,
+        targetQueue,
+        options?.immediate ?? false,
+        { allowDuringDispose: options?.allowDuringDispose },
+      );
     }
+
+    return Promise.resolve();
   }
 
   function persistOriginThread(
@@ -726,14 +763,19 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     originStorage: WorkbenchStorageProvider,
     originQueue: PersistenceQueue,
     immediate = true,
+    options?: { allowDuringDispose?: boolean },
   ): Promise<void> {
-    if (disposed || coreReadError.value !== null) return Promise.resolve();
+    if ((!options?.allowDuringDispose && disposed) || coreReadError.value !== null) {
+      return Promise.resolve();
+    }
     const threadSnap = generationRunner.cloneThreadSafeForPersistence(originThread);
     const threadFile = getThreadFileName(threadSnap.id);
 
     if (originStorage === storage) {
       const updatedIndex = upsertSummaryInIndex(snapshotThreadsIndex(), threadSnap);
-      threadsIndex.threads = updatedIndex.threads.map((t) => ({ ...t }));
+      if (!disposed) {
+        threadsIndex.threads = updatedIndex.threads.map((t) => ({ ...t }));
+      }
       return Promise.all([
         originQueue.enqueue(threadFile, threadSnap, { immediate }),
         originQueue.enqueue(THREADS_INDEX_FILE_NAME, updatedIndex, { immediate }),
@@ -1358,6 +1400,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   async function createNewCardAndBindCurrentThread(
     params: CreateCardAndBindParams,
   ): Promise<{ ok: true; avatar: string; worldbookName: string } | { ok: false; error: string }> {
+    const originThread = activeThread.value;
+    const originStorage = storage;
+    const originQueue = persistenceQueue;
+
     if (!canMutate() || threadReadError.value !== null) {
       return { ok: false, error: '当前处于只读态或对话加载失败，无法新建角色卡' };
     }
@@ -1369,63 +1415,73 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return { ok: false, error: '请输入角色名称' };
     }
 
-    await generationRunner.stopAndWait();
-    if (disposed || isWritingAsset.value) {
-      return { ok: false, error: '正在写入宿主资产，请等待写入完成后再新建角色卡' };
-    }
-
-    try {
-      let worldName = '';
-      if (params.createWorldbook !== false) {
-        const explicitWbName = params.worldbookName?.trim() ?? '';
-        const createdWb = await hostAssetBridge.createUniqueWorldbook(
-          explicitWbName || `${name}_WB`,
-          { entries: {} },
-          { autoSanitize: !explicitWbName },
-        );
-        worldName = createdWb.name;
-      }
-
-      const actualAvatar = await hostAssetBridge.createCharacterCard({
-        name,
-        description: params.description ?? '',
-        first_mes: params.first_mes ?? '',
-        creator: params.creator ?? '',
-        creator_notes: params.creator_notes ?? '',
-        character_version: params.character_version ?? '',
-        world: worldName,
-      });
-
-      const targetThreadId = activeThread.value.id;
-      clearBoundAssetProjection();
-      activeThread.value.boundCard = {
-        avatar: actualAvatar,
-        displayName: name,
-      };
-      assetLoading.value = true;
-      if (activeThread.value.title === '新写卡对话') {
-        activeThread.value.title = `${name} 写卡`;
-      }
-      activeThread.value.updatedAt = Date.now();
+    return trackAssetWrite(async () => {
       try {
-        await enqueueActiveThreadSave(true);
-      } finally {
+        const created = await writeTx.runExclusive(async () => {
+          await generationRunner.stopAndWait();
+          if (disposed) {
+            return null;
+          }
+
+          let worldName = '';
+          if (params.createWorldbook !== false) {
+            const explicitWbName = params.worldbookName?.trim() ?? '';
+            const createdWb = await hostAssetBridge.createUniqueWorldbook(
+              explicitWbName || `${name}_WB`,
+              { entries: {} },
+              { autoSanitize: !explicitWbName },
+            );
+            worldName = createdWb.name;
+          }
+
+          const actualAvatar = await hostAssetBridge.createCharacterCard({
+            name,
+            description: params.description ?? '',
+            first_mes: params.first_mes ?? '',
+            creator: params.creator ?? '',
+            creator_notes: params.creator_notes ?? '',
+            character_version: params.character_version ?? '',
+            world: worldName,
+          });
+
+          originThread.boundCard = {
+            avatar: actualAvatar,
+            displayName: name,
+          };
+          if (originThread.title === '新写卡对话') {
+            originThread.title = `${name} 写卡`;
+          }
+          originThread.updatedAt = Date.now();
+          await persistOriginThread(originThread, originStorage, originQueue, true, {
+            allowDuringDispose: true,
+          });
+
+          return { actualAvatar, worldName };
+        });
+
+        if (!created) {
+          return { ok: false, error: '工作台已关闭，已中止新建角色卡' };
+        }
+
         if (
           !disposed &&
-          activeThread.value.id === targetThreadId &&
-          activeThread.value.boundCard?.avatar === actualAvatar
+          storage === originStorage &&
+          activeThread.value === originThread &&
+          activeThread.value.boundCard?.avatar === created.actualAvatar
         ) {
+          clearBoundAssetProjection();
+          assetLoading.value = true;
           await loadBoundAssetForActiveThread({ ensureBaseline: true });
         }
-      }
 
-      return { ok: true, avatar: actualAvatar, worldbookName: worldName };
-    } catch (err) {
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
+        return { ok: true, avatar: created.actualAvatar, worldbookName: created.worldName };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    });
   }
 
   /**
@@ -1519,13 +1575,14 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function setAuthoringMode(mode: AuthoringMode): void {
-    if (!canMutate() || threadReadError.value !== null) return;
+    if (!canMutate() || threadReadError.value !== null || blockIfGenerating('切换写卡模式')) return;
     activeThread.value.authoringMode = mode;
     activeThread.value.updatedAt = Date.now();
     void enqueueActiveThreadSave();
   }
 
   async function triggerOrganizeIntoPatch(excerpt?: string): Promise<void> {
+    if (blockIfGenerating('整理改卡提案')) return;
     if (boundAssetBlockReason.value) {
       threadActionError.value = boundAssetBlockReason.value;
       return;
@@ -1551,7 +1608,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function toggleDiffItemSelected(diffId: string): void {
-    if (!canMutate()) return;
+    if (!canMutate() || blockIfGenerating('修改待审提案勾选状态')) return;
     const item = ensureStagingDiffArray().find((d) => d.id === diffId);
     if (!item || item.status === 'applied') return;
     item.selected = !item.selected;
@@ -1560,7 +1617,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function setAllDiffItemsSelected(selected: boolean): void {
-    if (!canMutate()) return;
+    if (!canMutate() || blockIfGenerating('批量修改待审提案勾选状态')) return;
     for (const item of ensureStagingDiffArray()) {
       if (item.status !== 'applied') {
         item.selected = selected;
@@ -1574,7 +1631,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     diffId: string,
     updater: (item: StagingDiffItem) => StagingDiffItem,
   ): void {
-    if (!canMutate()) return;
+    if (!canMutate() || blockIfGenerating('微调待审提案')) return;
     const list = ensureStagingDiffArray();
     const idx = list.findIndex((d) => d.id === diffId);
     if (idx < 0) return;
@@ -1582,13 +1639,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     updated.updatedAt = Date.now();
     list.splice(idx, 1, updated);
     if (boundAsset.value) {
-      recheckStagingDiffAgainstAsset(boundAsset.value);
+      void recheckStagingDiffAgainstAsset(boundAsset.value);
     }
     void enqueueActiveThreadSave();
   }
 
   function rebaselineDiffItem(diffId: string): void {
-    if (!canMutate() || !boundAsset.value) return;
+    if (!canMutate() || !boundAsset.value || blockIfGenerating('重新核对待审提案基线')) return;
     const asset = boundAsset.value;
     updateDiffItem(diffId, (item) => {
       const op = item.op;
@@ -1647,7 +1704,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function removeDiffItem(diffId: string): void {
-    if (!canMutate()) return;
+    if (!canMutate() || blockIfGenerating('移除待审提案')) return;
     const list = ensureStagingDiffArray();
     const idx = list.findIndex((d) => d.id === diffId);
     if (idx < 0) return;
@@ -1656,7 +1713,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function clearStagingDiff(onlyApplied = false): void {
-    if (!canMutate()) return;
+    if (!canMutate() || blockIfGenerating('清空待审提案队列')) return;
     const list = ensureStagingDiffArray();
     activeThread.value.stagingDiff = onlyApplied
       ? list.filter((item) => item.status !== 'applied')
@@ -1674,6 +1731,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const originQueue = persistenceQueue;
     const originRepo = snapshotRepo;
 
+    if (isGenerating.value) {
+      return { status: 'error', error: '正在生成回复，请等待生成结束或先停止后再应用待审提案。' };
+    }
+
     if (!originAvatar) {
       return { status: 'error', error: '当前会话未绑定角色卡' };
     }
@@ -1688,94 +1749,110 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return { status: 'error', error: '请先勾选至少一条待审提案' };
     }
 
-    const outcome = await writeTx.executeOps({
-      avatar: originAvatar,
-      items: selectedItems,
-      forceOverwriteConflictIds: options.forceOverwriteConflictIds
-        ? new Set(options.forceOverwriteConflictIds)
-        : undefined,
-      skipSnapshotOnFailure: options.skipSnapshotOnFailure,
-      snapshotLabel: `应用 ${selectedItems.length} 项 Diff 提案前`,
-    });
+    return trackAssetWrite(async () => {
+      const outcome = await writeTx.executeOps({
+        avatar: originAvatar,
+        items: selectedItems,
+        forceOverwriteConflictIds: options.forceOverwriteConflictIds
+          ? new Set(options.forceOverwriteConflictIds)
+          : undefined,
+        skipSnapshotOnFailure: options.skipSnapshotOnFailure,
+        snapshotLabel: `应用 ${selectedItems.length} 项 Diff 提案前`,
+      });
 
-    const stillViewing = isStillViewingOrigin(originThread, originAvatar, originStorage);
-    if (stillViewing) {
-      lastWriteOutcome.value = outcome;
-    }
+      const stillViewing = isStillViewingOrigin(originThread, originAvatar, originStorage);
+      if (stillViewing) {
+        lastWriteOutcome.value = outcome;
+      }
 
-    if (outcome.status === 'ok') {
-      const appliedSet = new Set(outcome.appliedIds);
-      for (const item of originThread.stagingDiff) {
-        if (appliedSet.has(item.id)) {
-          item.status = 'applied';
-          item.selected = false;
-          item.conflictReason = undefined;
-          item.updatedAt = Date.now();
+      if (outcome.status === 'ok') {
+        const appliedSet = new Set(outcome.appliedIds);
+        for (const item of originThread.stagingDiff!) {
+          if (appliedSet.has(item.id)) {
+            item.status = 'applied';
+            item.selected = false;
+            item.conflictReason = undefined;
+            item.updatedAt = Date.now();
+          }
         }
-      }
-      originThread.updatedAt = Date.now();
-      recheckStagingDiffAgainstAsset(outcome.freshAsset, originThread, originQueue, originStorage);
-      await persistOriginThread(originThread, originStorage, originQueue, true);
+        originThread.updatedAt = Date.now();
+        await recheckStagingDiffAgainstAsset(
+          outcome.freshAsset,
+          originThread,
+          originQueue,
+          originStorage,
+          { skipSave: true },
+        );
+        await persistOriginThread(originThread, originStorage, originQueue, true, {
+          allowDuringDispose: true,
+        });
 
-      if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-        boundAsset.value = outcome.freshAsset;
-        syncAssetEditorDraftWithBoundAsset(false);
-        await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
-        if (
-          getCardScopedRegexes(outcome.freshAsset.card).length > 0 &&
-          !hostAssetBridge.isCardRegexAuthorized(originAvatar)
-        ) {
-          pendingRegexAuthAvatar.value = originAvatar;
-        }
-      }
-    } else if (outcome.status === 'conflict') {
-      const conflictMap = new Map(outcome.conflicts.map((c) => [c.diffId, c.reason]));
-      for (const item of originThread.stagingDiff) {
-        const reason = conflictMap.get(item.id);
-        if (reason) {
-          item.status = 'conflict';
-          item.conflictReason = reason;
-          item.updatedAt = Date.now();
-        }
-      }
-      originThread.updatedAt = Date.now();
-      await persistOriginThread(originThread, originStorage, originQueue, true);
-
-      if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-        boundAsset.value = outcome.freshAsset;
-      }
-    } else if (outcome.status === 'partial_failure') {
-      const appliedSet = new Set(outcome.appliedIds);
-      for (const item of originThread.stagingDiff) {
-        if (appliedSet.has(item.id)) {
-          item.status = 'applied';
-          item.selected = false;
-          item.conflictReason = undefined;
-          item.updatedAt = Date.now();
-        }
-      }
-      originThread.updatedAt = Date.now();
-      await persistOriginThread(originThread, originStorage, originQueue, true);
-
-      if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-        if (outcome.freshAsset) {
+        if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
           boundAsset.value = outcome.freshAsset;
           syncAssetEditorDraftWithBoundAsset(false);
+          await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
+          if (
+            getCardScopedRegexes(outcome.freshAsset.card).length > 0 &&
+            !hostAssetBridge.isCardRegexAuthorized(originAvatar)
+          ) {
+            pendingRegexAuthAvatar.value = originAvatar;
+          }
         }
-        await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
-      }
-    } else if (outcome.status === 'card_missing') {
-      if (originThread.boundCard) {
-        originThread.boundCard = { ...originThread.boundCard, missing: true };
+      } else if (outcome.status === 'conflict') {
+        const conflictMap = new Map(outcome.conflicts.map((c) => [c.diffId, c.reason]));
+        for (const item of originThread.stagingDiff!) {
+          const reason = conflictMap.get(item.id);
+          if (reason) {
+            item.status = 'conflict';
+            item.conflictReason = reason;
+            item.updatedAt = Date.now();
+          }
+        }
         originThread.updatedAt = Date.now();
-        await persistOriginThread(originThread, originStorage, originQueue, true);
-      }
-      if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-        handleHostCharacterDeleted(originAvatar);
-      }
-    }
+        await persistOriginThread(originThread, originStorage, originQueue, true, {
+          allowDuringDispose: true,
+        });
 
-    return outcome;
+        if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
+          boundAsset.value = outcome.freshAsset;
+        }
+      } else if (outcome.status === 'partial_failure') {
+        const appliedSet = new Set(outcome.appliedIds);
+        for (const item of originThread.stagingDiff!) {
+          if (appliedSet.has(item.id)) {
+            item.status = 'applied';
+            item.selected = false;
+            item.conflictReason = undefined;
+            item.updatedAt = Date.now();
+          }
+        }
+        originThread.updatedAt = Date.now();
+        await persistOriginThread(originThread, originStorage, originQueue, true, {
+          allowDuringDispose: true,
+        });
+
+        if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
+          if (outcome.freshAsset) {
+            boundAsset.value = outcome.freshAsset;
+            syncAssetEditorDraftWithBoundAsset(false);
+          }
+          await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
+        }
+      } else if (outcome.status === 'card_missing') {
+        if (originThread.boundCard) {
+          originThread.boundCard = { ...originThread.boundCard, missing: true };
+          originThread.updatedAt = Date.now();
+          await persistOriginThread(originThread, originStorage, originQueue, true, {
+            allowDuringDispose: true,
+          });
+        }
+        if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
+          handleHostCharacterDeleted(originAvatar);
+        }
+      }
+
+      return outcome;
+    });
   }
 
   /**
@@ -1800,59 +1877,75 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return { status: 'error', error: '当前会话未绑定角色卡' };
     }
 
-    const outcome = await writeTx.executeOps({
-      avatar: originAvatar,
-      items,
-      forceOverwriteConflictIds: options.forceOverwriteConflictIds
-        ? new Set(options.forceOverwriteConflictIds)
-        : undefined,
-      skipSnapshotOnFailure: options.skipSnapshotOnFailure,
-      snapshotLabel: options.snapshotLabel ?? '手动编辑保存前',
-    });
+    return trackAssetWrite(async () => {
+      const outcome = await writeTx.executeOps({
+        avatar: originAvatar,
+        items,
+        forceOverwriteConflictIds: options.forceOverwriteConflictIds
+          ? new Set(options.forceOverwriteConflictIds)
+          : undefined,
+        skipSnapshotOnFailure: options.skipSnapshotOnFailure,
+        snapshotLabel: options.snapshotLabel ?? '手动编辑保存前',
+      });
 
-    const stillViewing = isStillViewingOrigin(originThread, originAvatar, originStorage);
-    if (stillViewing) {
-      lastWriteOutcome.value = outcome;
-    }
+      const stillViewing = isStillViewingOrigin(originThread, originAvatar, originStorage);
+      if (stillViewing) {
+        lastWriteOutcome.value = outcome;
+      }
 
-    if (outcome.status === 'ok') {
-      recheckStagingDiffAgainstAsset(outcome.freshAsset, originThread, originQueue, originStorage);
-      if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-        boundAsset.value = outcome.freshAsset;
-        syncAssetEditorDraftWithBoundAsset(false);
-        await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
-        if (
-          getCardScopedRegexes(outcome.freshAsset.card).length > 0 &&
-          !hostAssetBridge.isCardRegexAuthorized(originAvatar)
-        ) {
-          pendingRegexAuthAvatar.value = originAvatar;
-        }
-      }
-    } else if (outcome.status === 'conflict') {
-      recheckStagingDiffAgainstAsset(outcome.freshAsset, originThread, originQueue, originStorage);
-      if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-        boundAsset.value = outcome.freshAsset;
-      }
-    } else if (outcome.status === 'partial_failure') {
-      if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-        if (outcome.freshAsset) {
+      if (outcome.status === 'ok') {
+        await recheckStagingDiffAgainstAsset(
+          outcome.freshAsset,
+          originThread,
+          originQueue,
+          originStorage,
+          { allowDuringDispose: true, immediate: true },
+        );
+        if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
           boundAsset.value = outcome.freshAsset;
           syncAssetEditorDraftWithBoundAsset(false);
+          await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
+          if (
+            getCardScopedRegexes(outcome.freshAsset.card).length > 0 &&
+            !hostAssetBridge.isCardRegexAuthorized(originAvatar)
+          ) {
+            pendingRegexAuthAvatar.value = originAvatar;
+          }
         }
-        await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
+      } else if (outcome.status === 'conflict') {
+        await recheckStagingDiffAgainstAsset(
+          outcome.freshAsset,
+          originThread,
+          originQueue,
+          originStorage,
+          { allowDuringDispose: true, immediate: true },
+        );
+        if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
+          boundAsset.value = outcome.freshAsset;
+        }
+      } else if (outcome.status === 'partial_failure') {
+        if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
+          if (outcome.freshAsset) {
+            boundAsset.value = outcome.freshAsset;
+            syncAssetEditorDraftWithBoundAsset(false);
+          }
+          await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
+        }
+      } else if (outcome.status === 'card_missing') {
+        if (originThread.boundCard) {
+          originThread.boundCard = { ...originThread.boundCard, missing: true };
+          originThread.updatedAt = Date.now();
+          await persistOriginThread(originThread, originStorage, originQueue, true, {
+            allowDuringDispose: true,
+          });
+        }
+        if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
+          handleHostCharacterDeleted(originAvatar);
+        }
       }
-    } else if (outcome.status === 'card_missing') {
-      if (originThread.boundCard) {
-        originThread.boundCard = { ...originThread.boundCard, missing: true };
-        originThread.updatedAt = Date.now();
-        await persistOriginThread(originThread, originStorage, originQueue, true);
-      }
-      if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-        handleHostCharacterDeleted(originAvatar);
-      }
-    }
 
-    return outcome;
+      return outcome;
+    });
   }
 
   async function bindOrCreatePrimaryWorldbook(
@@ -1868,34 +1961,44 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return { status: 'error', error: '当前会话未绑定角色卡' };
     }
 
-    const outcome = await writeTx.bindOrCreatePrimaryWorldbook({
-      ...params,
-      avatar: originAvatar,
+    return trackAssetWrite(async () => {
+      const outcome = await writeTx.bindOrCreatePrimaryWorldbook({
+        ...params,
+        avatar: originAvatar,
+      });
+
+      if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
+        lastWriteOutcome.value = outcome;
+      }
+
+      if (outcome.status === 'ok') {
+        await recheckStagingDiffAgainstAsset(
+          outcome.freshAsset,
+          originThread,
+          originQueue,
+          originStorage,
+          { allowDuringDispose: true, immediate: true },
+        );
+        if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
+          boundAsset.value = outcome.freshAsset;
+          syncAssetEditorDraftWithBoundAsset(false);
+          await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
+          await refreshHostWorldbookNames();
+        }
+      } else if (outcome.status === 'card_missing') {
+        if (originThread.boundCard) {
+          originThread.boundCard = { ...originThread.boundCard, missing: true };
+          originThread.updatedAt = Date.now();
+          await persistOriginThread(originThread, originStorage, originQueue, true, {
+            allowDuringDispose: true,
+          });
+        }
+        if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
+          handleHostCharacterDeleted(originAvatar);
+        }
+      }
+      return outcome;
     });
-
-    if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-      lastWriteOutcome.value = outcome;
-    }
-
-    if (outcome.status === 'ok') {
-      recheckStagingDiffAgainstAsset(outcome.freshAsset, originThread, originQueue, originStorage);
-      if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-        boundAsset.value = outcome.freshAsset;
-        syncAssetEditorDraftWithBoundAsset(false);
-        await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
-        await refreshHostWorldbookNames();
-      }
-    } else if (outcome.status === 'card_missing') {
-      if (originThread.boundCard) {
-        originThread.boundCard = { ...originThread.boundCard, missing: true };
-        originThread.updatedAt = Date.now();
-        await persistOriginThread(originThread, originStorage, originQueue, true);
-      }
-      if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-        handleHostCharacterDeleted(originAvatar);
-      }
-    }
-    return outcome;
   }
 
   async function importEmbeddedCharacterBookAsPrimary(
@@ -1980,54 +2083,64 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return { status: 'error', error: '当前会话未绑定角色卡' };
     }
 
-    const doc = await originRepo.loadSnapshotDocument(originAvatar, snapshotId);
-    if (!doc) {
-      return { status: 'error', error: `未找到目标快照文档（${snapshotId}）` };
-    }
-
-    const outcome = await writeTx.executeRollback({
-      avatar: originAvatar,
-      snapshotDoc: doc,
-      skipSnapshotOnFailure: options.skipSnapshotOnFailure,
-    });
-
-    if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-      lastWriteOutcome.value = outcome;
-    }
-
-    if (outcome.status === 'ok') {
-      recheckStagingDiffAgainstAsset(outcome.freshAsset, originThread, originQueue, originStorage);
-      if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-        boundAsset.value = outcome.freshAsset;
-        syncAssetEditorDraftWithBoundAsset(true);
-        await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
-        if (outcome.tavernHelperChanged && hostAssetBridge.isActiveHostCharacter(originAvatar)) {
-          notifyHost(
-            'warning',
-            '回滚改变了卡内酒馆助手脚本（tavern_helper），请重新进入该角色后脚本才会按新内容运行。',
-          );
-        }
+    return trackAssetWrite(async () => {
+      const doc = await originRepo.loadSnapshotDocument(originAvatar, snapshotId);
+      if (!doc) {
+        return { status: 'error', error: `未找到目标快照文档（${snapshotId}）` };
       }
-    } else if (outcome.status === 'partial_failure') {
+
+      const outcome = await writeTx.executeRollback({
+        avatar: originAvatar,
+        snapshotDoc: doc,
+        skipSnapshotOnFailure: options.skipSnapshotOnFailure,
+      });
+
       if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-        if (outcome.freshAsset) {
+        lastWriteOutcome.value = outcome;
+      }
+
+      if (outcome.status === 'ok') {
+        await recheckStagingDiffAgainstAsset(
+          outcome.freshAsset,
+          originThread,
+          originQueue,
+          originStorage,
+          { allowDuringDispose: true, immediate: true },
+        );
+        if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
           boundAsset.value = outcome.freshAsset;
           syncAssetEditorDraftWithBoundAsset(true);
+          await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
+          if (outcome.tavernHelperChanged && hostAssetBridge.isActiveHostCharacter(originAvatar)) {
+            notifyHost(
+              'warning',
+              '回滚改变了卡内酒馆助手脚本（tavern_helper），请重新进入该角色后脚本才会按新内容运行。',
+            );
+          }
         }
-        await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
+      } else if (outcome.status === 'partial_failure') {
+        if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
+          if (outcome.freshAsset) {
+            boundAsset.value = outcome.freshAsset;
+            syncAssetEditorDraftWithBoundAsset(true);
+          }
+          await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
+        }
+      } else if (outcome.status === 'card_missing') {
+        if (originThread.boundCard) {
+          originThread.boundCard = { ...originThread.boundCard, missing: true };
+          originThread.updatedAt = Date.now();
+          await persistOriginThread(originThread, originStorage, originQueue, true, {
+            allowDuringDispose: true,
+          });
+        }
+        if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
+          handleHostCharacterDeleted(originAvatar);
+        }
       }
-    } else if (outcome.status === 'card_missing') {
-      if (originThread.boundCard) {
-        originThread.boundCard = { ...originThread.boundCard, missing: true };
-        originThread.updatedAt = Date.now();
-        await persistOriginThread(originThread, originStorage, originQueue, true);
-      }
-      if (isStillViewingOrigin(originThread, originAvatar, originStorage)) {
-        handleHostCharacterDeleted(originAvatar);
-      }
-    }
 
-    return outcome;
+      return outcome;
+    });
   }
 
   async function saveAsNewCardCopy(params: {
@@ -2039,49 +2152,78 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const originThread = activeThread.value;
     const sourceAvatar = originThread.boundCard?.avatar;
     const originStorage = storage;
+    const originQueue = persistenceQueue;
     const originRepo = snapshotRepo;
 
     if (!sourceAvatar) {
       return { ok: false, error: '当前会话未绑定角色卡' };
     }
 
-    let sourceCard;
-    let sourceWorldbook: RawWorldbookData | null = null;
-
-    if (params.snapshotId) {
-      const doc = await originRepo.loadSnapshotDocument(sourceAvatar, params.snapshotId);
-      if (!doc) {
-        return { ok: false, error: `未找到快照（${params.snapshotId}）` };
-      }
-      sourceCard = doc.card;
-      sourceWorldbook = doc.worldbook;
-    } else {
-      const fresh = await hostAssetBridge.readFreshBoundAsset(sourceAvatar);
-      if (fresh.status !== 'ok') {
-        return { ok: false, error: '原角色卡已不存在，请从历史快照列表中选择一份快照另存为新卡副本' };
-      }
-      sourceCard = fresh.asset.card;
-      sourceWorldbook = fresh.asset.worldbook;
-    }
-
-    const outcome = await writeTx.saveAsNewCardCopy({
-      sourceAvatar,
-      newName: params.newName,
-      sourceCard,
-      sourceWorldbook,
-      worldbookBaseName: params.worldbookBaseName,
-    });
-
-    if (outcome.ok && isStillViewingOrigin(originThread, sourceAvatar, originStorage)) {
-      if (outcome.hasCardRegex) {
-        pendingRegexAuthAvatar.value = outcome.newAvatar;
-      }
+    return trackAssetWrite(async () => {
       if (params.switchThreadToCopy) {
-        await bindActiveThreadToExistingCard(outcome.newAvatar, params.newName.trim());
+        await generationRunner.stopAndWait();
+        if (disposed) {
+          return { ok: false, error: '工作台已关闭，已中止另存副本' };
+        }
       }
-    }
 
-    return outcome;
+      let sourceCard;
+      let sourceWorldbook: RawWorldbookData | null = null;
+
+      if (params.snapshotId) {
+        const doc = await originRepo.loadSnapshotDocument(sourceAvatar, params.snapshotId);
+        if (!doc) {
+          return { ok: false, error: `未找到快照（${params.snapshotId}）` };
+        }
+        sourceCard = doc.card;
+        sourceWorldbook = doc.worldbook;
+      } else {
+        const fresh = await hostAssetBridge.readFreshBoundAsset(sourceAvatar);
+        if (fresh.status !== 'ok') {
+          return { ok: false, error: '原角色卡已不存在，请从历史快照列表中选择一份快照另存为新卡副本' };
+        }
+        sourceCard = fresh.asset.card;
+        sourceWorldbook = fresh.asset.worldbook;
+      }
+
+      const outcome = await writeTx.saveAsNewCardCopy({
+        sourceAvatar,
+        newName: params.newName,
+        sourceCard,
+        sourceWorldbook,
+        worldbookBaseName: params.worldbookBaseName,
+      });
+
+      if (outcome.ok) {
+        if (params.switchThreadToCopy) {
+          const nextDisplayName = params.newName.trim() || outcome.newAvatar;
+          originThread.boundCard = {
+            avatar: outcome.newAvatar,
+            displayName: nextDisplayName,
+          };
+          if (originThread.title === '新写卡对话') {
+            originThread.title = `${nextDisplayName} 写卡`;
+          }
+          originThread.updatedAt = Date.now();
+          await persistOriginThread(originThread, originStorage, originQueue, true, {
+            allowDuringDispose: true,
+          });
+        }
+
+        if (!disposed && storage === originStorage && activeThread.value === originThread) {
+          if (outcome.hasCardRegex) {
+            pendingRegexAuthAvatar.value = outcome.newAvatar;
+          }
+          if (params.switchThreadToCopy) {
+            clearBoundAssetProjection();
+            assetLoading.value = true;
+            await loadBoundAssetForActiveThread({ ensureBaseline: true });
+          }
+        }
+      }
+
+      return outcome;
+    });
   }
 
   function authorizeCardRegex(avatar?: string): boolean {
@@ -2598,21 +2740,44 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return { ok: false, errors: ['正在写入宿主资产，请等待写入完成后再执行合并恢复。'] };
     }
 
-    await generationRunner.stopAndWait();
-    if (disposed || isWritingAsset.value) {
-      return { ok: false, errors: ['正在写入宿主资产，请等待写入完成后再执行合并恢复。'] };
-    }
-    const outcome = await transferService.restoreBackupJson(storage, jsonText, persistenceQueue);
-    if (!outcome.ok) {
-      return outcome;
-    }
+    const originStorage = storage;
+    const originQueue = persistenceQueue;
+    const originRepo = snapshotRepo;
 
-    await loadFromCurrentStorage();
-    return {
-      ok: true,
-      threadCount: outcome.merged.threads.length,
-      snapshotCount: outcome.mergedSnapshotCount,
-    };
+    return trackAssetWrite(async () => {
+      try {
+        const outcome = await writeTx.runExclusive(async () => {
+          await generationRunner.stopAndWait();
+          if (disposed) {
+            return { ok: false as const, errors: ['工作台已关闭，已中止合并恢复。'] };
+          }
+          return transferService.restoreBackupJson(
+            originStorage,
+            jsonText,
+            originQueue,
+            originRepo,
+          );
+        });
+
+        if (!outcome.ok) {
+          return outcome;
+        }
+
+        if (!disposed && storage === originStorage) {
+          await loadFromCurrentStorage();
+        }
+        return {
+          ok: true as const,
+          threadCount: outcome.merged.threads.length,
+          snapshotCount: outcome.mergedSnapshotCount,
+        };
+      } catch (err) {
+        return {
+          ok: false as const,
+          errors: [err instanceof Error ? err.message : String(err)],
+        };
+      }
+    });
   }
 
   async function switchStorageMode(nextMode: StorageMode, migrateCurrentData = false): Promise<void> {
@@ -2684,40 +2849,49 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
    * 2. Wait for in-flight init to exit
    * 3. Remove ALL host event listeners (presets + character/worldbook events)
    * 4. Stop active generation and wait for settlement
-   * 5. Flush persistence queue (surface visible error if flush fails)
-   * 6. Close queue and dispose storage (zero subsequent reads/writes)
+   * 5. Wait for any in-flight host asset writes to settle & enqueue thread updates
+   * 6. Flush persistence queue (surface visible error if flush fails)
+   * 7. Close queue and dispose storage (zero subsequent reads/writes)
    */
-  async function dispose(): Promise<void> {
-    if (disposed) return;
+  function dispose(): Promise<void> {
+    if (disposePromise) return disposePromise;
     disposed = true;
 
-    if (initPromise) {
-      try {
-        await initPromise;
-      } catch {
-        // Init failure handled inside loadFromCurrentStorage.
+    disposePromise = (async () => {
+      if (initPromise) {
+        try {
+          await initPromise;
+        } catch {
+          // Init failure handled inside loadFromCurrentStorage.
+        }
       }
-    }
 
-    presetSync.dispose();
-    if (unsubscribeHostAssets) {
-      unsubscribeHostAssets();
-      unsubscribeHostAssets = null;
-    }
-    await generationRunner.stopAndWait();
+      presetSync.dispose();
+      if (unsubscribeHostAssets) {
+        unsubscribeHostAssets();
+        unsubscribeHostAssets = null;
+      }
+      await generationRunner.stopAndWait();
 
-    const flushResult = await persistenceQueue.flushAll();
-    if (!flushResult.ok) {
-      const detail = flushResult.errors.map((e) => `${e.fileName}: ${e.message}`).join('；');
-      notifyHost('error', `关闭工作台时部分保存失败：${detail}`);
-    }
+      while (activeWriteSettlements.size > 0) {
+        await Promise.all([...activeWriteSettlements]);
+      }
 
-    unsubscribeQueue();
-    unsubscribeRunner();
-    unsubscribeWriteTx();
-    generationRunner.clearListeners();
-    persistenceQueue.close();
-    storage.dispose?.();
+      const flushResult = await persistenceQueue.flushAll();
+      if (!flushResult.ok) {
+        const detail = flushResult.errors.map((e) => `${e.fileName}: ${e.message}`).join('；');
+        notifyHost('error', `关闭工作台时部分保存失败：${detail}`);
+      }
+
+      unsubscribeQueue();
+      unsubscribeRunner();
+      unsubscribeWriteTx();
+      generationRunner.clearListeners();
+      persistenceQueue.close();
+      storage.dispose?.();
+    })();
+
+    return disposePromise;
   }
 
   return {

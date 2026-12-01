@@ -23,6 +23,7 @@ import {
 import { generateNonceHex, generateSafeId } from './fingerprint';
 import {
   parseHostRegexString,
+  splitWorldbookKeywords,
   WORLDBOOK_POSITION_LABELS,
 } from './worldbookDefaults';
 
@@ -369,7 +370,7 @@ function sanitizeWorldbookFields(
       if (Array.isArray(v)) {
         fields[k] = v.map((item) => String(item).trim()).filter(Boolean);
       } else if (typeof v === 'string') {
-        fields[k] = v.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+        fields[k] = splitWorldbookKeywords(v);
       } else {
         return { fields, error: `世界书字段「${k}」必须为字符串数组` };
       }

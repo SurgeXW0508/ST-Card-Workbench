@@ -126,6 +126,8 @@ function createTxHarness() {
 
   let failCardMerge = false;
   let silentCardMergeDrop = false;
+  let failCardGetAfterCalls: number | null = null;
+  let cardGetCallCount = 0;
 
   function mergeDeep(target: Record<string, unknown>, patch: Record<string, unknown>) {
     for (const [k, v] of Object.entries(patch)) {
@@ -167,7 +169,16 @@ function createTxHarness() {
     const url = String(input);
     const body = init?.body ? JSON.parse(String(init.body)) : {};
 
+    if (url === '/api/settings/get') {
+      return new Response(JSON.stringify({ world_names: Array.from(diskWorldbooks.keys()) }), {
+        status: 200,
+      });
+    }
     if (url === '/api/characters/get') {
+      cardGetCallCount++;
+      if (failCardGetAfterCalls !== null && cardGetCallCount > failCardGetAfterCalls) {
+        return new Response('Simulated post-write card read failure', { status: 500 });
+      }
       const card = diskCards.get(body.avatar_url);
       return card
         ? new Response(JSON.stringify(card), { status: 200 })
@@ -229,6 +240,10 @@ function createTxHarness() {
     },
     setSilentCardMergeDrop: (v: boolean) => {
       silentCardMergeDrop = v;
+    },
+    setFailCardGetAfterCalls: (limit: number | null) => {
+      cardGetCallCount = 0;
+      failCardGetAfterCalls = limit;
     },
   };
 }
@@ -756,5 +771,122 @@ describe('AssetWriteTransaction — op-level conflict detection, partial failure
     expect(cardDiff.selected).toBe(true);
 
     await store.dispose();
+  });
+
+  it('P1-3①: settles worldbook-only apply as partial_failure with appliedIds when post-write card read throws, so store persists applied status and prevents retry duplication', async () => {
+    const h = createTxHarness();
+    const { createWorkbenchStore } = await import('@/state/workbenchStore');
+    const { ThreadRepository } = await import('@/services/storage');
+
+    const storeStorage = createMemoryStorage();
+    const store = createWorkbenchStore({
+      hostAssetBridge: h.bridge,
+      storageFactory: () => storeStorage,
+    });
+    await store.initialize();
+    await store.bindActiveThreadToExistingCard('Alice.png', 'Alice');
+    const threadId = store.activeThread.value.id;
+
+    store.activeThread.value.stagingDiff = [
+      {
+        id: 'wb_only_add_1',
+        op: {
+          kind: 'worldbook_add',
+          worldbookName: 'Alice_WB',
+          fields: {
+            comment: 'Unique Lore Entry',
+            key: ['unique_lore'],
+            content: 'Persisted before post-write card read failure.',
+          },
+        },
+        summary: 'Add Unique Lore Entry',
+        selected: true,
+        status: 'pending',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    await store.flushSaves();
+
+    // Allow the pre-write fresh read (call #1) to succeed, then fail the post-write card read (call #2) with HTTP 500
+    h.setFailCardGetAfterCalls(1);
+
+    const outcome = await store.applySelectedStagingDiff();
+    expect(outcome.status).toBe('partial_failure');
+    if (outcome.status === 'partial_failure') {
+      expect(outcome.appliedIds).toEqual(['wb_only_add_1']);
+      expect(outcome.failedIds).toEqual([]);
+      expect(outcome.error).toContain('主世界书已验真落盘');
+    }
+
+    // Worldbook entry genuinely landed on disk
+    const entries = Object.values(h.diskWorldbooks.get('Alice_WB')!.entries);
+    expect(entries.some((e) => e.comment === 'Unique Lore Entry')).toBe(true);
+
+    // Store MUST mark the worldbook diff as `applied` (selected: false) AND persist it to storage!
+    const memItem = store.stagingDiffItems.value.find((i) => i.id === 'wb_only_add_1')!;
+    expect(memItem.status).toBe('applied');
+    expect(memItem.selected).toBe(false);
+
+    const reloaded = await new ThreadRepository(storeStorage).loadThread(threadId);
+    expect(reloaded.status).toBe('ok');
+    if (reloaded.status === 'ok') {
+      const diskItem = reloaded.thread.stagingDiff?.find((i) => i.id === 'wb_only_add_1');
+      expect(diskItem?.status).toBe('applied');
+      expect(diskItem?.selected).toBe(false);
+    }
+
+    await store.dispose();
+  });
+
+  it('P2-2: preserves commas inside valid /pattern/flags regex keywords while splitting external English/Chinese commas and safely falling back for invalid slash text', async () => {
+    const { splitWorldbookKeywords } = await import('@/domain/worldbookDefaults');
+
+    // Primary spec case: valid /fox{1,2}/i followed by plain keyword
+    expect(splitWorldbookKeywords('/fox{1,2}/i, wolf')).toEqual(['/fox{1,2}/i', 'wolf']);
+
+    // Escaped slash inside regex + Chinese comma + second regex with quantifier comma
+    expect(splitWorldbookKeywords('/foo\\/a,b/gi， 银狼, /bar{2,4}/u')).toEqual([
+      '/foo\\/a,b/gi',
+      '银狼',
+      '/bar{2,4}/u',
+    ]);
+
+    // Unclosed / invalid slash expression falls back cleanly to plain comma split
+    expect(splitWorldbookKeywords('/unclosed, plain_word')).toEqual(['/unclosed', 'plain_word']);
+    expect(splitWorldbookKeywords('/[invalid, regex/i, next')).toEqual(['/[invalid', 'regex/i', 'next']);
+
+    // Integration with manual worldbook editor incremental update op: appending ", wolf" after "/fox{1,2}/i" preserves regex verbatim
+    const originalEntry = {
+      uid: 7,
+      key: ['/fox{1,2}/i'],
+      keysecondary: [],
+      comment: 'Fox Regex',
+      content: 'Fox lore',
+      constant: false,
+      selective: true,
+      selectiveLogic: 0,
+      order: 100,
+      position: 0,
+      disable: false,
+      excludeRecursion: false,
+      preventRecursion: false,
+      delayUntilRecursion: 0,
+      depth: 4,
+      role: 0,
+      scanDepth: null,
+    };
+    const initialForm = createWorldbookEntryFormState(originalEntry);
+    const editedForm = deepClone(initialForm);
+    editedForm.keyText = '/fox{1,2}/i, wolf';
+
+    const updateOp = buildIncrementalWorldbookUpdateOp(
+      originalEntry,
+      initialForm,
+      editedForm,
+      'Alice_WB',
+    );
+    expect(updateOp).not.toBeNull();
+    expect(updateOp!.fields.key).toEqual(['/fox{1,2}/i', 'wolf']);
   });
 });

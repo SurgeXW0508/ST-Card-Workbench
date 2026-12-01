@@ -18,7 +18,6 @@ import {
 import {
   getSnapshotDocFileName,
   getSnapshotIndexFileName,
-  SNAPSHOT_DOC_PREFIX,
   SNAPSHOTS_MANIFEST_FILE_NAME,
   type WorkbenchStorageProvider,
 } from './storage/types';
@@ -76,7 +75,7 @@ function defaultSnapshotLabel(reason: SnapshotReason): string {
  * - Index-level `avatar` equality verification detects cardKey collisions.
  * - 1 locked `Initial Baseline` per card (never evicted) + at most 12 rolling snapshots.
  * - Identical `contentHash` vs latest snapshot deduplicates cleanly.
- * - Fresh index read before every mutation + orphan file cleanup on eviction.
+ * - Fresh index read before every mutation + targeted deletion of rolling snapshots evicted beyond cap (12).
  */
 export class SnapshotRepository {
   private readonly storage: WorkbenchStorageProvider;
@@ -91,9 +90,9 @@ export class SnapshotRepository {
   }
 
   /**
-   * Serializes all snapshot write/index/eviction/orphan-cleanup/migration mutations
-   * in strict FIFO order (P1-5 item 3), preventing concurrent manual/baseline/pre-write
-   * snapshots from racing on index writes or misidentifying freshly written docs as orphans.
+   * Serializes all snapshot write/index/eviction/merge/migration mutations
+   * in strict FIFO order, preventing concurrent manual/baseline/pre-write/restore
+   * operations from racing on index writes or evicting each other's files.
    */
   private enqueueMutation<T>(task: () => Promise<T>): Promise<T> {
     const run = this.mutationTail.then(task, task);
@@ -196,7 +195,7 @@ export class SnapshotRepository {
   }
 
   /**
-   * Captures a bounded snapshot using fresh-read → append → evict (>12 rolling) → orphan cleanup → save.
+   * Captures a bounded snapshot using fresh-read → append → save index/manifest → delete evicted rolling (>12).
    */
   public createSnapshot(
     asset: BoundAssetState,
@@ -296,7 +295,6 @@ export class SnapshotRepository {
     const evictedRolling = rolling.slice(MAX_ROLLING_SNAPSHOTS);
 
     const keptMetas = [...baselines, ...keptRolling];
-    const keptIdSet = new Set(keptMetas.map((m) => m.id));
 
     const updatedIndex: CardSnapshotIndex = {
       schemaVersion: 1,
@@ -311,28 +309,11 @@ export class SnapshotRepository {
     await this.storage.saveJson(getSnapshotIndexFileName(cardKey), updatedIndex);
     await this.upsertManifestEntry(cardKey, asset.avatar, now);
 
-    // 4. Delete evicted snapshot files + any orphaned snapshot files under this cardKey
-    const filesToDelete = new Set<string>(
-      evictedRolling.map((m) => getSnapshotDocFileName(cardKey, m.id)),
-    );
-
-    try {
-      const tracked = await this.storage.listTrackedFiles();
-      const prefix = `${SNAPSHOT_DOC_PREFIX}${cardKey}_`;
-      for (const fileName of tracked) {
-        if (fileName.startsWith(prefix) && fileName.endsWith('.json')) {
-          const orphanId = fileName.slice(prefix.length, -'.json'.length);
-          if (!keptIdSet.has(orphanId)) {
-            filesToDelete.add(fileName);
-          }
-        }
-      }
-    } catch {
-      // Best-effort orphan discovery
-    }
-
-    for (const fileName of filesToDelete) {
-      await this.storage.deleteFile(fileName).catch(() => undefined);
+    // 4. Delete ONLY known rolling snapshots evicted beyond MAX_ROLLING_SNAPSHOTS (12) — zero blind disk scans!
+    for (const evicted of evictedRolling) {
+      await this.storage
+        .deleteFile(getSnapshotDocFileName(cardKey, evicted.id))
+        .catch(() => undefined);
     }
 
     return {

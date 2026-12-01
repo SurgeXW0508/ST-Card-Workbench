@@ -9,7 +9,10 @@ import { deepClone, DEFAULT_UNSET_SENTINEL } from '@/domain/diffEngine';
 import { computeFingerprint } from '@/domain/fingerprint';
 import {
   convertCharacterBookFallback,
+  getUtf8ByteLength,
+  MAX_WORLDBOOK_NAME_UTF8_BYTES,
   sanitizeWorldbookName,
+  truncateUtf8Bytes,
 } from '@/domain/worldbookDefaults';
 import { getHostContext, getHostRequestHeaders } from './hostContext';
 
@@ -244,38 +247,44 @@ export class HostAssetBridge {
   }
 
   /**
-   * Refreshes and returns the exact list of server worldbook names.
-   * Uses `updateWorldInfoList()` + `getWorldInfoNames()`, with `/api/settings/get` fallback.
+   * Returns server-authoritative worldbook names (P1-1):
+   * - When `refresh !== false` (default): queries `POST /api/settings/get` directly and strictly
+   *   validates HTTP 2xx and a valid `world_names` array—NEVER falling back to SillyTavern's
+   *   `updateWorldInfoList()` / `getWorldInfoNames()` cache which silently retains stale names on error.
+   * - When `refresh === false`: may read in-memory host cache if available, otherwise queries server.
    */
   public async listWorldbookNames(options: { refresh?: boolean } = {}): Promise<string[]> {
     const ctx = this.getContext();
     const shouldRefresh = options.refresh !== false;
 
-    if (shouldRefresh && typeof ctx?.updateWorldInfoList === 'function') {
-      await ctx.updateWorldInfoList();
-    }
-
-    if (typeof ctx?.getWorldInfoNames === 'function') {
-      const names = ctx.getWorldInfoNames();
-      if (Array.isArray(names)) {
-        return names.filter((n): n is string => typeof n === 'string');
+    if (!shouldRefresh && typeof ctx?.getWorldInfoNames === 'function') {
+      const cached = ctx.getWorldInfoNames();
+      if (Array.isArray(cached)) {
+        return cached.filter((n): n is string => typeof n === 'string');
       }
     }
 
-    // Fallback: SillyTavern's `updateWorldInfoList` reads `world_names` from POST /api/settings/get
     const response = await this.fetchImpl('/api/settings/get', {
       method: 'POST',
       headers: this.buildJsonHeaders(),
       body: JSON.stringify({}),
     });
     if (!response.ok) {
-      throw new Error(`获取世界书列表失败（HTTP ${response.status}）`);
+      throw new Error(`获取服务端世界书列表失败（HTTP ${response.status}），已中止以避免误覆盖同名世界书`);
     }
-    const payload = (await response.json()) as { world_names?: unknown };
-    if (Array.isArray(payload?.world_names)) {
-      return payload.world_names.filter((n): n is string => typeof n === 'string');
+
+    let payload: { world_names?: unknown } | null = null;
+    try {
+      payload = (await response.json()) as { world_names?: unknown };
+    } catch {
+      throw new Error('服务端世界书列表返回了无效 JSON，已中止操作');
     }
-    return [];
+
+    if (!payload || !Array.isArray(payload.world_names)) {
+      throw new Error('服务端响应缺少有效的 world_names 列表，已中止操作');
+    }
+
+    return payload.world_names.filter((n): n is string => typeof n === 'string');
   }
 
   /**
@@ -559,14 +568,24 @@ export class HostAssetBridge {
       }
     }
 
+    const MAX_DEDUP_ATTEMPTS = 1000;
     let candidate = safeBase;
     let suffix = 2;
+    let attempts = 0;
     while (
       lowerCollisionSet.has(candidate.toLowerCase()) ||
       sanitizeWorldbookName(candidate) !== candidate
     ) {
+      if (attempts >= MAX_DEDUP_ATTEMPTS) {
+        throw new Error(
+          `世界书「${safeBase}」去重尝试超过 ${MAX_DEDUP_ATTEMPTS} 次仍无法生成唯一名称，已中止创建`,
+        );
+      }
+      attempts++;
       const suffixTag = `_${suffix}`;
-      const truncatedStem = sanitizeWorldbookName(safeBase.slice(0, Math.max(1, 180))) || 'Workbench_WB';
+      const maxStemBytes = Math.max(1, MAX_WORLDBOOK_NAME_UTF8_BYTES - getUtf8ByteLength(suffixTag));
+      const truncatedStem =
+        sanitizeWorldbookName(truncateUtf8Bytes(safeBase, maxStemBytes)) || 'Workbench_WB';
       candidate = `${truncatedStem}${suffixTag}`;
       suffix++;
     }
@@ -610,7 +629,11 @@ export class HostAssetBridge {
         throw new Error(`新建世界书「${candidate}」回读指纹不匹配，已中止绑定`);
       }
 
-      this.getContext()?.reloadWorldInfoEditor?.(candidate);
+      const liveCtx = this.getContext();
+      if (typeof liveCtx?.updateWorldInfoList === 'function') {
+        await liveCtx.updateWorldInfoList().catch(() => undefined);
+      }
+      liveCtx?.reloadWorldInfoEditor?.(candidate);
       return { name: candidate, worldbook: readBack, fingerprint: actualFingerprint };
     } finally {
       this.endWorldbookWrite(candidate);

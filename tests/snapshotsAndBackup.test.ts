@@ -136,13 +136,13 @@ function makeAsset(
 }
 
 describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-Path Carry-Through', () => {
-  it('locks Initial Baseline forever, enforces rolling cap 12, deduplicates identical hashes, cleans orphans, and handles character_book stripping rules', async () => {
+  it('locks Initial Baseline forever, enforces rolling cap 12, deduplicates identical hashes, cleans orphans, and unconditionally retains data.character_book', async () => {
     const storage = createInMemoryStorage();
     const repo = new SnapshotRepository(storage);
     const avatar = '爱丽丝 (1).png';
     const cardKey = deriveCardKey(avatar);
 
-    // 1. Baseline snapshot with loaded worldbook: strips json_data & data.character_book
+    // 1. Baseline snapshot with loaded worldbook: strips ONLY json_data and unconditionally retains data.character_book
     const initialAsset = makeAsset(avatar, 'V0', { withWb: true, withCharacterBook: true });
     const baseRes = await repo.ensureInitialBaseline(initialAsset);
     expect(baseRes?.status).toBe('created');
@@ -152,15 +152,15 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
     const baseDoc = await repo.loadSnapshotDocument(avatar, baselineId);
     expect(baseDoc).not.toBeNull();
     expect('json_data' in baseDoc!.card).toBe(false);
-    expect('character_book' in (baseDoc!.card.data ?? {})).toBe(false);
+    expect(baseDoc!.card.data?.character_book).toEqual(initialAsset.card.data?.character_book);
 
-    // Unbound card snapshot PRESERVES data.character_book (only copy!)
+    // Unbound card snapshot ALSO retains data.character_book verbatim
     const unboundAsset = makeAsset('Unbound.png', 'Unbound V0', { withWb: false, withCharacterBook: true });
     const unboundRes = await repo.ensureInitialBaseline(unboundAsset);
     expect(unboundRes?.status).toBe('created');
     if (unboundRes?.status === 'created') {
       const unboundDoc = await repo.loadSnapshotDocument('Unbound.png', unboundRes.snapshot.id);
-      expect(unboundDoc?.card.data?.character_book).toBeDefined();
+      expect(unboundDoc?.card.data?.character_book).toEqual(unboundAsset.card.data?.character_book);
     }
 
     // 2. Identical content hash deduplicates without writing a second rolling file
@@ -1982,5 +1982,639 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
     expect(store.isWritingAsset.value).toBe(false);
 
     await store.dispose();
+  });
+
+  it('§2.1: enforces targetAvatar ownership across unbind, boundCard.missing direct rebind, CHARACTER_RENAMED on unbound active & inactive threads, explicit rebaseline, and force-overwrite', async () => {
+    const storage = createInMemoryStorage('server_files');
+    const diskCards = new Map<string, RawCharacterCard>([
+      ['Alice.png', JSON.parse(JSON.stringify(makeAsset('Alice.png', 'Alice V0', { worldName: 'Alice_WB' }).card))],
+      ['Bob.png', JSON.parse(JSON.stringify(makeAsset('Bob.png', 'Bob V0', { worldName: 'Bob_WB' }).card))],
+    ]);
+    diskCards.get('Bob.png')!.name = 'Bob';
+    diskCards.get('Bob.png')!.data!.name = 'Bob';
+    diskCards.get('Bob.png')!.data!.alternate_greetings = ['Bob Alt 0'];
+    diskCards.get('Bob.png')!.data!.extensions!.regex_scripts = [];
+
+    const diskWbs = new Map<string, RawWorldbookData>([
+      ['Alice_WB', JSON.parse(JSON.stringify(makeAsset('Alice.png', 'Alice V0', { worldName: 'Alice_WB' }).worldbook!))],
+      ['Bob_WB', JSON.parse(JSON.stringify(makeAsset('Bob.png', 'Bob V0', { worldName: 'Bob_WB' }).worldbook!))],
+    ]);
+
+    const eventHandlers = new Map<string, Set<(...args: unknown[]) => void>>();
+    const eventSource = {
+      on(ev: string, fn: (...args: unknown[]) => void) {
+        if (!eventHandlers.has(ev)) eventHandlers.set(ev, new Set());
+        eventHandlers.get(ev)!.add(fn);
+      },
+      removeListener(ev: string, fn: (...args: unknown[]) => void) {
+        eventHandlers.get(ev)?.delete(fn);
+      },
+      emit(ev: string, ...args: unknown[]) {
+        for (const fn of eventHandlers.get(ev) ?? []) {
+          fn(...args);
+        }
+      },
+    };
+
+    function applyMerge(target: Record<string, unknown>, patch: Record<string, unknown>) {
+      for (const [k, v] of Object.entries(patch)) {
+        if (k === 'avatar') continue;
+        if (v === DEFAULT_UNSET_SENTINEL) {
+          delete target[k];
+        } else if (Array.isArray(v)) {
+          target[k] = JSON.parse(JSON.stringify(v));
+        } else if (v && typeof v === 'object') {
+          if (!target[k] || typeof target[k] !== 'object' || Array.isArray(target[k])) {
+            target[k] = {};
+          }
+          applyMerge(target[k] as Record<string, unknown>, v as Record<string, unknown>);
+        } else {
+          target[k] = v;
+        }
+      }
+    }
+
+    const context: SillyTavernContext = {
+      characters: [
+        { avatar: 'Alice.png', name: 'Alice' },
+        { avatar: 'Bob.png', name: 'Bob' },
+      ],
+      constants: { unset: DEFAULT_UNSET_SENTINEL },
+      eventSource: eventSource as never,
+      eventTypes: {
+        CHARACTER_RENAMED: 'character_renamed',
+        CHARACTER_DELETED: 'characterDeleted',
+        CHARACTER_EDITED: 'character_edited',
+        WORLDINFO_UPDATED: 'worldinfo_updated',
+      },
+      getRequestHeaders: () => ({}),
+      updateWorldInfoList: vi.fn(async () => undefined),
+      getWorldInfoNames: () => Array.from(diskWbs.keys()),
+      saveWorldInfo: vi.fn(async (n: string, d: RawWorldbookData) => {
+        diskWbs.set(n, JSON.parse(JSON.stringify(d)));
+      }),
+      reloadWorldInfoEditor: vi.fn(),
+      getOneCharacter: vi.fn(async () => undefined),
+      getCharacters: vi.fn(async () => undefined),
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (url === '/api/settings/get') {
+        return new Response(JSON.stringify({ world_names: Array.from(diskWbs.keys()) }), { status: 200 });
+      }
+      if (url === '/api/characters/get') {
+        const c = diskCards.get(body.avatar_url);
+        return c ? new Response(JSON.stringify(c), { status: 200 }) : new Response('404', { status: 404 });
+      }
+      if (url === '/api/characters/merge-attributes') {
+        const c = diskCards.get(body.avatar);
+        if (!c) return new Response('404', { status: 404 });
+        applyMerge(c as Record<string, unknown>, body);
+        return new Response('OK', { status: 200 });
+      }
+      if (url === '/api/worldinfo/get') {
+        return new Response(JSON.stringify(diskWbs.get(body.name) ?? { entries: {} }), { status: 200 });
+      }
+      return new Response('404', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const bridge = new HostAssetBridge({ fetchImpl, getContext: () => context });
+    const fakeChannel = {
+      checkCapability: () => ({ available: true, reason: null }),
+      generate: vi.fn(async () => ({
+        content: `<cw_patch>${JSON.stringify({
+          ops: [
+            { kind: 'greeting_add', value: 'Alice Exclusive Greeting', summary: 'Add Alice greeting' },
+            {
+              kind: 'regex_add',
+              script: { scriptName: 'AliceRx', findRegex: '/alice/g', replaceString: 'ALICE' },
+              summary: 'Add Alice regex',
+            },
+          ],
+        })}</cw_patch>`,
+        reasoning: '',
+        aborted: false,
+      })),
+    };
+
+    const store = createWorkbenchStore({
+      hostAssetBridge: bridge,
+      channel: fakeChannel as never,
+      storageFactory: () => storage,
+    });
+    await store.initialize();
+
+    // 1. Bind Thread 1 to Alice.png and generate greeting_add + regex_add via <cw_patch>
+    await store.bindActiveThreadToExistingCard('Alice.png', 'Alice');
+    const thread1Id = store.activeThread.value.id;
+    store.setAuthoringMode('patch');
+    await store.sendUserMessage('Add greeting and regex for Alice');
+
+    expect(store.stagingDiffItems.value).toHaveLength(2);
+    expect(store.stagingDiffItems.value[0].targetAvatar).toBe('Alice.png');
+    expect(store.stagingDiffItems.value[1].targetAvatar).toBe('Alice.png');
+
+    // Also add an unstamped legacy pending greeting_add to verify unbind self-healing stamp
+    store.activeThread.value.stagingDiff!.push({
+      id: 'legacy_no_avatar',
+      op: { kind: 'greeting_add', value: 'Legacy Alice Greeting' },
+      summary: 'Legacy unstamped greeting_add',
+      selected: true,
+      status: 'pending',
+      createdAt: 5,
+      updatedAt: 5,
+    });
+
+    // 2. Unbind -> rebind to Bob.png -> applySelectedStagingDiff MUST block ALL items as cross-card conflict with ZERO Bob writes
+    await store.unbindActiveThreadCard();
+    expect(store.stagingDiffItems.value.every((i) => i.targetAvatar === 'Alice.png')).toBe(true);
+
+    await store.bindActiveThreadToExistingCard('Bob.png', 'Bob');
+    const crossCardBlocked = await store.applySelectedStagingDiff();
+    expect(crossCardBlocked.status).toBe('conflict');
+    if (crossCardBlocked.status === 'conflict') {
+      expect(crossCardBlocked.conflicts).toHaveLength(3);
+      for (const c of crossCardBlocked.conflicts) {
+        expect(c.reason).toContain('Alice.png');
+        expect(c.reason).toContain('Bob.png');
+      }
+    }
+    expect(diskCards.get('Bob.png')!.data?.alternate_greetings).toEqual(['Bob Alt 0']);
+    expect(diskCards.get('Bob.png')!.data?.extensions?.regex_scripts).toEqual([]);
+
+    // 3. Verify `boundCard.missing` direct rebind (without unbind!) also stamps legacy items & blocks cross-card write
+    await store.createThread('Missing Rebind Thread');
+    const missingThreadId = store.activeThread.value.id;
+    await store.bindActiveThreadToExistingCard('Alice.png', 'Alice');
+    store.activeThread.value.stagingDiff = [
+      {
+        id: 'missing_legacy_add',
+        op: { kind: 'greeting_add', value: 'From Missing Alice' },
+        summary: 'Unstamped before missing direct rebind',
+        selected: true,
+        status: 'pending',
+        createdAt: 10,
+        updatedAt: 10,
+      },
+    ];
+    store.activeThread.value.boundCard = { avatar: 'Alice.png', displayName: 'Alice', missing: true };
+    await store.bindActiveThreadToExistingCard('Bob.png', 'Bob');
+    expect(store.stagingDiffItems.value[0].targetAvatar).toBe('Alice.png');
+    const missingRebindBlocked = await store.applySelectedStagingDiff();
+    expect(missingRebindBlocked.status).toBe('conflict');
+    expect(diskCards.get('Bob.png')!.data?.alternate_greetings).toEqual(['Bob Alt 0']);
+
+    // 4. Test CHARACTER_RENAMED (Alice.png -> Alice_New.png) while Thread 1 is UNBOUND and missingThread is INACTIVE & bound to Bob!
+    await store.selectThread(thread1Id);
+    await store.unbindActiveThreadCard();
+    expect(store.activeThread.value.boundCard).toBeNull();
+
+    // Perform rename on mock disk
+    const renamedAlice = JSON.parse(JSON.stringify(diskCards.get('Alice.png')!)) as RawCharacterCard;
+    renamedAlice.avatar = 'Alice_New.png';
+    diskCards.delete('Alice.png');
+    diskCards.set('Alice_New.png', renamedAlice);
+
+    eventSource.emit('character_renamed', 'Alice.png', 'Alice_New.png');
+    await new Promise((r) => setTimeout(r, 30));
+    await store.flushSaves();
+
+    // Active UNBOUND thread's pending proposals MUST have migrated to Alice_New.png
+    expect(store.stagingDiffItems.value.every((i) => i.targetAvatar === 'Alice_New.png')).toBe(true);
+    // Inactive thread bound to Bob MUST ALSO have its Alice-owned proposal migrated to Alice_New.png on disk!
+    const inactiveReloaded = await new ThreadRepository(storage).loadThread(missingThreadId);
+    expect(inactiveReloaded.status).toBe('ok');
+    if (inactiveReloaded.status === 'ok') {
+      expect(inactiveReloaded.thread.stagingDiff?.[0].targetAvatar).toBe('Alice_New.png');
+    }
+
+    // Rebind active thread back to Alice_New.png -> proposals now apply cleanly!
+    await store.bindActiveThreadToExistingCard('Alice_New.png', 'Alice');
+    const appliedAfterRename = await store.applySelectedStagingDiff();
+    expect(appliedAfterRename.status).toBe('ok');
+    expect(diskCards.get('Alice_New.png')!.data?.alternate_greetings).toContain('Alice Exclusive Greeting');
+    expect(diskCards.get('Alice_New.png')!.data?.extensions?.regex_scripts?.some((r) => r.scriptName === 'AliceRx')).toBe(true);
+
+    // 5. On Bob.png: explicit rebaselineDiffItem updates targetAvatar & rechecks bounds; force-overwrite explicitly allows apply
+    await store.selectThread(missingThreadId);
+    expect(store.activeThread.value.boundCard?.avatar).toBe('Bob.png');
+
+    // Add an out-of-bounds greeting_update and a regex_add both owned by Alice_New.png
+    store.activeThread.value.stagingDiff!.push(
+      {
+        id: 'oob_greet_update',
+        targetAvatar: 'Alice_New.png',
+        op: {
+          kind: 'greeting_update',
+          index: 5,
+          edit: { mode: 'full', value: 'OOB' },
+          expectedBefore: 'Old 5',
+        },
+        summary: 'Out-of-bounds greeting #5',
+        selected: false,
+        status: 'conflict',
+        conflictReason: '目标角色卡不匹配',
+        createdAt: 11,
+        updatedAt: 11,
+      },
+      {
+        id: 'force_rx_add',
+        targetAvatar: 'Alice_New.png',
+        op: {
+          kind: 'regex_add',
+          script: { scriptName: 'ForcedBobRx', findRegex: '/bob/g', replaceString: 'BOB' },
+        },
+        summary: 'Forced regex add',
+        selected: false,
+        status: 'conflict',
+        conflictReason: '目标角色卡不匹配',
+        createdAt: 12,
+        updatedAt: 12,
+      },
+    );
+
+    // Rebaseline valid greeting_add to Bob.png -> clears conflict and applies!
+    store.rebaselineDiffItem('missing_legacy_add');
+    const rebaselinedAdd = store.stagingDiffItems.value.find((i) => i.id === 'missing_legacy_add')!;
+    expect(rebaselinedAdd.targetAvatar).toBe('Bob.png');
+    expect(rebaselinedAdd.status).toBe('pending');
+
+    // Rebaseline out-of-bounds greeting_update #5 -> targetAvatar becomes Bob.png, but immediate recheck honestly keeps conflict!
+    store.rebaselineDiffItem('oob_greet_update');
+    const rebaselinedOob = store.stagingDiffItems.value.find((i) => i.id === 'oob_greet_update')!;
+    expect(rebaselinedOob.targetAvatar).toBe('Bob.png');
+    expect(rebaselinedOob.status).toBe('conflict');
+    expect(rebaselinedOob.conflictReason).toContain('#5');
+
+    // Apply rebaselined greeting_add cleanly to Bob.png
+    const bobApplyRebaselined = await store.applySelectedStagingDiff();
+    expect(bobApplyRebaselined.status).toBe('ok');
+    expect(diskCards.get('Bob.png')!.data?.alternate_greetings).toEqual(['Bob Alt 0', 'From Missing Alice']);
+
+    // Explicitly force-overwrite cross-card regex_add onto Bob.png
+    store.toggleDiffItemSelected('force_rx_add');
+    const bobForced = await store.applySelectedStagingDiff({
+      forceOverwriteConflictIds: ['force_rx_add'],
+    });
+    expect(bobForced.status).toBe('ok');
+    expect(
+      diskCards.get('Bob.png')!.data?.extensions?.regex_scripts?.some((r) => r.scriptName === 'ForcedBobRx'),
+    ).toBe(true);
+
+    // 6. Verify targetAvatar survives backup export -> merge-restore round-trip
+    const transfer = new AssetTransferService();
+    const exported = await transfer.buildExportBundle(storage, null, null, { includeSnapshots: false });
+    const restoredStorage = createInMemoryStorage('indexeddb');
+    const restored = await transfer.restoreBackupJson(restoredStorage, exported.json);
+    expect(restored.ok).toBe(true);
+    const loadedBack = await new ThreadRepository(restoredStorage).loadThread(missingThreadId);
+    expect(loadedBack.status).toBe('ok');
+    if (loadedBack.status === 'ok') {
+      expect(loadedBack.thread.stagingDiff?.find((i) => i.id === 'oob_greet_update')?.targetAvatar).toBe(
+        'Bob.png',
+      );
+    }
+
+    await store.dispose();
+  });
+
+  it('§2.3: retains differing data.character_book alongside WB_Main on rollback, and passes ST-verified read-back & full-card field retention on deleted-card saveAsNewCardCopy', async () => {
+    const storage = createInMemoryStorage('server_files');
+    const snapRepo = new SnapshotRepository(storage);
+
+    const embeddedBook = {
+      name: 'UniqueEmbeddedBook',
+      extensions: { book_flag: true },
+      entries: [{ id: 7, content: 'Unique embedded lore distinct from WB_Main', keys: ['emb'] }],
+    };
+
+    const diskCards = new Map<string, RawCharacterCard>([
+      [
+        'HeroV3.png',
+        {
+          avatar: 'HeroV3.png',
+          name: 'HeroV3',
+          description: 'V3 Hero Desc',
+          personality: 'Brave',
+          scenario: 'Citadel',
+          first_mes: 'Greetings!',
+          mes_example: '<START>\nHero: Hi',
+          creatorcomment: 'Author notes V3',
+          fav: true,
+          tags: ['fantasy', 'v3_card'],
+          spec: 'chara_card_v3',
+          spec_version: '3.0',
+          custom_v3_root: 'keep_root_value',
+          chat_size: 98765,
+          data_size: 4321,
+          date_last_chat: 1700000000000,
+          date_added: 1690000000000,
+          create_date: '2026-01-01T00:00:00.000Z',
+          chat: 'HeroV3 - 2026-01-01',
+          data: {
+            name: 'HeroV3',
+            description: 'V3 Hero Desc',
+            personality: 'Brave',
+            scenario: 'Citadel',
+            first_mes: 'Greetings!',
+            mes_example: '<START>\nHero: Hi',
+            creator_notes: 'Author notes V3',
+            system_prompt: 'Sys V3',
+            post_history_instructions: 'Post V3',
+            creator: 'CreatorX',
+            character_version: '3.1',
+            tags: ['fantasy', 'v3_card'],
+            alternate_greetings: ['Alt V3'],
+            group_only_greetings: ['Group greeting 1', 'Group greeting 2'],
+            nickname: 'HeroNick',
+            character_book: JSON.parse(JSON.stringify(embeddedBook)),
+            extensions: {
+              world: 'WB_Main',
+              fav: true,
+              regex_scripts: [],
+              custom_plugin: { enabled: true, nested: { level: 3 } },
+              // Deliberately omit `talkativeness` to test real ST readFromV2 line-552 behavior!
+            },
+          },
+        },
+      ],
+    ]);
+
+    const diskWbs = new Map<string, RawWorldbookData>([
+      [
+        'WB_Main',
+        {
+          entries: {
+            '0': {
+              uid: 0,
+              key: ['main'],
+              keysecondary: [],
+              comment: 'WB_Main Entry',
+              content: 'Standalone WB_Main content (different from embeddedBook!)',
+              constant: false,
+              selective: true,
+              selectiveLogic: 0,
+              order: 100,
+              position: 0,
+              disable: false,
+              excludeRecursion: false,
+              preventRecursion: false,
+              delayUntilRecursion: 0,
+              depth: 4,
+              role: 0,
+              scanDepth: null,
+            },
+          },
+        },
+      ],
+    ]);
+
+    const recordedMergePayloads: Array<Record<string, unknown>> = [];
+
+    function applyMerge(target: Record<string, unknown>, patch: Record<string, unknown>) {
+      for (const [k, v] of Object.entries(patch)) {
+        if (k === 'avatar') continue;
+        if (v === DEFAULT_UNSET_SENTINEL) {
+          delete target[k];
+        } else if (Array.isArray(v)) {
+          target[k] = JSON.parse(JSON.stringify(v));
+        } else if (v && typeof v === 'object') {
+          if (!target[k] || typeof target[k] !== 'object' || Array.isArray(target[k])) {
+            target[k] = {};
+          }
+          applyMerge(target[k] as Record<string, unknown>, v as Record<string, unknown>);
+        } else {
+          target[k] = v;
+        }
+      }
+    }
+
+    // Mirrors real SillyTavern `processCharacter` + `readFromV2` (including line-552 talkativeness quirk)
+    function simulateRealSTGet(avatar: string, raw: RawCharacterCard): RawCharacterCard {
+      const c = JSON.parse(JSON.stringify(raw)) as RawCharacterCard;
+      const d = (c.data ?? {}) as Record<string, unknown>;
+      const ext = (d.extensions ?? {}) as Record<string, unknown>;
+      // `readFromV2` fieldMappings
+      c.name = (d.name as string) ?? c.name;
+      c.description = (d.description as string) ?? c.description;
+      c.personality = (d.personality as string) ?? c.personality;
+      c.scenario = (d.scenario as string) ?? c.scenario;
+      c.first_mes = (d.first_mes as string) ?? c.first_mes;
+      c.mes_example = (d.mes_example as string) ?? c.mes_example;
+      c.tags = (d.tags as string[]) ?? c.tags;
+      // Exact ST characters.js:526-552 behavior: `v2Value` overwrites even after defaultValue!
+      if (ext.talkativeness === undefined) {
+        delete c.talkativeness;
+      } else {
+        c.talkativeness = ext.talkativeness;
+      }
+      if (ext.fav === undefined) {
+        delete c.fav;
+      } else {
+        c.fav = ext.fav;
+      }
+      // `processCharacter` dynamically recomputed runtime fields
+      c.avatar = avatar;
+      c.json_data = JSON.stringify(raw);
+      c.date_added = Date.now();
+      c.date_last_chat = 1711111111111;
+      c.chat_size = 55555;
+      c.data_size = 9999;
+      c.create_date = c.create_date || '2026-02-02T00:00:00.000Z';
+      c.chat = c.chat ?? `${c.name} - 2026-02-02`;
+      return c;
+    }
+
+    // Mirrors real SillyTavern `TavernCardValidator.validate()`
+    function validateLikeST(card: Record<string, unknown>): string | null {
+      const v1Req = ['name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example'];
+      if (v1Req.every((f) => Object.prototype.hasOwnProperty.call(card, f))) {
+        return null;
+      }
+      const d = card.data as Record<string, unknown> | undefined;
+      if (card.spec === 'chara_card_v3' && Number(card.spec_version) >= 3 && d && typeof d === 'object') {
+        return null;
+      }
+      return 'TavernCardValidator rejected card';
+    }
+
+    const context: SillyTavernContext = {
+      characters: [{ avatar: 'HeroV3.png', name: 'HeroV3' }],
+      constants: { unset: DEFAULT_UNSET_SENTINEL },
+      getRequestHeaders: () => ({}),
+      updateWorldInfoList: vi.fn(async () => undefined),
+      getWorldInfoNames: () => Array.from(diskWbs.keys()),
+      saveWorldInfo: vi.fn(async (n: string, d: RawWorldbookData) => {
+        diskWbs.set(n, JSON.parse(JSON.stringify(d)));
+      }),
+      reloadWorldInfoEditor: vi.fn(),
+      getOneCharacter: vi.fn(async () => undefined),
+      getCharacters: vi.fn(async () => undefined),
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (url === '/api/settings/get') {
+        return new Response(JSON.stringify({ world_names: Array.from(diskWbs.keys()) }), { status: 200 });
+      }
+      if (url === '/api/characters/get') {
+        const raw = diskCards.get(body.avatar_url);
+        return raw
+          ? new Response(JSON.stringify(simulateRealSTGet(body.avatar_url, raw)), { status: 200 })
+          : new Response('404', { status: 404 });
+      }
+      if (url === '/api/characters/merge-attributes') {
+        recordedMergePayloads.push(JSON.parse(JSON.stringify(body)));
+        const c = diskCards.get(body.avatar);
+        if (!c) return new Response('404', { status: 404 });
+        applyMerge(c as Record<string, unknown>, body);
+        const valErr = validateLikeST(c as Record<string, unknown>);
+        if (valErr) return new Response(JSON.stringify({ error: valErr }), { status: 400 });
+        return new Response('OK', { status: 200 });
+      }
+      if (url === '/api/characters/duplicate') {
+        const src = diskCards.get(body.avatar_url);
+        if (!src) return new Response('404', { status: 404 });
+        const path = `${body.avatar_url.replace(/\.png$/i, '')}_dup.png`;
+        const dup = JSON.parse(JSON.stringify(src)) as RawCharacterCard;
+        dup.avatar = path;
+        diskCards.set(path, dup);
+        return new Response(JSON.stringify({ path }), { status: 200 });
+      }
+      if (url === '/api/characters/create') {
+        // Mirrors real SillyTavern `charaFormatData` default keys (`depth_prompt`, `talkativeness: 0.5`, `fav: false`)
+        const path = `${body.ch_name}.png`;
+        diskCards.set(path, {
+          avatar: path,
+          name: body.ch_name,
+          description: body.description || '',
+          personality: '',
+          scenario: '',
+          first_mes: body.first_mes || '',
+          mes_example: '',
+          creatorcomment: '',
+          talkativeness: 0.5,
+          fav: false,
+          tags: [],
+          spec: 'chara_card_v2',
+          spec_version: '2.0',
+          data: {
+            name: body.ch_name,
+            description: body.description || '',
+            personality: '',
+            scenario: '',
+            first_mes: body.first_mes || '',
+            mes_example: '',
+            creator_notes: '',
+            system_prompt: '',
+            post_history_instructions: '',
+            tags: [],
+            creator: '',
+            character_version: '',
+            alternate_greetings: [],
+            extensions: {
+              talkativeness: 0.5,
+              fav: false,
+              world: '',
+              depth_prompt: { prompt: '', depth: 4, role: 'system' },
+            },
+          },
+        });
+        return new Response(path, { status: 200 });
+      }
+      if (url === '/api/worldinfo/get') {
+        return new Response(JSON.stringify(diskWbs.get(body.name) ?? { entries: {} }), { status: 200 });
+      }
+      if (url === '/api/worldinfo/edit') {
+        diskWbs.set(body.name, JSON.parse(JSON.stringify(body.data)));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response('404', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const bridge = new HostAssetBridge({ fetchImpl, getContext: () => context });
+    const tx = new AssetWriteTransaction(bridge, () => snapRepo);
+
+    // 1. Capture snapshot when BOTH WB_Main AND differing embedded `data.character_book` exist
+    const fresh = await bridge.readFreshBoundAsset('HeroV3.png');
+    expect(fresh.status).toBe('ok');
+    if (fresh.status !== 'ok') return;
+
+    const baseRes = await snapRepo.ensureInitialBaseline(fresh.asset);
+    expect(baseRes?.status).toBe('created');
+    if (!baseRes || baseRes.status !== 'created') return;
+    const snapDoc = (await snapRepo.loadSnapshotDocument('HeroV3.png', baseRes.snapshot.id))!;
+
+    // Snapshot MUST preserve embedded `data.character_book` verbatim even though WB_Main is loaded!
+    expect(snapDoc.card.data?.character_book).toEqual(embeddedBook);
+    expect(snapDoc.worldbook?.entries['0'].content).toContain('Standalone WB_Main');
+
+    // 2. Delete embedded `character_book` & mutate custom plugin on disk, then rollback -> MUST restore embedded `character_book` cleanly!
+    delete diskCards.get('HeroV3.png')!.data!.character_book;
+    (diskCards.get('HeroV3.png')!.data!.extensions as Record<string, unknown>).extra_stale = 'remove_me';
+    diskCards.get('HeroV3.png')!.data!.tags = ['keep_current_tag_on_rollback'];
+    diskCards.get('HeroV3.png')!.data!.extensions!.fav = false;
+
+    const rb = await tx.executeRollback({ avatar: 'HeroV3.png', snapshotDoc: snapDoc });
+    expect(rb.status).toBe('ok');
+    const afterRb = diskCards.get('HeroV3.png')!;
+    expect(afterRb.data?.character_book).toEqual(embeddedBook);
+    expect((afterRb.data?.extensions as Record<string, unknown>).extra_stale).toBeUndefined();
+    expect((afterRb.data?.extensions as Record<string, unknown>).custom_plugin).toEqual({
+      enabled: true,
+      nested: { level: 3 },
+    });
+    // Rollback preserves operational metadata (`tags`, `fav`)
+    expect(afterRb.data?.tags).toEqual(['keep_current_tag_on_rollback']);
+    expect(afterRb.data?.extensions?.fav).toBe(false);
+
+    // 3. Delete original card on disk -> Save-as-Copy from snapshot degrades to `/api/characters/create`
+    //    MUST pass real ST `processCharacter` + `readFromV2` + `TavernCardValidator` + `verifyCardMatchesMergePayload`!
+    recordedMergePayloads.length = 0;
+    diskCards.delete('HeroV3.png');
+
+    const recoveredCopy = await tx.saveAsNewCardCopy({
+      sourceAvatar: 'HeroV3.png',
+      newName: 'HeroV3Recovered',
+      sourceCard: snapDoc.card,
+      sourceWorldbook: snapDoc.worldbook,
+    });
+    expect(recoveredCopy.ok).toBe(true);
+    if (!recoveredCopy.ok) return;
+    expect(recoveredCopy.usedFallbackCreate).toBe(true);
+    expect(recoveredCopy.newAvatar).toBe('HeroV3Recovered.png');
+    expect(recoveredCopy.newWorldbookName).toBe('HeroV3Recovered_WB');
+
+    // Verify merge payload NEVER wrote host runtime stats (`chat_size`, `data_size`, `date_last_chat`, etc.)
+    const copyPayload = recordedMergePayloads[recordedMergePayloads.length - 1];
+    for (const runtimeKey of ['json_data', 'shallow', 'date_added', 'date_last_chat', 'chat_size', 'data_size', 'chat', 'create_date']) {
+      expect(runtimeKey in copyPayload).toBe(false);
+    }
+
+    const newCard = diskCards.get('HeroV3Recovered.png')!;
+    expect(newCard.name).toBe('HeroV3Recovered');
+    expect(newCard.data?.name).toBe('HeroV3Recovered');
+    expect(newCard.fav).toBe(false);
+    expect(newCard.data?.extensions?.fav).toBe(false);
+    expect(newCard.tags).toEqual(['fantasy', 'v3_card']);
+    expect(newCard.data?.tags).toEqual(['fantasy', 'v3_card']);
+    expect(newCard.spec).toBe('chara_card_v3');
+    expect(newCard.spec_version).toBe('3.0');
+    expect(newCard.custom_v3_root).toBe('keep_root_value');
+    expect(newCard.data?.group_only_greetings).toEqual(['Group greeting 1', 'Group greeting 2']);
+    expect(newCard.data?.nickname).toBe('HeroNick');
+    expect(newCard.data?.character_book).toEqual(embeddedBook);
+    expect((newCard.data?.extensions as Record<string, unknown>).custom_plugin).toEqual({
+      enabled: true,
+      nested: { level: 3 },
+    });
+    // Stale default `depth_prompt` and `talkativeness` from `/api/characters/create` cleaned up cleanly!
+    expect('depth_prompt' in (newCard.data?.extensions ?? {})).toBe(false);
+    expect('talkativeness' in (newCard.data?.extensions ?? {})).toBe(false);
+    // Standalone worldbook also cloned & isolated!
+    expect(diskWbs.get('HeroV3Recovered_WB')?.entries['0'].content).toContain('Standalone WB_Main');
   });
 });

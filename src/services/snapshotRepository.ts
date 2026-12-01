@@ -35,22 +35,15 @@ export type CreateSnapshotResult =
   | { status: 'deduplicated'; existingId: string; index: CardSnapshotIndex };
 
 /**
- * Prepares a lossless snapshot copy of a character card:
- * - Removes redundant `json_data`.
- * - Removes `data.character_book` ONLY when primary worldbook is bound and loaded
- *   (SillyTavern regenerates it on export from the bound worldbook); preserves
- *   `data.character_book` verbatim when no primary worldbook is loaded.
+ * Prepares a full-fidelity snapshot copy of a character card:
+ * - Removes ONLY redundant serialized mirror string `json_data`.
+ * - Unconditionally retains `data.character_book` and all top-level / `data.*` / `data.extensions.*`
+ *   fields verbatim (even when a standalone primary worldbook is also bound and loaded).
  */
-export function sanitizeCardForSnapshot(
-  card: RawCharacterCard,
-  hasLoadedPrimaryWorldbook: boolean,
-): RawCharacterCard {
+export function sanitizeCardForSnapshot(card: RawCharacterCard): RawCharacterCard {
   const copy = deepClone(card);
   if ('json_data' in copy) {
     delete copy.json_data;
-  }
-  if (hasLoadedPrimaryWorldbook && copy.data && 'character_book' in copy.data) {
-    delete copy.data.character_book;
   }
   return copy;
 }
@@ -219,7 +212,7 @@ export class SnapshotRepository {
     };
 
     const hasLoadedWb = asset.primaryWorldbookStatus === 'loaded' && asset.worldbook !== null;
-    const sanitizedCard = sanitizeCardForSnapshot(asset.card, hasLoadedWb);
+    const sanitizedCard = sanitizeCardForSnapshot(asset.card);
     const worldbookCopy = hasLoadedWb && asset.worldbook ? deepClone(asset.worldbook) : null;
     const primaryWorldbookName = asset.primaryWorldbookName || '';
 

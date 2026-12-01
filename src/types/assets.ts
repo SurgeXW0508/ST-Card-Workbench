@@ -248,6 +248,8 @@ export type StagingDiffStatus = 'pending' | 'applied' | 'conflict';
 export interface StagingDiffItem {
   id: string;
   op: PatchOperation;
+  /** Target character card avatar filename locked when the proposal was created/rebaselined */
+  targetAvatar?: string;
   summary: string;
   selected: boolean;
   status: StagingDiffStatus;

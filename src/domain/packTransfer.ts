@@ -12,6 +12,7 @@ import type {
   WorkbenchMessage,
 } from '@/types';
 import {
+  backfillPendingDiffTargetAvatar,
   normalizeAuthoringMode,
   normalizeCardBinding,
   normalizeStagingDiff,
@@ -495,7 +496,10 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
         const authoringMode = normalizeAuthoringMode(rawThread.authoringMode);
         if (authoringMode !== undefined) threadDoc.authoringMode = authoringMode;
         const stagingDiff = normalizeStagingDiff(rawThread.stagingDiff);
-        if (stagingDiff !== undefined) threadDoc.stagingDiff = stagingDiff;
+        if (stagingDiff !== undefined) {
+          backfillPendingDiffTargetAvatar(stagingDiff, boundCard?.avatar);
+          threadDoc.stagingDiff = stagingDiff;
+        }
 
         threads.push(threadDoc);
       });

@@ -438,6 +438,7 @@ function validateAndBuildDiffItem(
   const makeItem = (op: PatchOperation, fallbackSummary: string): StagingDiffItem => ({
     id: generateSafeId('diff'),
     op,
+    targetAvatar: asset.avatar,
     summary: customSummary || fallbackSummary,
     selected: true,
     status: 'pending',

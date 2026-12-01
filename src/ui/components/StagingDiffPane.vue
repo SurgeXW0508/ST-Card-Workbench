@@ -25,12 +25,21 @@ import type { WorkbenchStore } from '@/state/workbenchStore';
 
 const props = defineProps<{
   store: WorkbenchStore;
+  guardUnsaved?: (action: () => void | Promise<void>) => void;
 }>();
 
 const emit = defineEmits<{
   (e: 'open-card-picker'): void;
   (e: 'open-snapshots'): void;
 }>();
+
+function runGuarded(action: () => void | Promise<void>): void {
+  if (props.guardUnsaved) {
+    props.guardUnsaved(action);
+  } else {
+    void action();
+  }
+}
 
 const editingDiffId = ref<string | null>(null);
 const editTextDraft = ref('');
@@ -360,40 +369,50 @@ function saveTweak(item: StagingDiffItem): void {
   editingDiffId.value = null;
 }
 
-async function handleApplySelected(options?: {
+function handleApplySelected(options?: {
   forceOverwriteConflictIds?: string[];
   skipSnapshotOnFailure?: boolean;
-}): Promise<void> {
-  actionNotice.value = null;
-  const outcome = await props.store.applySelectedStagingDiff(options);
-  if (outcome.status === 'ok') {
-    actionNotice.value = {
-      type: 'info',
-      text: `已成功应用 ${outcome.appliedIds.length} 项修改至宿主资产，并已留存写前快照。`,
-    };
-  }
+}): void {
+  runGuarded(async () => {
+    actionNotice.value = null;
+    const outcome = await props.store.applySelectedStagingDiff(options);
+    if (outcome.status === 'ok') {
+      actionNotice.value = {
+        type: 'info',
+        text: `已成功应用 ${outcome.appliedIds.length} 项修改至宿主资产，并已留存写前快照。`,
+      };
+    }
+  });
 }
 
-async function handleForceOverwriteConflicts(): Promise<void> {
+function handleForceOverwriteConflicts(): void {
   const outcome = props.store.lastWriteOutcome.value;
   if (!outcome || outcome.status !== 'conflict') return;
   const conflictIds = outcome.conflicts.map((c) => c.diffId);
-  await handleApplySelected({ forceOverwriteConflictIds: conflictIds });
+  handleApplySelected({ forceOverwriteConflictIds: conflictIds });
 }
 
-async function handleSkipSnapshotAndApply(): Promise<void> {
-  await handleApplySelected({ skipSnapshotOnFailure: true });
+function handleSkipSnapshotAndApply(): void {
+  handleApplySelected({ skipSnapshotOnFailure: true });
 }
 
-async function handleRollbackPartialFailure(snapshotId: string): Promise<void> {
-  actionNotice.value = null;
-  const res = await props.store.rollbackToSnapshot(snapshotId);
-  if (res.status === 'ok') {
-    actionNotice.value = {
-      type: 'info',
-      text: '已回滚至写前快照，角色卡与主世界书已恢复一致。',
-    };
-  }
+function handleRefreshLatest(): void {
+  runGuarded(async () => {
+    await props.store.refreshLatestState();
+  });
+}
+
+function handleRollbackPartialFailure(snapshotId: string): void {
+  runGuarded(async () => {
+    actionNotice.value = null;
+    const res = await props.store.rollbackToSnapshot(snapshotId);
+    if (res.status === 'ok') {
+      actionNotice.value = {
+        type: 'info',
+        text: '已回滚至写前快照，角色卡与主世界书已恢复一致。',
+      };
+    }
+  });
 }
 
 function openSaveCopyForm(): void {
@@ -405,21 +424,30 @@ function openSaveCopyForm(): void {
   showSaveCopyPrompt.value = true;
 }
 
-async function submitSaveAsCopy(): Promise<void> {
-  if (!saveCopyName.value.trim()) return;
-  const res = await props.store.saveAsNewCardCopy({
-    newName: saveCopyName.value.trim(),
-    switchThreadToCopy: saveCopySwitchThread.value,
-  });
-  if (res.ok) {
-    showSaveCopyPrompt.value = false;
-    props.store.clearLastWriteOutcome();
-    actionNotice.value = {
-      type: 'info',
-      text: `已另存为新角色卡副本「${res.newAvatar}」${res.newWorldbookName ? `（独立主世界书：${res.newWorldbookName}）` : ''}。`,
-    };
+function submitSaveAsCopy(): void {
+  const trimmedName = saveCopyName.value.trim();
+  if (!trimmedName) return;
+  const shouldSwitch = saveCopySwitchThread.value;
+  const execute = async () => {
+    const res = await props.store.saveAsNewCardCopy({
+      newName: trimmedName,
+      switchThreadToCopy: shouldSwitch,
+    });
+    if (res.ok) {
+      showSaveCopyPrompt.value = false;
+      props.store.clearLastWriteOutcome();
+      actionNotice.value = {
+        type: 'info',
+        text: `已另存为新角色卡副本「${res.newAvatar}」${res.newWorldbookName ? `（独立主世界书：${res.newWorldbookName}）` : ''}。`,
+      };
+    } else {
+      actionNotice.value = { type: 'danger', text: `另存副本失败：${res.error}` };
+    }
+  };
+  if (shouldSwitch) {
+    runGuarded(execute);
   } else {
-    actionNotice.value = { type: 'danger', text: `另存副本失败：${res.error}` };
+    void execute();
   }
 }
 
@@ -533,7 +561,7 @@ function getKindLabel(op: PatchOperation): string {
             type="button"
             class="st-cw-btn st-cw-btn--sm"
             :disabled="store.isWritingAsset.value || store.isGenerating.value"
-            @click="store.refreshLatestState()"
+            @click="handleRefreshLatest"
           >
             1. 重新加载最新资产
           </button>

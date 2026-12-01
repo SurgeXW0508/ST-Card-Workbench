@@ -55,6 +55,11 @@ export function normalizeStagingDiff(raw: unknown): StagingDiffItem[] | undefine
     if (typeof rec.id !== 'string' || !rec.id.trim()) continue;
     if (!rec.op || typeof rec.op !== 'object') continue;
     const cloned = JSON.parse(JSON.stringify(item)) as StagingDiffItem;
+    if (typeof rec.targetAvatar === 'string' && rec.targetAvatar.trim()) {
+      cloned.targetAvatar = rec.targetAvatar.trim();
+    } else {
+      delete cloned.targetAvatar;
+    }
     cloned.selected = typeof cloned.selected === 'boolean' ? cloned.selected : true;
     cloned.status =
       cloned.status === 'applied' || cloned.status === 'conflict' || cloned.status === 'pending'
@@ -70,6 +75,23 @@ export function normalizeStagingDiff(raw: unknown): StagingDiffItem[] | undefine
     result.push(cloned);
   }
   return result;
+}
+
+/**
+ * Self-heals legacy pending/conflict proposals that lack `targetAvatar` by stamping
+ * the thread's bound card `avatar` so subsequent unbind/rebind flows can never miswrite across cards.
+ */
+export function backfillPendingDiffTargetAvatar(
+  stagingDiff: StagingDiffItem[] | undefined,
+  boundAvatar: string | undefined,
+): void {
+  const avatar = typeof boundAvatar === 'string' ? boundAvatar.trim() : '';
+  if (!avatar || !Array.isArray(stagingDiff)) return;
+  for (const item of stagingDiff) {
+    if (item.status !== 'applied' && (!item.targetAvatar || !item.targetAvatar.trim())) {
+      item.targetAvatar = avatar;
+    }
+  }
 }
 
 /**
@@ -126,6 +148,7 @@ export function normalizeThreadDocument(raw: ThreadDocument): ThreadDocument {
 
   const stagingDiff = normalizeStagingDiff(raw.stagingDiff);
   if (stagingDiff !== undefined) {
+    backfillPendingDiffTargetAvatar(stagingDiff, boundCard?.avatar);
     normalized.stagingDiff = stagingDiff;
   }
 

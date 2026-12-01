@@ -9,7 +9,7 @@ import type {
 import { getCardScopedRegexes } from '@/domain/cardCatalogBuilder';
 import {
   applyOpsToFresh,
-  buildRollbackMergePayload,
+  buildCardRestoreMergePayload,
   deepClone,
   evaluateOpsAgainstFresh,
   verifyCardMatchesMergePayload,
@@ -184,12 +184,13 @@ export class AssetWriteTransaction {
 
       const freshAsset = freshRead.asset;
 
-      // 2. Op-level & primary-worldbook-identity conflict evaluation against fresh data (P1-3 + P1-2)
+      // 2. Op-level, target-avatar & primary-worldbook-identity conflict evaluation against fresh data
       const allConflicts = evaluateOpsAgainstFresh(
         params.items,
         freshAsset.card,
         freshAsset.worldbook,
         freshAsset.primaryWorldbookName,
+        freshAsset.avatar,
       );
       // Preserve sticky conflict items (e.g. post-write unconfirmed read-back on non-idempotent add ops)
       // so blind retries without explicit refresh/rebaseline or forceOverwriteConflictIds never duplicate entries.
@@ -538,18 +539,22 @@ export class AssetWriteTransaction {
         }
       }
 
-      // 2. Restore card content fields & extensions with unset sentinel (preserving embedded character_book whenever no actual standalone worldbook data exists!)
+      // 2. Restore full card content (including data.character_book, group_only_greetings, V2/V3 & custom extensions)
+      //    minus host runtime & operational identity blacklist (`name`, `fav`, `tags`).
       const unsetSentinel = this.bridge.getUnsetSentinel();
-      const { payload, tavernHelperChanged } = buildRollbackMergePayload(
-        params.avatar,
-        freshAsset.card,
-        snapshotDoc.card,
-        resolvedWorldName,
+      const { payload, preUnsetPayload, tavernHelperChanged } = buildCardRestoreMergePayload({
+        mode: 'rollback',
+        avatar: params.avatar,
+        currentCard: freshAsset.card,
+        sourceCard: snapshotDoc.card,
+        targetWorldbookName: resolvedWorldName,
         unsetSentinel,
-        { hasStandaloneWorldbookData: worldbookRestored },
-      );
+      });
 
       try {
+        if (preUnsetPayload) {
+          await this.bridge.mergeCharacterAttributes(params.avatar, preUnsetPayload);
+        }
         await this.bridge.mergeCharacterAttributes(params.avatar, payload);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -777,27 +782,25 @@ export class AssetWriteTransaction {
           newAvatar = await this.bridge.createCharacterCard({ name: newName });
         }
 
-        // 3. Read fresh target copy and write new name + full source content + isolated worldbook / embedded character_book
+        // 3. Read fresh target copy and write new name + full source content (tags, group_only_greetings,
+        //    character_book, V2/V3 & custom extensions, fav=false) + isolated worldbook
         const freshCopy = await this.bridge.readFreshCharacter(newAvatar);
         const currentCopyCard = freshCopy.status === 'ok' ? freshCopy.card : {};
         const unsetSentinel = this.bridge.getUnsetSentinel();
 
-        const { payload } = buildRollbackMergePayload(
-          newAvatar,
-          currentCopyCard,
-          params.sourceCard,
-          newWorldbookName,
+        const { payload, preUnsetPayload } = buildCardRestoreMergePayload({
+          mode: 'save_copy',
+          avatar: newAvatar,
+          currentCard: currentCopyCard,
+          sourceCard: params.sourceCard,
+          targetWorldbookName: newWorldbookName,
+          newName,
           unsetSentinel,
-          { hasStandaloneWorldbookData: Boolean(newWorldbookName) },
-        );
+        });
 
-        payload.name = newName;
-        const dataObj = (payload.data && typeof payload.data === 'object'
-          ? payload.data
-          : {}) as Record<string, unknown>;
-        dataObj.name = newName;
-        payload.data = dataObj;
-
+        if (preUnsetPayload) {
+          await this.bridge.mergeCharacterAttributes(newAvatar, preUnsetPayload);
+        }
         await this.bridge.mergeCharacterAttributes(newAvatar, payload);
 
         // 4. Mandatory post-write read-back verification (P1-4)

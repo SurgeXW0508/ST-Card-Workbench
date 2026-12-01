@@ -342,13 +342,36 @@ function resolveFreshWorldbookName(
   return typeof raw === 'string' ? raw.trim() : '';
 }
 
+function resolveFreshAvatar(
+  freshCard: RawCharacterCard,
+  explicitAvatar?: string,
+): string {
+  if (typeof explicitAvatar === 'string' && explicitAvatar.trim()) {
+    return explicitAvatar.trim();
+  }
+  return typeof freshCard.avatar === 'string' ? freshCard.avatar.trim() : '';
+}
+
 export function evaluateSingleOpAgainstFresh(
   item: StagingDiffItem,
   freshCard: RawCharacterCard,
   freshWorldbook: RawWorldbookData | null,
   freshWorldbookName?: string,
+  freshAvatar?: string,
 ): OpConflictItem | null {
   const { op } = item;
+  const actualAvatar = resolveFreshAvatar(freshCard, freshAvatar);
+  const expectedAvatar = typeof item.targetAvatar === 'string' ? item.targetAvatar.trim() : '';
+  if (expectedAvatar && actualAvatar && expectedAvatar !== actualAvatar) {
+    return {
+      diffId: item.id,
+      summary: item.summary,
+      reason: `目标角色卡不匹配：该提案原归属「${expectedAvatar}」，当前绑定卡为「${actualAvatar}」（禁止跨卡落盘）`,
+      expectedValue: expectedAvatar,
+      actualValue: actualAvatar,
+    };
+  }
+
   const actualWorldbookName = resolveFreshWorldbookName(freshCard, freshWorldbookName);
 
   switch (op.kind) {
@@ -674,6 +697,7 @@ export function evaluateOpsAgainstFresh(
   freshCard: RawCharacterCard,
   freshWorldbook: RawWorldbookData | null,
   freshWorldbookName?: string,
+  freshAvatar?: string,
 ): OpConflictItem[] {
   const conflicts: OpConflictItem[] = [];
   for (const item of items) {
@@ -682,6 +706,7 @@ export function evaluateOpsAgainstFresh(
       freshCard,
       freshWorldbook,
       freshWorldbookName,
+      freshAvatar,
     );
     if (conflict) {
       conflicts.push(conflict);
@@ -1038,10 +1063,298 @@ export function buildDeepMergePatchWithUnset(
 }
 
 /**
- * Builds an exact lossless rollback payload for `/api/characters/merge-attributes`.
- * Restores content fields, alternate greetings, legacy/advanced fields, `regex_scripts`,
- * `tavern_helper` (plus legacy script keys), `depth_prompt`, and `world` binding, while
- * deliberately preserving operational metadata (avatar, fav, tags, chat pointers).
+ * Host transient / dynamically recomputed top-level keys (SillyTavern `processCharacter` + `readFromV2`).
+ * Never written into `/api/characters/merge-attributes` and never emitted as `UNSET_SENTINEL`.
+ */
+const HOST_RUNTIME_TOP_KEYS = new Set<string>([
+  'avatar',
+  'json_data',
+  'shallow',
+  'date_added',
+  'date_last_chat',
+  'chat_size',
+  'data_size',
+  'chat',
+  'create_date',
+]);
+
+/**
+ * Operational identity keys preserved verbatim during in-place rollback (`executeRollback`).
+ */
+const ROLLBACK_EXCLUDED_TOP_KEYS = new Set<string>(['name', 'fav', 'tags']);
+const ROLLBACK_EXCLUDED_DATA_KEYS = new Set<string>(['name', 'tags']);
+const ROLLBACK_EXCLUDED_EXT_KEYS = new Set<string>(['fav']);
+
+export interface CardRestorePayloadParams {
+  mode: 'rollback' | 'save_copy';
+  avatar: string;
+  currentCard: RawCharacterCard;
+  sourceCard: RawCharacterCard;
+  targetWorldbookName: string | null;
+  newName?: string;
+  unsetSentinel?: string;
+}
+
+export interface CardRestorePayloadResult {
+  payload: Record<string, unknown>;
+  /**
+   * Optional preliminary unset payload emitted ONLY when a key flipped from a non-plain-object
+   * (e.g. array/null/primitive) in `currentCard` to a plain object in `sourceCard`, avoiding
+   * SillyTavern `deepMerge`'s non-object target quirk. `null` in the normal case.
+   */
+  preUnsetPayload: Record<string, unknown> | null;
+  tavernHelperChanged: boolean;
+}
+
+function collectTypeFlipPreUnset(
+  currentVal: unknown,
+  targetVal: unknown,
+  unsetSentinel: string,
+): Record<string, unknown> | null {
+  if (!isPlainObject(currentVal) || !isPlainObject(targetVal)) {
+    return null;
+  }
+  const patch: Record<string, unknown> = {};
+  let hasAny = false;
+  for (const [k, nextChild] of Object.entries(targetVal)) {
+    const curChild = currentVal[k];
+    if (isPlainObject(nextChild)) {
+      if (curChild !== undefined && !isPlainObject(curChild)) {
+        patch[k] = unsetSentinel;
+        hasAny = true;
+      } else if (isPlainObject(curChild)) {
+        const nested = collectTypeFlipPreUnset(curChild, nextChild, unsetSentinel);
+        if (nested) {
+          patch[k] = nested;
+          hasAny = true;
+        }
+      }
+    }
+  }
+  return hasAny ? patch : null;
+}
+
+function stripUnsetPaths(
+  currentObj: Record<string, unknown>,
+  unsetPatch: Record<string, unknown>,
+  unsetSentinel: string,
+): Record<string, unknown> {
+  const clone = deepClone(currentObj);
+  const walk = (target: Record<string, unknown>, patch: Record<string, unknown>) => {
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === unsetSentinel) {
+        delete target[k];
+      } else if (isPlainObject(v) && isPlainObject(target[k])) {
+        walk(target[k] as Record<string, unknown>, v);
+      }
+    }
+  };
+  walk(clone, unsetPatch);
+  return clone;
+}
+
+/**
+ * Full-card clone minus host-runtime/operational blacklist restore payload builder
+ * shared by in-place rollback (`executeRollback`) and Save-as-Copy (`saveAsNewCardCopy`,
+ * covering both `/api/characters/duplicate` and deleted-card `/api/characters/create` fallback).
+ *
+ * - Unconditionally preserves `data.character_book`, `data.group_only_greetings`, custom V2/V3
+ *   fields, and all third-party `data.extensions.*` keys from `sourceCard`, while emitting host
+ *   `UNSET_SENTINEL` for stale non-blacklisted keys present only on `currentCard`.
+ * - Excludes host runtime/computed keys (`avatar`, `json_data`, `shallow`, `date_added`,
+ *   `date_last_chat`, `chat_size`, `data_size`, `chat`, `create_date`) from both writes and unsets.
+ * - Keeps V1 mirrors, `spec`/`spec_version`, and V2 `TavernCardValidator` required keys valid,
+ *   and aligns `talkativeness` with SillyTavern `readFromV2` so post-write read-back verification
+ *   always succeeds cleanly against real SillyTavern.
+ */
+export function buildCardRestoreMergePayload(
+  params: CardRestorePayloadParams,
+): CardRestorePayloadResult {
+  const unsetSentinel = params.unsetSentinel ?? DEFAULT_UNSET_SENTINEL;
+  const curObj: Record<string, unknown> = isPlainObject(params.currentCard)
+    ? deepClone(params.currentCard as Record<string, unknown>)
+    : {};
+  const targetObj: Record<string, unknown> = isPlainObject(params.sourceCard)
+    ? deepClone(params.sourceCard as Record<string, unknown>)
+    : {};
+
+  const curDataOrig = isPlainObject(curObj.data) ? (curObj.data as Record<string, unknown>) : null;
+  const srcDataOrig = isPlainObject(targetObj.data) ? (targetObj.data as Record<string, unknown>) : null;
+  const curExtOrig =
+    curDataOrig && isPlainObject(curDataOrig.extensions)
+      ? (curDataOrig.extensions as Record<string, unknown>)
+      : {};
+  const srcExtOrig =
+    srcDataOrig && isPlainObject(srcDataOrig.extensions)
+      ? (srcDataOrig.extensions as Record<string, unknown>)
+      : {};
+
+  // Detect whether tavern_helper scripts/variables actually differ before stripping
+  const curTH = stableStringify({
+    th: curExtOrig.tavern_helper,
+    s: curExtOrig.TavernHelper_scripts,
+    v: curExtOrig.TavernHelper_characterScriptVariables,
+  });
+  const srcTH = stableStringify({
+    th: srcExtOrig.tavern_helper,
+    s: srcExtOrig.TavernHelper_scripts,
+    v: srcExtOrig.TavernHelper_characterScriptVariables,
+  });
+  const tavernHelperChanged = curTH !== srcTH;
+
+  // Ensure target `data` and `data.extensions` are always plain objects (TavernCardValidator V2)
+  if (!isPlainObject(targetObj.data)) {
+    targetObj.data = {};
+  }
+  const targetData = targetObj.data as Record<string, unknown>;
+  if (!isPlainObject(targetData.extensions)) {
+    targetData.extensions = {};
+  }
+  const targetExt = targetData.extensions as Record<string, unknown>;
+
+  const curData = isPlainObject(curObj.data) ? (curObj.data as Record<string, unknown>) : null;
+  const curExt =
+    curData && isPlainObject(curData.extensions)
+      ? (curData.extensions as Record<string, unknown>)
+      : null;
+
+  // 1. Strip common host runtime & dynamically recomputed keys (never write, never unset)
+  for (const key of HOST_RUNTIME_TOP_KEYS) {
+    delete curObj[key];
+    delete targetObj[key];
+  }
+
+  // 2. Mode-specific operational identity rules
+  if (params.mode === 'rollback') {
+    for (const key of ROLLBACK_EXCLUDED_TOP_KEYS) {
+      delete curObj[key];
+      delete targetObj[key];
+    }
+    for (const key of ROLLBACK_EXCLUDED_DATA_KEYS) {
+      if (curData) delete curData[key];
+      delete targetData[key];
+    }
+    for (const key of ROLLBACK_EXCLUDED_EXT_KEYS) {
+      if (curExt) delete curExt[key];
+      delete targetExt[key];
+    }
+  } else {
+    const copyName = (params.newName ?? getCardTextField(params.sourceCard, 'name')).trim();
+    targetObj.name = copyName;
+    targetData.name = copyName;
+    targetObj.fav = false;
+    targetExt.fav = false;
+
+    const sourceTags = Array.isArray(srcDataOrig?.tags)
+      ? deepClone(srcDataOrig.tags)
+      : Array.isArray(params.sourceCard?.tags)
+        ? deepClone(params.sourceCard.tags)
+        : [];
+    targetObj.tags = deepClone(sourceTags);
+    targetData.tags = deepClone(sourceTags);
+  }
+
+  // 3. Preserve `spec` / `spec_version` (never send UNSET_SENTINEL for them)
+  if (typeof params.sourceCard?.spec === 'string' && params.sourceCard.spec.trim()) {
+    targetObj.spec = params.sourceCard.spec;
+  } else {
+    delete curObj.spec;
+    delete targetObj.spec;
+  }
+  if (
+    typeof params.sourceCard?.spec_version === 'string' &&
+    params.sourceCard.spec_version.trim()
+  ) {
+    targetObj.spec_version = params.sourceCard.spec_version;
+  } else {
+    delete curObj.spec_version;
+    delete targetObj.spec_version;
+  }
+
+  // 4. Guarantee V1 mirrors, `creatorcomment`, and V2 TavernCardValidator required content keys
+  const desc = getCardTextField(params.sourceCard, 'description');
+  const firstMes = getCardTextField(params.sourceCard, 'first_mes');
+  const personality = getCardTextField(params.sourceCard, 'personality');
+  const scenario = getCardTextField(params.sourceCard, 'scenario');
+  const mesExample = getCardTextField(params.sourceCard, 'mes_example');
+  const creatorNotes = getCardTextField(params.sourceCard, 'creator_notes');
+  const creator = getCardTextField(params.sourceCard, 'creator');
+  const charVersion = getCardTextField(params.sourceCard, 'character_version');
+  const sysPrompt = getCardTextField(params.sourceCard, 'system_prompt');
+  const postHistory = getCardTextField(params.sourceCard, 'post_history_instructions');
+  const altGreetings = getCardAlternateGreetings(params.sourceCard);
+
+  targetObj.description = desc;
+  targetObj.first_mes = firstMes;
+  targetObj.personality = personality;
+  targetObj.scenario = scenario;
+  targetObj.mes_example = mesExample;
+  targetObj.creatorcomment = creatorNotes;
+
+  targetData.description = desc;
+  targetData.first_mes = firstMes;
+  targetData.personality = personality;
+  targetData.scenario = scenario;
+  targetData.mes_example = mesExample;
+  targetData.creator_notes = creatorNotes;
+  targetData.creator = creator;
+  targetData.character_version = charVersion;
+  targetData.system_prompt = sysPrompt;
+  targetData.post_history_instructions = postHistory;
+  targetData.alternate_greetings = [...altGreetings];
+
+  // 5. Primary worldbook pointer (`data.extensions.world`)
+  if (params.mode === 'save_copy') {
+    targetExt.world = params.targetWorldbookName ?? '';
+  } else if (params.targetWorldbookName !== null) {
+    targetExt.world = params.targetWorldbookName;
+  } else if ('world' in srcExtOrig && srcExtOrig.world !== undefined) {
+    targetExt.world = deepClone(srcExtOrig.world);
+  } else {
+    delete targetExt.world;
+  }
+
+  // 6. Align `talkativeness` with SillyTavern `readFromV2`:
+  //    - When `data.extensions.talkativeness` is present on `sourceCard`, mirror the exact value to both
+  //      `data.extensions.talkativeness` and top-level `talkativeness`.
+  //    - When absent on `sourceCard`, let `buildDeepMergePatchWithUnset` unset `data.extensions.talkativeness`
+  //      if present on `currentCard`, and omit top-level `talkativeness` from the merge/verify payload
+  //      (in SillyTavern `readFromV2`, missing `extensions.talkativeness` overwrites top-level `talkativeness`
+  //      to `undefined` on read-back—or backfills `0.5` if patched—so omitting top-level guarantees exact verification).
+  if (srcExtOrig.talkativeness !== undefined) {
+    targetExt.talkativeness = deepClone(srcExtOrig.talkativeness);
+    targetObj.talkativeness = deepClone(srcExtOrig.talkativeness);
+  } else {
+    delete targetExt.talkativeness;
+    delete curObj.talkativeness;
+    delete targetObj.talkativeness;
+  }
+
+  // 7. Compute optional pre-unset for non-plain-object -> plain-object type flips & final exact diff payload
+  const preUnsetInner = collectTypeFlipPreUnset(curObj, targetObj, unsetSentinel);
+  const preUnsetPayload = preUnsetInner ? { avatar: params.avatar, ...preUnsetInner } : null;
+  const effectiveCur = preUnsetInner ? stripUnsetPaths(curObj, preUnsetInner, unsetSentinel) : curObj;
+
+  const mergedPatch = buildDeepMergePatchWithUnset(
+    effectiveCur,
+    targetObj,
+    unsetSentinel,
+  ) as Record<string, unknown>;
+
+  const payload: Record<string, unknown> = {
+    avatar: params.avatar,
+    ...mergedPatch,
+  };
+
+  return {
+    payload,
+    preUnsetPayload,
+    tavernHelperChanged,
+  };
+}
+
+/**
+ * Convenience wrapper building an in-place rollback payload via `buildCardRestoreMergePayload`.
  */
 export function buildRollbackMergePayload(
   avatar: string,
@@ -1049,117 +1362,15 @@ export function buildRollbackMergePayload(
   snapshotCard: RawCharacterCard,
   targetWorldbookName: string | null,
   unsetSentinel = DEFAULT_UNSET_SENTINEL,
-  options: { hasStandaloneWorldbookData?: boolean } = {},
-): { payload: Record<string, unknown>; tavernHelperChanged: boolean } {
-  const desc = getCardTextField(snapshotCard, 'description');
-  const firstMes = getCardTextField(snapshotCard, 'first_mes');
-  const personality = getCardTextField(snapshotCard, 'personality');
-  const scenario = getCardTextField(snapshotCard, 'scenario');
-  const mesExample = getCardTextField(snapshotCard, 'mes_example');
-  const creatorNotes = getCardTextField(snapshotCard, 'creator_notes');
-  const creator = getCardTextField(snapshotCard, 'creator');
-  const charVersion = getCardTextField(snapshotCard, 'character_version');
-  const sysPrompt = getCardTextField(snapshotCard, 'system_prompt');
-  const postHistory = getCardTextField(snapshotCard, 'post_history_instructions');
-  const altGreetings = getCardAlternateGreetings(snapshotCard);
-
-  const curExt = (isPlainObject(currentCard.data?.extensions)
-    ? currentCard.data?.extensions
-    : {}) as Record<string, unknown>;
-  const snapExt = (isPlainObject(snapshotCard.data?.extensions)
-    ? snapshotCard.data?.extensions
-    : {}) as Record<string, unknown>;
-
-  const extPatch: Record<string, unknown> = {};
-
-  // World binding
-  if (targetWorldbookName !== null) {
-    extPatch.world = targetWorldbookName;
-  } else if ('world' in snapExt) {
-    extPatch.world = snapExt.world;
-  } else if ('world' in curExt) {
-    extPatch.world = unsetSentinel;
-  }
-
-  // Managed content extension keys: exact restore or unset if absent in snapshot
-  const managedExtKeys = [
-    'regex_scripts',
-    'tavern_helper',
-    'TavernHelper_scripts',
-    'TavernHelper_characterScriptVariables',
-    'depth_prompt',
-  ] as const;
-
-  for (const key of managedExtKeys) {
-    const patch = buildDeepMergePatchWithUnset(curExt[key], snapExt[key], unsetSentinel);
-    if (patch !== undefined) {
-      extPatch[key] = patch;
-    }
-  }
-
-  // Detect whether tavern_helper scripts/variables actually differ
-  const curTH = stableStringify({
-    th: curExt.tavern_helper,
-    s: curExt.TavernHelper_scripts,
-    v: curExt.TavernHelper_characterScriptVariables,
-  });
-  const snapTH = stableStringify({
-    th: snapExt.tavern_helper,
-    s: snapExt.TavernHelper_scripts,
-    v: snapExt.TavernHelper_characterScriptVariables,
-  });
-
-  const dataObj: Record<string, unknown> = {
-    description: desc,
-    first_mes: firstMes,
-    personality,
-    scenario,
-    mes_example: mesExample,
-    creator_notes: creatorNotes,
-    creator,
-    character_version: charVersion,
-    system_prompt: sysPrompt,
-    post_history_instructions: postHistory,
-    alternate_greetings: [...altGreetings],
-    extensions: extPatch,
-  };
-
-  // Preserve embedded `data.character_book` whenever target state has NO actual standalone worldbook data (P1-4②).
-  // Never unset unique embedded `data.character_book` merely because `extensions.world` holds a missing book name!
-  const resolvedWorldName =
-    targetWorldbookName !== null
-      ? targetWorldbookName
-      : typeof snapExt.world === 'string'
-        ? snapExt.world
-        : '';
-  const hasStandaloneWorldbook =
-    options.hasStandaloneWorldbookData !== undefined
-      ? options.hasStandaloneWorldbookData
-      : Boolean(resolvedWorldName.trim());
-  const curCharBook = currentCard.data?.character_book;
-  const snapCharBook = snapshotCard.data?.character_book;
-
-  if (!hasStandaloneWorldbook && isPlainObject(snapCharBook) && Object.keys(snapCharBook).length > 0) {
-    dataObj.character_book = buildDeepMergePatchWithUnset(curCharBook, snapCharBook, unsetSentinel);
-  } else if (curCharBook !== undefined) {
-    dataObj.character_book = unsetSentinel;
-  }
-
-  const payload: Record<string, unknown> = {
+): CardRestorePayloadResult {
+  return buildCardRestoreMergePayload({
+    mode: 'rollback',
     avatar,
-    description: desc,
-    first_mes: firstMes,
-    personality,
-    scenario,
-    mes_example: mesExample,
-    creatorcomment: creatorNotes,
-    data: dataObj,
-  };
-
-  return {
-    payload,
-    tavernHelperChanged: curTH !== snapTH,
-  };
+    currentCard,
+    sourceCard: snapshotCard,
+    targetWorldbookName,
+    unsetSentinel,
+  });
 }
 
 // --- Post-Write Card Read-Back Verification (P1-4) ---

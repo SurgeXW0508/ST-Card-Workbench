@@ -15,6 +15,7 @@ import type {
 } from '@/types';
 import { validatePromptPack } from './packTransfer';
 import {
+  backfillPendingDiffTargetAvatar,
   getThreadFileName,
   normalizeAuthoringMode,
   normalizeCardBinding,
@@ -78,7 +79,10 @@ function cloneThread(thread: ThreadDocument): ThreadDocument {
   const authoringMode = normalizeAuthoringMode(thread.authoringMode);
   if (authoringMode !== undefined) cloned.authoringMode = authoringMode;
   const stagingDiff = normalizeStagingDiff(thread.stagingDiff);
-  if (stagingDiff !== undefined) cloned.stagingDiff = stagingDiff;
+  if (stagingDiff !== undefined) {
+    backfillPendingDiffTargetAvatar(stagingDiff, boundCard?.avatar);
+    cloned.stagingDiff = stagingDiff;
+  }
   return cloned;
 }
 

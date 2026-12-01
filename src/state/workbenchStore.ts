@@ -35,6 +35,8 @@ import {
   getCardTextField,
 } from '@/domain/cardCatalogBuilder';
 import {
+  buildIncrementalRegexUpdateOp,
+  buildIncrementalWorldbookUpdateOp,
   createRegexScriptFormState,
   createWorldbookEntryFormState,
   deepClone,
@@ -81,6 +83,7 @@ import {
 import { HostPresetSync } from '@/services/hostPresetSync';
 import { SnapshotRepository } from '@/services/snapshotRepository';
 import {
+  backfillPendingDiffTargetAvatar,
   CONFIG_FILE_NAME,
   createStorageProvider,
   getThreadFileName,
@@ -119,6 +122,7 @@ export interface CreateCardAndBindParams {
 
 export interface AssetEditorDraftState {
   ownerKey: string | null;
+  wbOwnerName: string;
   activeSubTab: AssetSubTab;
   cardDraft: {
     description: string;
@@ -149,6 +153,7 @@ export interface AssetEditorDraftState {
 function createEmptyAssetEditorDraft(): AssetEditorDraftState {
   return {
     ownerKey: null,
+    wbOwnerName: '',
     activeSubTab: 'card',
     cardDraft: {
       description: '',
@@ -421,6 +426,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   function resetAssetEditorDraft(): void {
     const empty = createEmptyAssetEditorDraft();
     assetEditorDraft.ownerKey = empty.ownerKey;
+    assetEditorDraft.wbOwnerName = empty.wbOwnerName;
     assetEditorDraft.activeSubTab = empty.activeSubTab;
     assetEditorDraft.cardDraft = empty.cardDraft;
     assetEditorDraft.cardBaseline = empty.cardBaseline;
@@ -434,62 +440,205 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     assetEditorDraft.rxBaselineEntry = null;
   }
 
+  function extractCardDraftFields(asset: BoundAssetState): AssetEditorDraftState['cardBaseline'] {
+    const c = asset.card;
+    return {
+      description: getCardTextField(c, 'description'),
+      first_mes: getCardTextField(c, 'first_mes'),
+      creator: getCardTextField(c, 'creator'),
+      character_version: getCardTextField(c, 'character_version'),
+      creator_notes: getCardTextField(c, 'creator_notes'),
+      alternate_greetings: [...getCardAlternateGreetings(c)],
+    };
+  }
+
+  function isCardDraftDirty(): boolean {
+    if (!boundAsset.value) return false;
+    const cur = assetEditorDraft.cardDraft;
+    const base = assetEditorDraft.cardBaseline;
+    if (
+      cur.description !== base.description ||
+      cur.first_mes !== base.first_mes ||
+      cur.creator !== base.creator ||
+      cur.character_version !== base.character_version ||
+      cur.creator_notes !== base.creator_notes
+    ) {
+      return true;
+    }
+    if (cur.alternate_greetings.length !== base.alternate_greetings.length) {
+      return true;
+    }
+    for (let i = 0; i < cur.alternate_greetings.length; i++) {
+      if (cur.alternate_greetings[i] !== base.alternate_greetings[i]) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isWorldbookDraftDirty(): boolean {
+    if (!boundAsset.value || assetEditorDraft.editingWbUid === null) return false;
+    if (assetEditorDraft.editingWbUid === 'new') return true;
+    if (!assetEditorDraft.wbBaselineEntry) return false;
+    return (
+      buildIncrementalWorldbookUpdateOp(
+        assetEditorDraft.wbBaselineEntry,
+        assetEditorDraft.wbInitialForm,
+        assetEditorDraft.wbDraftForm,
+        assetEditorDraft.wbOwnerName || boundAsset.value.primaryWorldbookName || '',
+      ) !== null
+    );
+  }
+
+  function isRegexDraftDirty(): boolean {
+    if (!boundAsset.value || assetEditorDraft.editingRegexId === null) return false;
+    if (assetEditorDraft.editingRegexId === 'new') return true;
+    if (!assetEditorDraft.rxBaselineEntry) return false;
+    return (
+      buildIncrementalRegexUpdateOp(
+        assetEditorDraft.rxBaselineEntry,
+        assetEditorDraft.rxInitialForm,
+        assetEditorDraft.rxDraftForm,
+      ) !== null
+    );
+  }
+
+  function recomputeHasUnsavedAssetDrafts(): void {
+    hasUnsavedAssetDrafts.value =
+      isCardDraftDirty() || isWorldbookDraftDirty() || isRegexDraftDirty();
+  }
+
+  /**
+   * Resets ONLY the Card sub-editor (`cardDraft` / `cardBaseline`) back to the current
+   * bound asset baseline without touching any in-progress Worldbook or Regex sub-editor draft.
+   */
+  function resetCardSubEditorDraft(): void {
+    const asset = boundAsset.value;
+    if (!asset) return;
+    const fresh = extractCardDraftFields(asset);
+    assetEditorDraft.cardBaseline = {
+      ...fresh,
+      alternate_greetings: [...fresh.alternate_greetings],
+    };
+    assetEditorDraft.cardDraft = {
+      ...fresh,
+      alternate_greetings: [...fresh.alternate_greetings],
+    };
+    recomputeHasUnsavedAssetDrafts();
+  }
+
   function syncAssetEditorDraftWithBoundAsset(force = false): void {
     const asset = boundAsset.value;
     if (!asset) {
-      if (force) resetAssetEditorDraft();
+      if (force) {
+        resetAssetEditorDraft();
+        hasUnsavedAssetDrafts.value = false;
+      }
       return;
     }
-    const cardKey = `${activeThread.value.id}::${asset.avatar}::${asset.cardFingerprint}`;
-    const fullKey = `${cardKey}::${asset.worldbookFingerprint ?? 'none'}`;
-    if (!force && assetEditorDraft.ownerKey === fullKey) {
-      return;
-    }
-    const prevParts = assetEditorDraft.ownerKey ? assetEditorDraft.ownerKey.split('::') : [];
-    const prevCardKey = prevParts.length >= 3 ? prevParts.slice(0, 3).join('::') : null;
-    const prevWorldbookKey = prevParts.length >= 4 ? prevParts[3] : null;
-    const cardChanged = force || prevCardKey !== cardKey;
-    const worldbookChanged = force || prevWorldbookKey !== (asset.worldbookFingerprint ?? 'none');
 
-    assetEditorDraft.ownerKey = fullKey;
+    const ownerKey = `${activeThread.value.id}::${asset.avatar}`;
+    const fresh = extractCardDraftFields(asset);
+    const sameOwner = !force && assetEditorDraft.ownerKey === ownerKey;
 
-    if (cardChanged) {
-      const c = asset.card;
-      const desc = getCardTextField(c, 'description');
-      const firstMes = getCardTextField(c, 'first_mes');
-      const creator = getCardTextField(c, 'creator');
-      const ver = getCardTextField(c, 'character_version');
-      const notes = getCardTextField(c, 'creator_notes');
-      const alts = getCardAlternateGreetings(c);
-
+    if (!sameOwner) {
+      assetEditorDraft.ownerKey = ownerKey;
+      assetEditorDraft.wbOwnerName = asset.primaryWorldbookName ?? '';
       assetEditorDraft.cardBaseline = {
-        description: desc,
-        first_mes: firstMes,
-        creator,
-        character_version: ver,
-        creator_notes: notes,
-        alternate_greetings: [...alts],
+        ...fresh,
+        alternate_greetings: [...fresh.alternate_greetings],
       };
       assetEditorDraft.cardDraft = {
-        description: desc,
-        first_mes: firstMes,
-        creator,
-        character_version: ver,
-        creator_notes: notes,
-        alternate_greetings: [...alts],
+        ...fresh,
+        alternate_greetings: [...fresh.alternate_greetings],
       };
-      assetEditorDraft.editingRegexId = null;
-      assetEditorDraft.rxBaselineEntry = null;
-    }
-
-    if (worldbookChanged) {
       assetEditorDraft.editingWbUid = null;
       assetEditorDraft.wbBaselineEntry = null;
+      assetEditorDraft.editingRegexId = null;
+      assetEditorDraft.rxBaselineEntry = null;
+      if (force) {
+        hasUnsavedAssetDrafts.value = false;
+      } else {
+        recomputeHasUnsavedAssetDrafts();
+      }
+      return;
     }
 
-    if (force) {
-      hasUnsavedAssetDrafts.value = false;
+    // Same thread & same card (`force === false`):
+    // Advance baselines and sync ONLY clean fields/sub-editors while preserving unsaved drafts
+    // in sibling sub-tabs (e.g. saving a Regex or Worldbook edit never wipes an unsaved Card description).
+    const scalarKeys = [
+      'description',
+      'first_mes',
+      'creator',
+      'character_version',
+      'creator_notes',
+    ] as const;
+    for (const k of scalarKeys) {
+      if (assetEditorDraft.cardDraft[k] === assetEditorDraft.cardBaseline[k]) {
+        assetEditorDraft.cardDraft[k] = fresh[k];
+      }
+      assetEditorDraft.cardBaseline[k] = fresh[k];
     }
+
+    const curAlts = assetEditorDraft.cardDraft.alternate_greetings;
+    const prevAlts = assetEditorDraft.cardBaseline.alternate_greetings;
+    const altsClean =
+      curAlts.length === prevAlts.length && curAlts.every((v, i) => v === prevAlts[i]);
+    if (altsClean) {
+      assetEditorDraft.cardDraft.alternate_greetings = [...fresh.alternate_greetings];
+    }
+    assetEditorDraft.cardBaseline.alternate_greetings = [...fresh.alternate_greetings];
+
+    // Worldbook sub-editor: preserve dirty form; refresh or close only when clean or unloaded
+    if (asset.primaryWorldbookStatus !== 'loaded' || !asset.worldbook) {
+      assetEditorDraft.editingWbUid = null;
+      assetEditorDraft.wbBaselineEntry = null;
+      assetEditorDraft.wbOwnerName = asset.primaryWorldbookName ?? '';
+    } else if (typeof assetEditorDraft.editingWbUid === 'number') {
+      if (!isWorldbookDraftDirty()) {
+        const wbSwitched =
+          Boolean(assetEditorDraft.wbOwnerName) &&
+          assetEditorDraft.wbOwnerName !== asset.primaryWorldbookName;
+        const entryKey = wbSwitched
+          ? null
+          : findWorldbookEntryKey(asset.worldbook, assetEditorDraft.editingWbUid);
+        if (entryKey) {
+          const freshEntry = asset.worldbook.entries[entryKey];
+          const nextForm = createWorldbookEntryFormState(freshEntry);
+          assetEditorDraft.wbBaselineEntry = deepClone(freshEntry);
+          assetEditorDraft.wbInitialForm = deepClone(nextForm);
+          assetEditorDraft.wbDraftForm = nextForm;
+          assetEditorDraft.wbOwnerName = asset.primaryWorldbookName ?? '';
+        } else {
+          assetEditorDraft.editingWbUid = null;
+          assetEditorDraft.wbBaselineEntry = null;
+          assetEditorDraft.wbOwnerName = asset.primaryWorldbookName ?? '';
+        }
+      }
+    } else if (assetEditorDraft.editingWbUid === null) {
+      assetEditorDraft.wbOwnerName = asset.primaryWorldbookName ?? '';
+    }
+
+    // Regex sub-editor: preserve dirty form; refresh or close only when clean
+    if (typeof assetEditorDraft.editingRegexId === 'string' && assetEditorDraft.editingRegexId !== 'new') {
+      if (!isRegexDraftDirty()) {
+        const freshRx = getCardScopedRegexes(asset.card).find(
+          (r) => r.id === assetEditorDraft.editingRegexId,
+        );
+        if (freshRx) {
+          const nextForm = createRegexScriptFormState(freshRx);
+          assetEditorDraft.rxBaselineEntry = deepClone(freshRx);
+          assetEditorDraft.rxInitialForm = deepClone(nextForm);
+          assetEditorDraft.rxDraftForm = nextForm;
+        } else {
+          assetEditorDraft.editingRegexId = null;
+          assetEditorDraft.rxBaselineEntry = null;
+        }
+      }
+    }
+
+    recomputeHasUnsavedAssetDrafts();
   }
 
   /**
@@ -745,6 +894,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         asset.card,
         asset.worldbook,
         asset.primaryWorldbookName,
+        asset.avatar,
       );
       if (conflict) {
         if (item.status !== 'conflict' || item.conflictReason !== conflict.reason) {
@@ -967,7 +1117,25 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     });
   }
 
+  function migrateStagingDiffTargetAvatar(
+    stagingDiff: StagingDiffItem[] | undefined,
+    oldAvatar: string,
+    newAvatar: string,
+  ): boolean {
+    if (!Array.isArray(stagingDiff)) return false;
+    let changed = false;
+    for (const item of stagingDiff) {
+      if (item.targetAvatar === oldAvatar) {
+        item.targetAvatar = newAvatar;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   async function handleHostCharacterRenamed(oldAvatar: string, newAvatar: string): Promise<void> {
+    if (!oldAvatar || !newAvatar || oldAvatar === newAvatar) return;
+
     // 1. Migrate snapshot index & documents
     try {
       await snapshotRepo.migrateCardRename(oldAvatar, newAvatar);
@@ -975,27 +1143,37 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       notifyHost('warning', `角色卡改名后快照迁移失败：${err instanceof Error ? err.message : String(err)}`);
     }
 
-    // 2. Update thread index summaries & inactive thread docs matching oldAvatar
+    // 2. Update thread index summaries & ALL inactive thread docs (including unbound/rebound threads
+    //    that still carry pending stagingDiff items belonging to `oldAvatar`).
     let indexChanged = false;
-    const affectedInactiveThreadIds: string[] = [];
+    const inactiveThreadIds: string[] = [];
     for (const summary of threadsIndex.threads) {
       if (summary.boundCardAvatar === oldAvatar) {
         summary.boundCardAvatar = newAvatar;
         indexChanged = true;
-        if (summary.id !== activeThread.value.id) {
-          affectedInactiveThreadIds.push(summary.id);
-        }
+      }
+      if (summary.id !== activeThread.value.id) {
+        inactiveThreadIds.push(summary.id);
       }
     }
     if (canMutate()) {
-      for (const tid of affectedInactiveThreadIds) {
+      for (const tid of inactiveThreadIds) {
         try {
           const loaded = await threadRepo.loadThread(tid);
-          if (loaded.status === 'ok' && loaded.thread.boundCard?.avatar === oldAvatar) {
+          if (loaded.status !== 'ok') continue;
+          let docChanged = false;
+          if (loaded.thread.boundCard?.avatar === oldAvatar) {
+            backfillPendingDiffTargetAvatar(loaded.thread.stagingDiff, oldAvatar);
             loaded.thread.boundCard = {
               ...loaded.thread.boundCard,
               avatar: newAvatar,
             };
+            docChanged = true;
+          }
+          if (migrateStagingDiffTargetAvatar(loaded.thread.stagingDiff, oldAvatar, newAvatar)) {
+            docChanged = true;
+          }
+          if (docChanged) {
             await persistenceQueue.enqueue(getThreadFileName(tid), loaded.thread, { immediate: true });
           }
         } catch {
@@ -1007,8 +1185,11 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       void persistenceQueue.enqueue(THREADS_INDEX_FILE_NAME, snapshotThreadsIndex(), { immediate: true });
     }
 
-    // 3. Update active thread if bound to oldAvatar
+    // 3. Update active thread: both bound card identity AND any stagingDiff items targeting `oldAvatar`
+    //    (even when active thread is currently unbound or bound to another card).
     if (activeThread.value.boundCard?.avatar === oldAvatar) {
+      backfillPendingDiffTargetAvatar(activeThread.value.stagingDiff, oldAvatar);
+      migrateStagingDiffTargetAvatar(activeThread.value.stagingDiff, oldAvatar, newAvatar);
       clearBoundAssetProjection();
       activeThread.value.boundCard = {
         avatar: newAvatar,
@@ -1017,6 +1198,18 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       activeThread.value.updatedAt = Date.now();
       await enqueueActiveThreadSave(true);
       await loadBoundAssetForActiveThread({ ensureBaseline: false });
+    } else if (migrateStagingDiffTargetAvatar(activeThread.value.stagingDiff, oldAvatar, newAvatar)) {
+      activeThread.value.updatedAt = Date.now();
+      if (boundAsset.value) {
+        await recheckStagingDiffAgainstAsset(
+          boundAsset.value,
+          activeThread.value,
+          persistenceQueue,
+          storage,
+          { skipSave: true },
+        );
+      }
+      await enqueueActiveThreadSave(true);
     }
   }
 
@@ -1393,6 +1586,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (disposed || blockIfWritingAsset('绑定角色卡')) return;
 
     const targetThreadId = activeThread.value.id;
+    backfillPendingDiffTargetAvatar(
+      activeThread.value.stagingDiff,
+      activeThread.value.boundCard?.avatar,
+    );
     clearBoundAssetProjection();
     activeThread.value.boundCard = {
       avatar,
@@ -1471,6 +1668,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
             world: worldName,
           });
 
+          backfillPendingDiffTargetAvatar(
+            originThread.stagingDiff,
+            originThread.boundCard?.avatar,
+          );
           originThread.boundCard = {
             avatar: actualAvatar,
             displayName: name,
@@ -1562,6 +1763,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (!canMutate() || threadReadError.value !== null || blockIfWritingAsset('解除角色卡绑定')) return;
     await generationRunner.stopAndWait();
     if (disposed || blockIfWritingAsset('解除角色卡绑定')) return;
+    backfillPendingDiffTargetAvatar(
+      activeThread.value.stagingDiff,
+      activeThread.value.boundCard?.avatar,
+    );
     clearBoundAssetProjection();
     activeThread.value.boundCard = null;
     activeThread.value.updatedAt = Date.now();
@@ -1675,6 +1880,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (!canMutate() || !boundAsset.value || blockIfGenerating('重新核对待审提案基线')) return;
     const asset = boundAsset.value;
     updateDiffItem(diffId, (item) => {
+      item.targetAvatar = asset.avatar;
       const op = item.op;
       if (op.kind === 'card_field_update') {
         op.expectedBefore = getCardTextField(asset.card, op.field);
@@ -2255,6 +2461,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       if (outcome.ok) {
         if (params.switchThreadToCopy) {
           const nextDisplayName = params.newName.trim() || outcome.newAvatar;
+          backfillPendingDiffTargetAvatar(
+            originThread.stagingDiff,
+            originThread.boundCard?.avatar,
+          );
           originThread.boundCard = {
             avatar: outcome.newAvatar,
             displayName: nextDisplayName,
@@ -3097,6 +3307,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     dismissPendingRegexAuth,
     setHasUnsavedAssetDrafts,
     syncAssetEditorDraftWithBoundAsset,
+    resetCardSubEditorDraft,
     resetAssetEditorDraft,
     clearLastWriteOutcome,
     requestQuickFill,

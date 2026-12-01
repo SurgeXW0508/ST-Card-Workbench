@@ -52,7 +52,7 @@ function guardUnsavedAction(action: () => void | Promise<void>): void {
 async function confirmPendingGuardedAction(): Promise<void> {
   const fn = pendingGuardedAction.value;
   pendingGuardedAction.value = null;
-  props.store.setHasUnsavedAssetDrafts(false);
+  props.store.syncAssetEditorDraftWithBoundAsset(true);
   if (fn) {
     await fn();
   }
@@ -427,12 +427,14 @@ const boundCardLabel = computed(() => {
                 v-show="activeRightTab === 'assets'"
                 ref="assetsPaneRef"
                 :store="store"
+                :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
               />
               <StagingDiffPane
                 v-if="hasOpenedDiffPane"
                 v-show="activeRightTab === 'diff'"
                 :store="store"
+                :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
                 @open-snapshots="openAssetsSubTab('snapshots')"
               />
@@ -539,12 +541,14 @@ const boundCardLabel = computed(() => {
                 v-show="activeSingleTab === 'assets'"
                 ref="assetsPaneRef"
                 :store="store"
+                :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
               />
               <StagingDiffPane
                 v-if="hasOpenedDiffPane"
                 v-show="activeSingleTab === 'diff'"
                 :store="store"
+                :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
                 @open-snapshots="openAssetsSubTab('snapshots')"
               />

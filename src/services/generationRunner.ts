@@ -18,6 +18,7 @@ import {
   defaultChatCompletionChannel,
 } from './chatCompletionChannel';
 import {
+  backfillPendingDiffTargetAvatar,
   getThreadFileName,
   normalizeAuthoringMode,
   normalizeCardBinding,
@@ -119,7 +120,10 @@ export function cloneThreadForPersistence(thread: ThreadDocument): ThreadDocumen
   if (authoringMode !== undefined) cloned.authoringMode = authoringMode;
 
   const stagingDiff = normalizeStagingDiff(thread.stagingDiff);
-  if (stagingDiff !== undefined) cloned.stagingDiff = stagingDiff;
+  if (stagingDiff !== undefined) {
+    backfillPendingDiffTargetAvatar(stagingDiff, boundCard?.avatar);
+    cloned.stagingDiff = stagingDiff;
+  }
 
   return cloned;
 }

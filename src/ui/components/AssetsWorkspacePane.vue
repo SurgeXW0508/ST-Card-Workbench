@@ -33,11 +33,20 @@ import type { WorkbenchStore } from '@/state/workbenchStore';
 
 const props = defineProps<{
   store: WorkbenchStore;
+  guardUnsaved?: (action: () => void | Promise<void>) => void;
 }>();
 
 const emit = defineEmits<{
   (e: 'open-card-picker'): void;
 }>();
+
+function runGuarded(action: () => void | Promise<void>): void {
+  if (props.guardUnsaved) {
+    props.guardUnsaved(action);
+  } else {
+    void action();
+  }
+}
 
 const draft = props.store.assetEditorDraft;
 const feedback = ref<{ type: 'info' | 'warn' | 'danger'; text: string } | null>(null);
@@ -86,11 +95,12 @@ const copyNewName = ref('');
 const copyWbName = ref('');
 const copySwitchThread = ref(true);
 
-// Track pending manual ops for conflict force-overwrite or skip-snapshot retries
+// Track pending manual ops & owning sub-editor for conflict force-overwrite or skip-snapshot retries
 const pendingManualOps = ref<StagingDiffItem[] | null>(null);
+const pendingManualScope = ref<'card' | 'worldbook' | 'regex' | null>(null);
 
 function syncCardDraftFromAsset(): void {
-  props.store.syncAssetEditorDraftWithBoundAsset(true);
+  props.store.resetCardSubEditorDraft();
 }
 
 const isCardDirty = computed(() => {
@@ -291,12 +301,14 @@ const snapshotList = computed(() => props.store.cardSnapshotsIndex.value?.snapsh
 function buildCardManualOps(): StagingDiffItem[] {
   const ops: StagingDiffItem[] = [];
   const now = Date.now();
+  const targetAvatar = props.store.boundAsset.value?.avatar;
   const cur = draft.cardDraft;
   const base = draft.cardBaseline;
   const pushOp = (op: StagingDiffItem['op'], summary: string) => {
     ops.push({
       id: generateSafeId('man'),
       op,
+      ...(targetAvatar ? { targetAvatar } : {}),
       summary,
       selected: true,
       status: 'pending',
@@ -404,10 +416,12 @@ function buildCardManualOps(): StagingDiffItem[] {
 async function runManualOps(
   ops: StagingDiffItem[],
   label: string,
+  scope: 'card' | 'worldbook' | 'regex',
   options?: { forceOverwriteConflictIds?: string[]; skipSnapshotOnFailure?: boolean },
 ): Promise<boolean> {
   feedback.value = null;
   pendingManualOps.value = ops;
+  pendingManualScope.value = scope;
   const outcome = await props.store.applyManualAssetOps(ops, {
     ...options,
     snapshotLabel: label,
@@ -415,10 +429,23 @@ async function runManualOps(
 
   if (outcome.status === 'ok') {
     pendingManualOps.value = null;
+    pendingManualScope.value = null;
     feedback.value = { type: 'info', text: '修改已无损保存至酒馆，并已留存写前快照。' };
     return true;
   }
   return false;
+}
+
+function resetScopeAfterManualRetry(scope: 'card' | 'worldbook' | 'regex' | null): void {
+  if (scope === 'card') {
+    props.store.resetCardSubEditorDraft();
+  } else if (scope === 'worldbook') {
+    draft.editingWbUid = null;
+    draft.wbBaselineEntry = null;
+  } else if (scope === 'regex') {
+    draft.editingRegexId = null;
+    draft.rxBaselineEntry = null;
+  }
 }
 
 async function handleSaveCard(): Promise<void> {
@@ -427,9 +454,9 @@ async function handleSaveCard(): Promise<void> {
     feedback.value = { type: 'info', text: '没有检测到未保存的改动。' };
     return;
   }
-  const ok = await runManualOps(ops, '手动编辑角色卡前');
+  const ok = await runManualOps(ops, '手动编辑角色卡前', 'card');
   if (ok) {
-    syncCardDraftFromAsset();
+    props.store.resetCardSubEditorDraft();
   }
 }
 
@@ -448,6 +475,7 @@ function startCreateWorldbookEntry(initialComment = '', initialContent = ''): vo
     comment: initialComment,
     content: initialContent,
   });
+  draft.wbOwnerName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
   draft.editingWbUid = 'new';
   draft.wbBaselineEntry = null;
   draft.wbInitialForm = deepClone(fresh);
@@ -456,6 +484,7 @@ function startCreateWorldbookEntry(initialComment = '', initialContent = ''): vo
 
 function startEditWorldbookEntry(entry: RawWorldbookEntry): void {
   const form = createWorldbookEntryFormState(entry);
+  draft.wbOwnerName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
   draft.editingWbUid = entry.uid;
   draft.wbBaselineEntry = deepClone(entry);
   draft.wbInitialForm = deepClone(form);
@@ -463,6 +492,7 @@ function startEditWorldbookEntry(entry: RawWorldbookEntry): void {
 }
 
 async function saveWorldbookEntry(): Promise<void> {
+  const targetAvatar = props.store.boundAsset.value?.avatar;
   const worldbookName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
   const now = Date.now();
 
@@ -500,13 +530,14 @@ async function saveWorldbookEntry(): Promise<void> {
         worldbookName,
         fields,
       },
+      ...(targetAvatar ? { targetAvatar } : {}),
       summary: `新增世界书条目「${cur.comment || '未命名'}」`,
       selected: true,
       status: 'pending',
       createdAt: now,
       updatedAt: now,
     };
-    const ok = await runManualOps([item], '新增世界书条目前');
+    const ok = await runManualOps([item], '新增世界书条目前', 'worldbook');
     if (ok) {
       draft.editingWbUid = null;
       draft.wbBaselineEntry = null;
@@ -531,13 +562,14 @@ async function saveWorldbookEntry(): Promise<void> {
     const item: StagingDiffItem = {
       id: generateSafeId('man'),
       op,
+      ...(targetAvatar ? { targetAvatar } : {}),
       summary: `更新世界书条目 uid=${uid}「${draft.wbDraftForm.comment || draft.wbBaselineEntry.comment || '未命名'}」`,
       selected: true,
       status: 'pending',
       createdAt: now,
       updatedAt: now,
     };
-    const ok = await runManualOps([item], `编辑世界书条目 uid=${uid} 前`);
+    const ok = await runManualOps([item], `编辑世界书条目 uid=${uid} 前`, 'worldbook');
     if (ok) {
       draft.editingWbUid = null;
       draft.wbBaselineEntry = null;
@@ -546,6 +578,7 @@ async function saveWorldbookEntry(): Promise<void> {
 }
 
 async function deleteWorldbookEntry(entry: RawWorldbookEntry): Promise<void> {
+  const targetAvatar = props.store.boundAsset.value?.avatar;
   const worldbookName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
   const now = Date.now();
   const item: StagingDiffItem = {
@@ -559,54 +592,67 @@ async function deleteWorldbookEntry(entry: RawWorldbookEntry): Promise<void> {
         content: entry.content,
       },
     },
+    ...(targetAvatar ? { targetAvatar } : {}),
     summary: `删除世界书条目 uid=${entry.uid}「${entry.comment || '未命名'}」`,
     selected: true,
     status: 'pending',
     createdAt: now,
     updatedAt: now,
   };
-  await runManualOps([item], `删除世界书条目 uid=${entry.uid} 前`);
-}
-
-async function handleBindExistingWorldbook(): Promise<void> {
-  if (!selectedWorldbookToBind.value) return;
-  feedback.value = null;
-  const res = await props.store.bindOrCreatePrimaryWorldbook({
-    mode: 'existing',
-    worldbookName: selectedWorldbookToBind.value,
-  });
-  if (res.status === 'ok') {
-    showWorldbookSwitcher.value = false;
-    feedback.value = { type: 'info', text: `已将主世界书绑定为「${res.freshAsset.primaryWorldbookName}」。` };
+  const ok = await runManualOps([item], `删除世界书条目 uid=${entry.uid} 前`, 'worldbook');
+  if (ok && draft.editingWbUid === entry.uid) {
+    draft.editingWbUid = null;
+    draft.wbBaselineEntry = null;
   }
 }
 
-async function handleCreateAndBindWorldbook(): Promise<void> {
+function handleBindExistingWorldbook(): void {
+  const chosen = selectedWorldbookToBind.value;
+  if (!chosen) return;
+  runGuarded(async () => {
+    feedback.value = null;
+    const res = await props.store.bindOrCreatePrimaryWorldbook({
+      mode: 'existing',
+      worldbookName: chosen,
+    });
+    if (res.status === 'ok') {
+      showWorldbookSwitcher.value = false;
+      feedback.value = { type: 'info', text: `已将主世界书绑定为「${res.freshAsset.primaryWorldbookName}」。` };
+    }
+  });
+}
+
+function handleCreateAndBindWorldbook(): void {
   const explicit = newWorldbookName.value.trim();
   const base = explicit || `${cardDisplayName.value}_WB`;
-  feedback.value = null;
-  const res = await props.store.bindOrCreatePrimaryWorldbook({
-    mode: 'create_new',
-    worldbookName: base,
-    autoSanitizeWorldbookName: !explicit,
+  runGuarded(async () => {
+    feedback.value = null;
+    const res = await props.store.bindOrCreatePrimaryWorldbook({
+      mode: 'create_new',
+      worldbookName: base,
+      autoSanitizeWorldbookName: !explicit,
+    });
+    if (res.status === 'ok') {
+      showWorldbookSwitcher.value = false;
+      newWorldbookName.value = '';
+      feedback.value = { type: 'info', text: `已新建并绑定专属主世界书「${res.freshAsset.primaryWorldbookName}」。` };
+    }
   });
-  if (res.status === 'ok') {
-    showWorldbookSwitcher.value = false;
-    newWorldbookName.value = '';
-    feedback.value = { type: 'info', text: `已新建并绑定专属主世界书「${res.freshAsset.primaryWorldbookName}」。` };
-  }
 }
 
-async function handleImportEmbeddedBook(): Promise<void> {
-  feedback.value = null;
-  const res = await props.store.importEmbeddedCharacterBookAsPrimary(newWorldbookName.value.trim() || undefined);
-  if (res.status === 'ok') {
-    newWorldbookName.value = '';
-    feedback.value = {
-      type: 'info',
-      text: `已将卡内嵌世界书导入为独立主世界书「${res.freshAsset.primaryWorldbookName}」并完成绑定。`,
-    };
-  }
+function handleImportEmbeddedBook(): void {
+  const customName = newWorldbookName.value.trim() || undefined;
+  runGuarded(async () => {
+    feedback.value = null;
+    const res = await props.store.importEmbeddedCharacterBookAsPrimary(customName);
+    if (res.status === 'ok') {
+      newWorldbookName.value = '';
+      feedback.value = {
+        type: 'info',
+        text: `已将卡内嵌世界书导入为独立主世界书「${res.freshAsset.primaryWorldbookName}」并完成绑定。`,
+      };
+    }
+  });
 }
 
 // --- Regex Actions ---
@@ -639,6 +685,7 @@ async function saveRegex(): Promise<void> {
     return;
   }
 
+  const targetAvatar = props.store.boundAsset.value?.avatar;
   const now = Date.now();
   if (draft.editingRegexId === 'new') {
     const cur = draft.rxDraftForm;
@@ -670,13 +717,14 @@ async function saveRegex(): Promise<void> {
           maxDepth: maxParsed !== null && Number.isFinite(maxParsed) ? maxParsed : null,
         },
       },
+      ...(targetAvatar ? { targetAvatar } : {}),
       summary: `新增局部正则「${scriptName}」`,
       selected: true,
       status: 'pending',
       createdAt: now,
       updatedAt: now,
     };
-    const ok = await runManualOps([item], '新增卡级局部正则前');
+    const ok = await runManualOps([item], '新增卡级局部正则前', 'regex');
     if (ok) {
       draft.editingRegexId = null;
       draft.rxBaselineEntry = null;
@@ -699,13 +747,14 @@ async function saveRegex(): Promise<void> {
     const item: StagingDiffItem = {
       id: generateSafeId('man'),
       op,
+      ...(targetAvatar ? { targetAvatar } : {}),
       summary: `修改局部正则「${draft.rxDraftForm.scriptName.trim() || draft.rxBaselineEntry.scriptName || op.id}」`,
       selected: true,
       status: 'pending',
       createdAt: now,
       updatedAt: now,
     };
-    const ok = await runManualOps([item], '修改卡级局部正则前');
+    const ok = await runManualOps([item], '修改卡级局部正则前', 'regex');
     if (ok) {
       draft.editingRegexId = null;
       draft.rxBaselineEntry = null;
@@ -714,6 +763,7 @@ async function saveRegex(): Promise<void> {
 }
 
 async function deleteRegex(rx: RegexScriptData): Promise<void> {
+  const targetAvatar = props.store.boundAsset.value?.avatar;
   const now = Date.now();
   const item: StagingDiffItem = {
     id: generateSafeId('man'),
@@ -725,13 +775,18 @@ async function deleteRegex(rx: RegexScriptData): Promise<void> {
         findRegex: rx.findRegex,
       },
     },
+    ...(targetAvatar ? { targetAvatar } : {}),
     summary: `删除局部正则「${rx.scriptName || rx.id}」`,
     selected: true,
     status: 'pending',
     createdAt: now,
     updatedAt: now,
   };
-  await runManualOps([item], '删除卡级局部正则前');
+  const ok = await runManualOps([item], '删除卡级局部正则前', 'regex');
+  if (ok && draft.editingRegexId === rx.id) {
+    draft.editingRegexId = null;
+    draft.rxBaselineEntry = null;
+  }
 }
 
 // --- Conflict / Snapshot Retry Handlers for Manual Save ---
@@ -739,31 +794,37 @@ async function deleteRegex(rx: RegexScriptData): Promise<void> {
 async function handleForceOverwriteManualConflicts(): Promise<void> {
   const outcome = props.store.lastWriteOutcome.value;
   if (!outcome || outcome.status !== 'conflict' || !pendingManualOps.value) return;
+  const scope = pendingManualScope.value ?? 'card';
   const ids = outcome.conflicts.map((c) => c.diffId);
-  const ok = await runManualOps(pendingManualOps.value, '强制覆盖冲突保存前', {
+  const ok = await runManualOps(pendingManualOps.value, '强制覆盖冲突保存前', scope, {
     forceOverwriteConflictIds: ids,
   });
   if (ok) {
-    syncCardDraftFromAsset();
-    draft.editingWbUid = null;
-    draft.wbBaselineEntry = null;
-    draft.editingRegexId = null;
-    draft.rxBaselineEntry = null;
+    resetScopeAfterManualRetry(scope);
   }
 }
 
 async function handleSkipSnapshotManualSave(): Promise<void> {
   if (!pendingManualOps.value) return;
-  const ok = await runManualOps(pendingManualOps.value, '跳过快照继续保存', {
+  const scope = pendingManualScope.value ?? 'card';
+  const ok = await runManualOps(pendingManualOps.value, '跳过快照继续保存', scope, {
     skipSnapshotOnFailure: true,
   });
   if (ok) {
-    syncCardDraftFromAsset();
-    draft.editingWbUid = null;
-    draft.wbBaselineEntry = null;
-    draft.editingRegexId = null;
-    draft.rxBaselineEntry = null;
+    resetScopeAfterManualRetry(scope);
   }
+}
+
+function handleRefreshLatest(): void {
+  runGuarded(async () => {
+    await props.store.refreshLatestState();
+  });
+}
+
+function handleBindHostActiveCard(): void {
+  runGuarded(async () => {
+    await props.store.bindActiveThreadToHostActiveCard();
+  });
 }
 
 // --- Snapshot & Save-as-Copy Actions ---
@@ -779,18 +840,20 @@ async function handleCreateManualSnapshot(): Promise<void> {
   }
 }
 
-async function handleExecuteRollback(snapshotId: string): Promise<void> {
-  confirmRollbackId.value = null;
-  feedback.value = null;
-  const res = await props.store.rollbackToSnapshot(snapshotId);
-  if (res.status === 'ok') {
-    feedback.value = {
-      type: 'info',
-      text: res.tavernHelperChanged
-        ? '回滚已完成（已自动留存回滚前快照）。卡内酒馆助手脚本有变更，请重新进入该角色使脚本生效。'
-        : '回滚已完成（已自动留存回滚前快照）。',
-    };
-  }
+function handleExecuteRollback(snapshotId: string): void {
+  runGuarded(async () => {
+    confirmRollbackId.value = null;
+    feedback.value = null;
+    const res = await props.store.rollbackToSnapshot(snapshotId);
+    if (res.status === 'ok') {
+      feedback.value = {
+        type: 'info',
+        text: res.tavernHelperChanged
+          ? '回滚已完成（已自动留存回滚前快照）。卡内酒馆助手脚本有变更，请重新进入该角色使脚本生效。'
+          : '回滚已完成（已自动留存回滚前快照）。',
+      };
+    }
+  });
 }
 
 function openCopyForm(snapshotId: string | null): void {
@@ -802,23 +865,34 @@ function openCopyForm(snapshotId: string | null): void {
   showCopyForm.value = true;
 }
 
-async function submitSaveAsCopy(): Promise<void> {
-  if (!copyNewName.value.trim()) return;
-  feedback.value = null;
-  const res = await props.store.saveAsNewCardCopy({
-    newName: copyNewName.value.trim(),
-    snapshotId: copyTargetSnapshotId.value ?? undefined,
-    worldbookBaseName: copyWbName.value.trim() || undefined,
-    switchThreadToCopy: copySwitchThread.value,
-  });
-  if (res.ok) {
-    showCopyForm.value = false;
-    feedback.value = {
-      type: 'info',
-      text: `已另存为新角色卡「${res.newAvatar}」${res.newWorldbookName ? `（独立主世界书：${res.newWorldbookName}）` : ''}${res.usedFallbackCreate ? '（原卡已不存在，已使用默认头像重建）' : ''}。`,
-    };
+function submitSaveAsCopy(): void {
+  const trimmedName = copyNewName.value.trim();
+  if (!trimmedName) return;
+  const shouldSwitch = copySwitchThread.value;
+  const targetSnapId = copyTargetSnapshotId.value ?? undefined;
+  const wbBaseName = copyWbName.value.trim() || undefined;
+  const execute = async () => {
+    feedback.value = null;
+    const res = await props.store.saveAsNewCardCopy({
+      newName: trimmedName,
+      snapshotId: targetSnapId,
+      worldbookBaseName: wbBaseName,
+      switchThreadToCopy: shouldSwitch,
+    });
+    if (res.ok) {
+      showCopyForm.value = false;
+      feedback.value = {
+        type: 'info',
+        text: `已另存为新角色卡「${res.newAvatar}」${res.newWorldbookName ? `（独立主世界书：${res.newWorldbookName}）` : ''}${res.usedFallbackCreate ? '（原卡已不存在，已使用默认头像重建）' : ''}。`,
+      };
+    } else {
+      feedback.value = { type: 'danger', text: `另存副本失败：${res.error}` };
+    }
+  };
+  if (shouldSwitch) {
+    runGuarded(execute);
   } else {
-    feedback.value = { type: 'danger', text: `另存副本失败：${res.error}` };
+    void execute();
   }
 }
 
@@ -861,7 +935,7 @@ defineExpose({
           v-if="store.activeHostCharacter.value"
           type="button"
           class="st-cw-btn"
-          @click="store.bindActiveThreadToHostActiveCard()"
+          @click="handleBindHostActiveCard"
         >
           快修酒馆当前角色：{{ store.activeHostCharacter.value.name }}
         </button>
@@ -994,7 +1068,7 @@ defineExpose({
               type="button"
               class="st-cw-btn st-cw-btn--sm"
               :disabled="store.isWritingAsset.value || store.isGenerating.value"
-              @click="store.refreshLatestState()"
+              @click="handleRefreshLatest"
             >
               1. 重新加载最新资产
             </button>

@@ -231,6 +231,13 @@ function canInlineTweak(op: PatchOperation): boolean {
   );
 }
 
+let initialEditComment = '';
+let initialEditKeys = '';
+let initialEditText = '';
+let initialEditRegexName = '';
+let initialEditRegexFind = '';
+let initialEditRegexReplace = '';
+
 function startTweak(item: StagingDiffItem): void {
   editError.value = null;
   editingDiffId.value = item.id;
@@ -282,12 +289,22 @@ function startTweak(item: StagingDiffItem): void {
         ? op.patch.replaceString
         : (currentRx?.replaceString ?? '');
   }
+
+  initialEditComment = editCommentDraft.value;
+  initialEditKeys = editKeysDraft.value;
+  initialEditText = editTextDraft.value;
+  initialEditRegexName = editRegexNameDraft.value;
+  initialEditRegexFind = editRegexFindDraft.value;
+  initialEditRegexReplace = editRegexReplaceDraft.value;
 }
 
 function saveTweak(item: StagingDiffItem): void {
   editError.value = null;
 
-  if (item.op.kind === 'regex_add' || item.op.kind === 'regex_update') {
+  if (
+    item.op.kind === 'regex_add' ||
+    (item.op.kind === 'regex_update' && editRegexFindDraft.value !== initialEditRegexFind)
+  ) {
     if (!editRegexFindDraft.value.trim() || !parseHostRegexString(editRegexFindDraft.value)) {
       editError.value = '查找正则表达式无效，无法被宿主正则引擎解析。';
       return;
@@ -312,16 +329,16 @@ function saveTweak(item: StagingDiffItem): void {
         .filter(Boolean);
       op.fields.content = editTextDraft.value;
     } else if (op.kind === 'worldbook_update') {
-      if (editCommentDraft.value.trim()) {
+      if (editCommentDraft.value !== initialEditComment) {
         op.fields.comment = editCommentDraft.value;
       }
-      if (editKeysDraft.value.trim()) {
+      if (editKeysDraft.value !== initialEditKeys) {
         op.fields.key = editKeysDraft.value
           .split(/[,，]/)
           .map((s) => s.trim())
           .filter(Boolean);
       }
-      if (op.contentEdit !== undefined || typeof op.fields.content === 'string' || editTextDraft.value) {
+      if (editTextDraft.value !== initialEditText) {
         op.contentEdit = { mode: 'full', value: editTextDraft.value };
         delete op.fields.content;
       }
@@ -330,9 +347,15 @@ function saveTweak(item: StagingDiffItem): void {
       op.script.findRegex = editRegexFindDraft.value;
       op.script.replaceString = editRegexReplaceDraft.value;
     } else if (op.kind === 'regex_update') {
-      op.patch.scriptName = editRegexNameDraft.value.trim();
-      op.patch.findRegex = editRegexFindDraft.value;
-      op.patch.replaceString = editRegexReplaceDraft.value;
+      if (editRegexNameDraft.value !== initialEditRegexName) {
+        op.patch.scriptName = editRegexNameDraft.value.trim();
+      }
+      if (editRegexFindDraft.value !== initialEditRegexFind) {
+        op.patch.findRegex = editRegexFindDraft.value;
+      }
+      if (editRegexReplaceDraft.value !== initialEditRegexReplace) {
+        op.patch.replaceString = editRegexReplaceDraft.value;
+      }
     }
     return clone;
   });

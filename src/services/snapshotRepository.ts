@@ -80,6 +80,7 @@ function defaultSnapshotLabel(reason: SnapshotReason): string {
  */
 export class SnapshotRepository {
   private readonly storage: WorkbenchStorageProvider;
+  private mutationTail: Promise<unknown> = Promise.resolve();
 
   constructor(storage: WorkbenchStorageProvider) {
     this.storage = storage;
@@ -87,6 +88,20 @@ export class SnapshotRepository {
 
   public getStorage(): WorkbenchStorageProvider {
     return this.storage;
+  }
+
+  /**
+   * Serializes all snapshot write/index/eviction/orphan-cleanup/migration mutations
+   * in strict FIFO order (P1-5 item 3), preventing concurrent manual/baseline/pre-write
+   * snapshots from racing on index writes or misidentifying freshly written docs as orphans.
+   */
+  private enqueueMutation<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.mutationTail.then(task, task);
+    this.mutationTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   public async loadManifest(): Promise<SnapshotsManifestDocument> {
@@ -166,22 +181,31 @@ export class SnapshotRepository {
   /**
    * Ensures an existing card has its locked `Initial Baseline` snapshot on first load.
    */
-  public async ensureInitialBaseline(asset: BoundAssetState): Promise<CreateSnapshotResult | null> {
-    const existing = await this.loadCardIndex(asset.avatar);
-    if (existing && existing.baselineId) {
-      return null;
-    }
-    return this.createSnapshot(asset, {
-      reason: 'baseline',
-      isBaseline: true,
-      label: defaultSnapshotLabel('baseline'),
+  public ensureInitialBaseline(asset: BoundAssetState): Promise<CreateSnapshotResult | null> {
+    return this.enqueueMutation(async () => {
+      const existing = await this.loadCardIndex(asset.avatar);
+      if (existing && existing.baselineId) {
+        return null;
+      }
+      return this.createSnapshotUnlocked(asset, {
+        reason: 'baseline',
+        isBaseline: true,
+        label: defaultSnapshotLabel('baseline'),
+      });
     });
   }
 
   /**
    * Captures a bounded snapshot using fresh-read → append → evict (>12 rolling) → orphan cleanup → save.
    */
-  public async createSnapshot(
+  public createSnapshot(
+    asset: BoundAssetState,
+    options: CreateSnapshotOptions,
+  ): Promise<CreateSnapshotResult> {
+    return this.enqueueMutation(() => this.createSnapshotUnlocked(asset, options));
+  }
+
+  private async createSnapshotUnlocked(
     asset: BoundAssetState,
     options: CreateSnapshotOptions,
   ): Promise<CreateSnapshotResult> {
@@ -321,97 +345,101 @@ export class SnapshotRepository {
   /**
    * Deletes a single non-baseline rolling snapshot. Refuses to delete locked `Initial Baseline`.
    */
-  public async deleteRollingSnapshot(avatar: string, snapshotId: string): Promise<CardSnapshotIndex | null> {
-    const index = await this.loadCardIndex(avatar);
-    if (!index) return null;
+  public deleteRollingSnapshot(avatar: string, snapshotId: string): Promise<CardSnapshotIndex | null> {
+    return this.enqueueMutation(async () => {
+      const index = await this.loadCardIndex(avatar);
+      if (!index) return null;
 
-    const target = index.snapshots.find((m) => m.id === snapshotId);
-    if (!target) return index;
-    if (target.isBaseline) {
-      throw new Error('初始基线快照（Initial Baseline）已锁定，不可删除');
-    }
+      const target = index.snapshots.find((m) => m.id === snapshotId);
+      if (!target) return index;
+      if (target.isBaseline) {
+        throw new Error('初始基线快照（Initial Baseline）已锁定，不可删除');
+      }
 
-    const cardKey = deriveCardKey(avatar);
-    index.snapshots = index.snapshots.filter((m) => m.id !== snapshotId);
-    index.updatedAt = Date.now();
+      const cardKey = deriveCardKey(avatar);
+      index.snapshots = index.snapshots.filter((m) => m.id !== snapshotId);
+      index.updatedAt = Date.now();
 
-    await this.storage.saveJson(getSnapshotIndexFileName(cardKey), index);
-    await this.storage.deleteFile(getSnapshotDocFileName(cardKey, snapshotId)).catch(() => undefined);
-    return index;
+      await this.storage.saveJson(getSnapshotIndexFileName(cardKey), index);
+      await this.storage.deleteFile(getSnapshotDocFileName(cardKey, snapshotId)).catch(() => undefined);
+      return index;
+    });
   }
 
   /**
    * Migrates snapshot index & documents when SillyTavern renames a card (`CHARACTER_RENAMED`).
    */
-  public async migrateCardRename(oldAvatar: string, newAvatar: string): Promise<boolean> {
-    if (!oldAvatar || !newAvatar || oldAvatar === newAvatar) {
-      return false;
-    }
+  public migrateCardRename(oldAvatar: string, newAvatar: string): Promise<boolean> {
+    return this.enqueueMutation(async () => {
+      if (!oldAvatar || !newAvatar || oldAvatar === newAvatar) {
+        return false;
+      }
 
-    const oldIndex = await this.loadCardIndex(oldAvatar);
-    if (!oldIndex) {
-      return false;
-    }
+      const oldIndex = await this.loadCardIndex(oldAvatar);
+      if (!oldIndex) {
+        return false;
+      }
 
-    const oldKey = deriveCardKey(oldAvatar);
-    const newKey = deriveCardKey(newAvatar);
+      const oldKey = deriveCardKey(oldAvatar);
+      const newKey = deriveCardKey(newAvatar);
 
-    // Ensure newKey isn't occupied by a different avatar
-    const existingNewIndex = await this.loadCardIndex(newAvatar);
-    if (existingNewIndex && existingNewIndex.avatar !== newAvatar) {
-      throw new Error(`改名迁移目标卡键冲突（${newKey}）`);
-    }
+      // Ensure newKey isn't occupied by a different avatar
+      const existingNewIndex = await this.loadCardIndex(newAvatar);
+      if (existingNewIndex && existingNewIndex.avatar !== newAvatar) {
+        throw new Error(`改名迁移目标卡键冲突（${newKey}）`);
+      }
 
-    const migratedDocs: CardSnapshotDocument[] = [];
-    const migratedMetas: CardSnapshotMeta[] = [];
+      const migratedDocs: CardSnapshotDocument[] = [];
+      const migratedMetas: CardSnapshotMeta[] = [];
 
-    for (const meta of oldIndex.snapshots) {
-      const oldDoc = await this.loadSnapshotDocument(oldAvatar, meta.id);
-      if (!oldDoc) continue;
+      for (const meta of oldIndex.snapshots) {
+        const oldDoc = await this.loadSnapshotDocument(oldAvatar, meta.id);
+        if (!oldDoc) continue;
 
-      const nextDoc: CardSnapshotDocument = {
-        ...oldDoc,
+        const nextDoc: CardSnapshotDocument = {
+          ...oldDoc,
+          cardKey: newKey,
+          avatar: newAvatar,
+          card: {
+            ...oldDoc.card,
+            avatar: newAvatar,
+          },
+        };
+        migratedDocs.push(nextDoc);
+        migratedMetas.push({
+          ...meta,
+          cardKey: newKey,
+        });
+      }
+
+      // Write under new key first (safe copy-before-delete)
+      for (const doc of migratedDocs) {
+        await this.storage.saveJson(getSnapshotDocFileName(newKey, doc.id), doc);
+      }
+
+      const nextIndex: CardSnapshotIndex = {
+        schemaVersion: 1,
         cardKey: newKey,
         avatar: newAvatar,
-        card: {
-          ...oldDoc.card,
-          avatar: newAvatar,
-        },
+        baselineId: oldIndex.baselineId,
+        snapshots: migratedMetas,
+        updatedAt: Date.now(),
       };
-      migratedDocs.push(nextDoc);
-      migratedMetas.push({
-        ...meta,
-        cardKey: newKey,
-      });
-    }
 
-    // Write under new key first (safe copy-before-delete)
-    for (const doc of migratedDocs) {
-      await this.storage.saveJson(getSnapshotDocFileName(newKey, doc.id), doc);
-    }
+      await this.storage.saveJson(getSnapshotIndexFileName(newKey), nextIndex);
+      await this.upsertManifestEntry(newKey, newAvatar, nextIndex.updatedAt);
 
-    const nextIndex: CardSnapshotIndex = {
-      schemaVersion: 1,
-      cardKey: newKey,
-      avatar: newAvatar,
-      baselineId: oldIndex.baselineId,
-      snapshots: migratedMetas,
-      updatedAt: Date.now(),
-    };
-
-    await this.storage.saveJson(getSnapshotIndexFileName(newKey), nextIndex);
-    await this.upsertManifestEntry(newKey, newAvatar, nextIndex.updatedAt);
-
-    // Clean up old files when keys differ
-    if (oldKey !== newKey) {
-      await this.removeManifestEntry(oldKey);
-      await this.storage.deleteFile(getSnapshotIndexFileName(oldKey)).catch(() => undefined);
-      for (const meta of oldIndex.snapshots) {
-        await this.storage.deleteFile(getSnapshotDocFileName(oldKey, meta.id)).catch(() => undefined);
+      // Clean up old files when keys differ
+      if (oldKey !== newKey) {
+        await this.removeManifestEntry(oldKey);
+        await this.storage.deleteFile(getSnapshotIndexFileName(oldKey)).catch(() => undefined);
+        for (const meta of oldIndex.snapshots) {
+          await this.storage.deleteFile(getSnapshotDocFileName(oldKey, meta.id)).catch(() => undefined);
+        }
       }
-    }
 
-    return true;
+      return true;
+    });
   }
 
   /**
@@ -506,37 +534,39 @@ export class SnapshotRepository {
    * (preserving earlier Initial Baseline per card) and writes in idempotent order:
    * snapshot docs -> card indexes -> manifest.
    */
-  public async mergeAndWriteSnapshots(
+  public mergeAndWriteSnapshots(
     incoming: SnapshotBackupBundle,
   ): Promise<SnapshotBackupBundle> {
-    const existing = await this.collectAllSnapshotsSafe();
-    const merged = mergeSnapshotBundles(existing, incoming);
+    return this.enqueueMutation(async () => {
+      const existing = await this.collectAllSnapshotsSafe();
+      const merged = mergeSnapshotBundles(existing, incoming);
 
-    // 1. Write snapshot documents first
-    for (const doc of merged.documents) {
-      await this.storage.saveJson(getSnapshotDocFileName(doc.cardKey, doc.id), doc);
-    }
+      // 1. Write snapshot documents first
+      for (const doc of merged.documents) {
+        await this.storage.saveJson(getSnapshotDocFileName(doc.cardKey, doc.id), doc);
+      }
 
-    // 2. Write per-card indexes
-    const manifestCards: SnapshotsManifestDocument['cards'] = [];
-    for (const index of merged.indexes) {
-      await this.storage.saveJson(getSnapshotIndexFileName(index.cardKey), index);
-      manifestCards.push({
-        cardKey: index.cardKey,
-        avatar: index.avatar,
-        updatedAt: index.updatedAt,
-      });
-    }
+      // 2. Write per-card indexes
+      const manifestCards: SnapshotsManifestDocument['cards'] = [];
+      for (const index of merged.indexes) {
+        await this.storage.saveJson(getSnapshotIndexFileName(index.cardKey), index);
+        manifestCards.push({
+          cardKey: index.cardKey,
+          avatar: index.avatar,
+          updatedAt: index.updatedAt,
+        });
+      }
 
-    // 3. Write manifest last
-    if (manifestCards.length > 0) {
-      await this.storage.saveJson(SNAPSHOTS_MANIFEST_FILE_NAME, {
-        schemaVersion: 1,
-        cards: manifestCards,
-      });
-    }
+      // 3. Write manifest last
+      if (manifestCards.length > 0) {
+        await this.storage.saveJson(SNAPSHOTS_MANIFEST_FILE_NAME, {
+          schemaVersion: 1,
+          cards: manifestCards,
+        });
+      }
 
-    return merged;
+      return merged;
+    });
   }
 
   private async collectAllSnapshotsSafe(): Promise<SnapshotBackupBundle> {

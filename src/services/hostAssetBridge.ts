@@ -7,7 +7,10 @@ import type {
 } from '@/types';
 import { deepClone, DEFAULT_UNSET_SENTINEL } from '@/domain/diffEngine';
 import { computeFingerprint } from '@/domain/fingerprint';
-import { convertCharacterBookFallback } from '@/domain/worldbookDefaults';
+import {
+  convertCharacterBookFallback,
+  sanitizeWorldbookName,
+} from '@/domain/worldbookDefaults';
 import { getHostContext, getHostRequestHeaders } from './hostContext';
 
 export interface HostAssetBridgeDeps {
@@ -410,35 +413,42 @@ export class HostAssetBridge {
         );
       }
 
-      const ctx = this.getContext();
-      if (typeof ctx?.getOneCharacter === 'function') {
-        await ctx.getOneCharacter(avatar);
+      const ctxAfterFetch = this.getContext();
+      if (typeof ctxAfterFetch?.getOneCharacter === 'function') {
+        await ctxAfterFetch.getOneCharacter(avatar);
       }
 
-      const idx = Array.isArray(ctx?.characters)
-        ? ctx.characters.findIndex((c) => c?.avatar === avatar)
+      const ctxForEmit = this.getContext();
+      const emitIdx = Array.isArray(ctxForEmit?.characters)
+        ? ctxForEmit.characters.findIndex((c) => c?.avatar === avatar)
         : -1;
 
-      if (idx >= 0 && ctx) {
+      if (emitIdx >= 0 && ctxForEmit) {
         const editedEvent =
-          ctx.eventTypes?.CHARACTER_EDITED ??
-          ctx.event_types?.CHARACTER_EDITED ??
+          ctxForEmit.eventTypes?.CHARACTER_EDITED ??
+          ctxForEmit.event_types?.CHARACTER_EDITED ??
           'character_edited';
-        await ctx.eventSource?.emit?.(editedEvent, {
-          detail: { id: idx, character: ctx.characters?.[idx] },
+        await ctxForEmit.eventSource?.emit?.(editedEvent, {
+          detail: { id: emitIdx, character: ctxForEmit.characters?.[emitIdx] },
         });
+      }
 
-        // Refresh native character editor form ONLY when this exact character is currently selected
-        // (verified: `selectCharacterById(sameId, { switchMenu: false })` preserves active chat).
-        if (
-          !ctx.groupId &&
-          ctx.characterId !== undefined &&
-          ctx.characterId !== null &&
-          ctx.characterId !== '' &&
-          String(ctx.characterId) === String(idx) &&
-          typeof ctx.selectCharacterById === 'function'
-        ) {
-          await ctx.selectCharacterById(idx, { switchMenu: false });
+      // §2.7: Re-read live host context AFTER all awaits before deciding whether to refresh
+      // the native character editor form—never yank host UI back if user switched cards mid-write!
+      const liveCtx = this.getContext();
+      if (
+        liveCtx &&
+        !liveCtx.groupId &&
+        liveCtx.characterId !== undefined &&
+        liveCtx.characterId !== null &&
+        liveCtx.characterId !== '' &&
+        Array.isArray(liveCtx.characters) &&
+        typeof liveCtx.selectCharacterById === 'function'
+      ) {
+        const liveIdx = Number(liveCtx.characterId);
+        const liveChar = Number.isInteger(liveIdx) ? liveCtx.characters[liveIdx] : undefined;
+        if (liveChar && liveChar.avatar === avatar) {
+          await liveCtx.selectCharacterById(liveIdx, { switchMenu: false });
         }
       }
     } finally {
@@ -508,22 +518,56 @@ export class HostAssetBridge {
   }
 
   /**
-   * Creates a brand-new worldbook with case-insensitive deduplication against server names.
-   * After writing `/api/worldinfo/edit`, refreshes `updateWorldInfoList()` and verifies the
-   * exact expected name appeared (catches filename sanitization mismatches before card binding).
+   * Creates a brand-new worldbook with pre-write filename sanitization and case-insensitive
+   * collision deduplication (P1-1):
+   * - When `autoSanitize` is false (default, user-entered custom names): rejects any input that
+   *   contains illegal filename characters, control chars, trailing dots, or reserved names BEFORE
+   *   ever calling `/api/worldinfo/edit` so host sanitization cannot overwrite an existing file.
+   * - When `autoSanitize` is true (auto-derived default names like `<cardName>_WB`): sanitizes to
+   *   a safe non-empty base name first, then deduplicates against both raw and sanitized host names.
    */
   public async createUniqueWorldbook(
     requestedBaseName: string,
     initialData: RawWorldbookData = { entries: {} },
+    options: { autoSanitize?: boolean } = {},
   ): Promise<{ name: string; worldbook: RawWorldbookData; fingerprint: string }> {
-    const trimmed = requestedBaseName.trim() || 'Workbench_WB';
-    const existingNames = await this.listWorldbookNames({ refresh: true });
-    const lowerSet = new Set(existingNames.map((n) => n.toLowerCase()));
+    const rawTrimmed = typeof requestedBaseName === 'string' ? requestedBaseName.trim() : '';
+    const sanitizedInput = sanitizeWorldbookName(rawTrimmed);
 
-    let candidate = trimmed;
+    let safeBase: string;
+    if (options.autoSanitize) {
+      safeBase = sanitizedInput || 'Workbench_WB';
+    } else {
+      if (!rawTrimmed) {
+        throw new Error('世界书名称不能为空，请输入合法名称。');
+      }
+      if (!sanitizedInput || sanitizedInput !== rawTrimmed) {
+        throw new Error(
+          `世界书名称「${rawTrimmed}」包含非法文件名字符（如 / ? < > \\ : * | "、控制字符、末尾点号、保留设备名或超长），已拒绝创建以防止服务端清洗后覆盖已有世界书。请修改为合法名称（例如：${sanitizedInput || 'Workbench_WB'}）。`,
+        );
+      }
+      safeBase = sanitizedInput;
+    }
+
+    const existingNames = await this.listWorldbookNames({ refresh: true });
+    const lowerCollisionSet = new Set<string>();
+    for (const existing of existingNames) {
+      lowerCollisionSet.add(existing.toLowerCase());
+      const sanitizedExisting = sanitizeWorldbookName(existing);
+      if (sanitizedExisting) {
+        lowerCollisionSet.add(sanitizedExisting.toLowerCase());
+      }
+    }
+
+    let candidate = safeBase;
     let suffix = 2;
-    while (lowerSet.has(candidate.toLowerCase())) {
-      candidate = `${trimmed}_${suffix}`;
+    while (
+      lowerCollisionSet.has(candidate.toLowerCase()) ||
+      sanitizeWorldbookName(candidate) !== candidate
+    ) {
+      const suffixTag = `_${suffix}`;
+      const truncatedStem = sanitizeWorldbookName(safeBase.slice(0, Math.max(1, 180))) || 'Workbench_WB';
+      candidate = `${truncatedStem}${suffixTag}`;
       suffix++;
     }
 

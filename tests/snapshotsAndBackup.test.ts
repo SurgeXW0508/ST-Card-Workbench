@@ -658,4 +658,440 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
 
     await store.dispose();
   });
+
+  it('P1-5: protects overwritten WB_old during cross-worldbook rollback, preserves embedded character_book on deleted-card copy, and serializes concurrent snapshots', async () => {
+    // --- Part 1: Cross-worldbook rollback dual protection backup ---
+    const storage = createInMemoryStorage('server_files');
+    const snapRepo = new SnapshotRepository(storage);
+
+    const diskCards = new Map<string, RawCharacterCard>([
+      ['Alice.png', JSON.parse(JSON.stringify(makeAsset('Alice.png', 'V0 on WB_old', { worldName: 'WB_old' }).card))],
+    ]);
+    const diskWbs = new Map<string, RawWorldbookData>([
+      ['WB_old', JSON.parse(JSON.stringify(makeAsset('Alice.png', 'V0 on WB_old', { worldName: 'WB_old' }).worldbook!))],
+      ['WB_new', JSON.parse(JSON.stringify(makeAsset('Alice.png', 'V1 on WB_new', { worldName: 'WB_new' }).worldbook!))],
+    ]);
+    let wbNames = Array.from(diskWbs.keys());
+
+    function applyMerge(target: Record<string, unknown>, patch: Record<string, unknown>) {
+      for (const [k, v] of Object.entries(patch)) {
+        if (k === 'avatar') continue;
+        if (v === DEFAULT_UNSET_SENTINEL) {
+          delete target[k];
+        } else if (Array.isArray(v)) {
+          target[k] = JSON.parse(JSON.stringify(v));
+        } else if (v && typeof v === 'object') {
+          if (!target[k] || typeof target[k] !== 'object' || Array.isArray(target[k])) {
+            target[k] = {};
+          }
+          applyMerge(target[k] as Record<string, unknown>, v as Record<string, unknown>);
+        } else {
+          target[k] = v;
+        }
+      }
+    }
+
+    const context: SillyTavernContext = {
+      characters: [{ avatar: 'Alice.png', name: 'Alice' }],
+      constants: { unset: DEFAULT_UNSET_SENTINEL },
+      getRequestHeaders: () => ({}),
+      updateWorldInfoList: vi.fn(async () => {
+        wbNames = Array.from(diskWbs.keys());
+      }),
+      getWorldInfoNames: () => [...wbNames],
+      saveWorldInfo: vi.fn(async (n: string, d: RawWorldbookData) => {
+        diskWbs.set(n, JSON.parse(JSON.stringify(d)));
+      }),
+      reloadWorldInfoEditor: vi.fn(),
+      getOneCharacter: vi.fn(async () => undefined),
+      getCharacters: vi.fn(async () => undefined),
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (url === '/api/characters/get') {
+        const c = diskCards.get(body.avatar_url);
+        return c ? new Response(JSON.stringify(c), { status: 200 }) : new Response('404', { status: 404 });
+      }
+      if (url === '/api/characters/merge-attributes') {
+        const c = diskCards.get(body.avatar);
+        if (!c) return new Response('404', { status: 404 });
+        applyMerge(c as Record<string, unknown>, body);
+        return new Response('OK', { status: 200 });
+      }
+      if (url === '/api/characters/duplicate') {
+        const c = diskCards.get(body.avatar_url);
+        return c ? new Response(JSON.stringify({ path: 'dup.png' }), { status: 200 }) : new Response('404', { status: 404 });
+      }
+      if (url === '/api/characters/create') {
+        const path = `${body.ch_name}.png`;
+        diskCards.set(path, { avatar: path, name: body.ch_name, data: { name: body.ch_name, extensions: {} } });
+        return new Response(path, { status: 200 });
+      }
+      if (url === '/api/worldinfo/get') {
+        return new Response(JSON.stringify(diskWbs.get(body.name) ?? { entries: {} }), { status: 200 });
+      }
+      if (url === '/api/worldinfo/edit') {
+        diskWbs.set(body.name, JSON.parse(JSON.stringify(body.data)));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response('404', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const bridge = new HostAssetBridge({ fetchImpl, getContext: () => context });
+    const tx = new AssetWriteTransaction(bridge, () => snapRepo);
+
+    const initialRead = await bridge.readFreshBoundAsset('Alice.png');
+    expect(initialRead.status).toBe('ok');
+    if (initialRead.status !== 'ok') return;
+    const baseRes = await snapRepo.ensureInitialBaseline(initialRead.asset);
+    const oldSnapId = baseRes?.status === 'created' ? baseRes.snapshot.id : '';
+    const oldSnapDoc = (await snapRepo.loadSnapshotDocument('Alice.png', oldSnapId))!;
+
+    // Rebind Alice -> WB_new, and add a new valuable entry uid=99 to WB_old in the meantime!
+    diskCards.get('Alice.png')!.data!.extensions!.world = 'WB_new';
+    diskWbs.get('WB_old')!.entries['99'] = {
+      uid: 99,
+      key: ['later_secret'],
+      keysecondary: [],
+      comment: 'Added Later In WB_old',
+      content: 'Important lore added while unbound',
+      constant: false,
+      selective: true,
+      selectiveLogic: 0,
+      order: 100,
+      position: 0,
+      disable: false,
+      excludeRecursion: false,
+      preventRecursion: false,
+      delayUntilRecursion: 0,
+      depth: 4,
+      role: 0,
+      scanDepth: null,
+    };
+
+    const rb1 = await tx.executeRollback({ avatar: 'Alice.png', snapshotDoc: oldSnapDoc });
+    expect(rb1.status).toBe('ok');
+    expect(diskWbs.get('WB_old')!.entries['99']).toBeUndefined();
+
+    // Verify dual pre_rollback protection snapshot for WB_old was saved AND can recover uid=99!
+    const idxAfter = await snapRepo.loadCardIndex('Alice.png');
+    const protectionMeta = idxAfter?.snapshots.find(
+      (s) => s.reason === 'pre_rollback' && s.label.includes('WB_old'),
+    );
+    expect(protectionMeta).toBeDefined();
+    const protectionDoc = (await snapRepo.loadSnapshotDocument('Alice.png', protectionMeta!.id))!;
+    expect(protectionDoc.worldbook?.entries['99']?.content).toBe('Important lore added while unbound');
+
+    // Recover WB_old from that protection snapshot
+    const rb2 = await tx.executeRollback({ avatar: 'Alice.png', snapshotDoc: protectionDoc });
+    expect(rb2.status).toBe('ok');
+    expect(diskWbs.get('WB_old')!.entries['99']?.content).toBe('Important lore added while unbound');
+
+    // --- Part 2: Deleted original card Save-as-Copy from embedded-only `data.character_book` snapshot ---
+    const embAsset = makeAsset('EmbeddedOnly.png', 'Emb V0', {
+      withWb: false,
+      withCharacterBook: true,
+    });
+    const embSnapRes = await snapRepo.ensureInitialBaseline(embAsset);
+    expect(embSnapRes?.status).toBe('created');
+    const embDoc = (await snapRepo.loadSnapshotDocument(
+      'EmbeddedOnly.png',
+      embSnapRes?.status === 'created' ? embSnapRes.snapshot.id : '',
+    ))!;
+    expect(embDoc.card.data?.character_book).toBeDefined();
+
+    // Original PNG does NOT exist in diskCards -> forces `/api/characters/create` fallback
+    const copyEmb = await tx.saveAsNewCardCopy({
+      sourceAvatar: 'EmbeddedOnly.png',
+      newName: 'EmbeddedRecovered',
+      sourceCard: embDoc.card,
+      sourceWorldbook: embDoc.worldbook,
+    });
+    expect(copyEmb.ok).toBe(true);
+    if (copyEmb.ok) {
+      expect(copyEmb.usedFallbackCreate).toBe(true);
+      expect(copyEmb.newWorldbookName).toBe('');
+      const recovered = diskCards.get('EmbeddedRecovered.png')!;
+      expect(recovered.data?.character_book).toEqual(embDoc.card.data?.character_book);
+    }
+
+    // --- Part 3: Concurrent createSnapshot calls on same card serialize with ZERO orphan deletion ---
+    const delayedFiles = new Map<string, string>();
+    const delayedStorage: WorkbenchStorageProvider = {
+      mode: 'server_files',
+      async loadJson<T>(fileName: string): Promise<T | null> {
+        await new Promise((r) => setTimeout(r, 8));
+        const raw = delayedFiles.get(fileName);
+        return raw ? (JSON.parse(raw) as T) : null;
+      },
+      async saveJson<T>(fileName: string, data: T): Promise<void> {
+        await new Promise((r) => setTimeout(r, 10));
+        delayedFiles.set(fileName, JSON.stringify(data));
+      },
+      async deleteFile(fileName: string): Promise<void> {
+        delayedFiles.delete(fileName);
+      },
+      async listTrackedFiles(): Promise<string[]> {
+        return Array.from(delayedFiles.keys()).sort();
+      },
+    };
+    const concurrentRepo = new SnapshotRepository(delayedStorage);
+    const v1 = makeAsset('RaceCard.png', 'Version Alpha');
+    const v2 = makeAsset('RaceCard.png', 'Version Beta');
+
+    const [r1, r2] = await Promise.all([
+      concurrentRepo.createSnapshot(v1, { reason: 'manual', label: 'Manual Alpha' }),
+      concurrentRepo.createSnapshot(v2, { reason: 'pre_write', label: 'PreWrite Beta' }),
+    ]);
+
+    expect(r1.status).toBe('created');
+    expect(r2.status).toBe('created');
+    if (r1.status !== 'created' || r2.status !== 'created') return;
+
+    const finalIdx = await concurrentRepo.loadCardIndex('RaceCard.png');
+    expect(finalIdx?.snapshots).toHaveLength(2);
+    expect(await concurrentRepo.loadSnapshotDocument('RaceCard.png', r1.snapshot.id)).not.toBeNull();
+    expect(await concurrentRepo.loadSnapshotDocument('RaceCard.png', r2.snapshot.id)).not.toBeNull();
+  });
+
+  it('P1-2 & P1-6: sync-clears projection on switch + blocks send while loading + locks navigation during write + isolates late settlement + prevents empty regen disk writes', async () => {
+    const storage = createInMemoryStorage('server_files');
+    const diskCards = new Map<string, RawCharacterCard>([
+      ['Alice.png', JSON.parse(JSON.stringify(makeAsset('Alice.png', 'Alice V0').card))],
+      ['Bob.png', JSON.parse(JSON.stringify(makeAsset('Bob.png', 'Bob V0', { worldName: 'Bob_WB' }).card))],
+    ]);
+    const diskWbs = new Map<string, RawWorldbookData>([
+      ['Alice_WB', JSON.parse(JSON.stringify(makeAsset('Alice.png', 'Alice V0').worldbook!))],
+      ['Bob_WB', JSON.parse(JSON.stringify(makeAsset('Bob.png', 'Bob V0', { worldName: 'Bob_WB' }).worldbook!))],
+    ]);
+    let wbNames = Array.from(diskWbs.keys());
+
+    let holdBobGet: (() => void) | null = null;
+    let holdAliceMerge: (() => void) | null = null;
+    let aliceMergeEntered: (() => void) | null = null;
+
+    const context: SillyTavernContext = {
+      characters: [
+        { avatar: 'Alice.png', name: 'Alice' },
+        { avatar: 'Bob.png', name: 'Bob' },
+      ],
+      constants: { unset: DEFAULT_UNSET_SENTINEL },
+      getRequestHeaders: () => ({}),
+      updateWorldInfoList: vi.fn(async () => {
+        wbNames = Array.from(diskWbs.keys());
+      }),
+      getWorldInfoNames: () => [...wbNames],
+      saveWorldInfo: vi.fn(async (n: string, d: RawWorldbookData) => {
+        diskWbs.set(n, JSON.parse(JSON.stringify(d)));
+      }),
+      reloadWorldInfoEditor: vi.fn(),
+      getOneCharacter: vi.fn(async () => undefined),
+      getCharacters: vi.fn(async () => undefined),
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (url === '/api/characters/get') {
+        if (body.avatar_url === 'Bob.png' && holdBobGet) {
+          await new Promise<void>((resolve) => {
+            holdBobGet = resolve;
+          });
+        }
+        const c = diskCards.get(body.avatar_url);
+        return c ? new Response(JSON.stringify(c), { status: 200 }) : new Response('404', { status: 404 });
+      }
+      if (url === '/api/characters/merge-attributes') {
+        if (body.avatar === 'Alice.png' && holdAliceMerge) {
+          aliceMergeEntered?.();
+          await new Promise<void>((resolve) => {
+            holdAliceMerge = resolve;
+          });
+        }
+        const c = diskCards.get(body.avatar)!;
+        if (body.description !== undefined) c.description = body.description;
+        if (body.data?.description !== undefined) c.data!.description = body.data.description;
+        return new Response('OK', { status: 200 });
+      }
+      if (url === '/api/worldinfo/get') {
+        return new Response(JSON.stringify(diskWbs.get(body.name) ?? { entries: {} }), { status: 200 });
+      }
+      return new Response('404', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const bridge = new HostAssetBridge({ fetchImpl, getContext: () => context });
+
+    let rejectRegen!: (err: Error) => void;
+    let regenStarted!: () => void;
+    let callCount = 0;
+
+    const fakeChannel = {
+      checkCapability: () => ({ available: true, reason: null }),
+      generate: vi.fn(async () => {
+        callCount++;
+        if (callCount === 1) {
+          return {
+            content: 'Original complete reply',
+            reasoning: 'Original reasoning chain',
+            aborted: false,
+          };
+        }
+        regenStarted();
+        return new Promise<never>((_resolve, reject) => {
+          rejectRegen = reject;
+        });
+      }),
+    };
+
+    const store = createWorkbenchStore({
+      hostAssetBridge: bridge,
+      channel: fakeChannel as never,
+      storageFactory: () => storage,
+    });
+    await store.initialize();
+
+    // Create thread A bound to Alice and thread B bound to Bob
+    await store.bindActiveThreadToExistingCard('Alice.png', 'Alice');
+    const threadAId = store.activeThread.value.id;
+
+    // Seed thread A with a completed reply & one staged diff item
+    await store.sendUserMessage('Draft intro for Alice');
+    expect(store.activeThread.value.messages).toHaveLength(2);
+    const origAssistantId = store.activeThread.value.messages[1].id;
+
+    store.activeThread.value.stagingDiff = [
+      {
+        id: 'diff_a1',
+        op: {
+          kind: 'card_field_update',
+          field: 'description',
+          edit: { mode: 'full', value: 'Alice V1 Updated' },
+          expectedBefore: 'Alice V0',
+        },
+        summary: 'Update Alice desc',
+        selected: true,
+        status: 'pending',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    await store.flushSaves();
+
+    // --- P1-6: Mid-regenerate side save must NEVER write empty content placeholder to disk ---
+    const regenStartedPromise = new Promise<void>((r) => {
+      regenStarted = r;
+    });
+    const regenPromise = store.regenerateAssistantMessage(origAssistantId);
+    await regenStartedPromise;
+
+    // Trigger a side save (switching authoring mode) while regen placeholder is empty!
+    store.setAuthoringMode('patch');
+    await store.flushSaves();
+
+    const midDisk = await new ThreadRepository(storage).loadThread(threadAId);
+    expect(midDisk.status).toBe('ok');
+    if (midDisk.status === 'ok') {
+      expect(midDisk.thread.authoringMode).toBe('patch');
+      expect(midDisk.thread.messages[1].content).toBe('Original complete reply');
+      expect(midDisk.thread.messages[1].reasoning).toBe('Original reasoning chain');
+    }
+
+    // Fail the regeneration -> must restore original reply in memory AND persist cleanly to disk
+    rejectRegen(new Error('Simulated network timeout'));
+    await regenPromise;
+    await store.flushSaves();
+
+    const postDisk = await new ThreadRepository(storage).loadThread(threadAId);
+    expect(postDisk.status).toBe('ok');
+    if (postDisk.status === 'ok') {
+      expect(postDisk.thread.authoringMode).toBe('patch');
+      expect(postDisk.thread.messages[1].content).toBe('Original complete reply');
+      expect(postDisk.thread.messages[1].reasoning).toBe('Original reasoning chain');
+      expect(postDisk.thread.messages[1].status).toBe('done');
+    }
+
+    // Create thread B bound to Bob, then switch back to thread A
+    await store.switchToTargetCard('Bob.png', 'Bob');
+    const threadBId = store.activeThread.value.id;
+    await store.selectThread(threadAId);
+    expect(store.boundAsset.value?.avatar).toBe('Alice.png');
+
+    // --- P1-2 Part A: Switch A -> B while B's asset read is pending ---
+    holdBobGet = () => undefined; // arm gate
+    const selectBPromise = store.selectThread(threadBId);
+
+    // Wait until activeThread switches to B while Bob's asset fetch is still held
+    await new Promise((r) => setTimeout(r, 15));
+    expect(store.activeThread.value.id).toBe(threadBId);
+    // Old Alice projection MUST already be cleared synchronously (NEVER stale Alice!)
+    expect(store.boundAsset.value).toBeNull();
+    expect(store.boundAssetBlockReason.value).toContain('正在加载绑定角色卡资产');
+
+    // Attempting to send while B is still loading MUST be blocked!
+    const callsBeforeBlockedSend = fakeChannel.generate.mock.calls.length;
+    await store.sendUserMessage('Should be blocked while Bob loads');
+    expect(fakeChannel.generate.mock.calls.length).toBe(callsBeforeBlockedSend);
+    expect(store.threadActionError.value).toContain('正在加载绑定角色卡资产');
+
+    // Release Bob's asset fetch -> B finishes loading cleanly
+    const releaseBob = holdBobGet as () => void;
+    holdBobGet = null;
+    releaseBob();
+    await selectBPromise;
+    expect(store.boundAsset.value?.avatar).toBe('Bob.png');
+    expect(store.boundAssetBlockReason.value).toBeNull();
+
+    // --- P1-2 Part B: Write-in-progress lock & origin-locked late settlement ---
+    await store.selectThread(threadAId);
+    expect(store.boundAsset.value?.avatar).toBe('Alice.png');
+
+    holdAliceMerge = () => undefined;
+    const mergeEnteredPromise = new Promise<void>((r) => {
+      aliceMergeEntered = r;
+    });
+    const writeAPromise = store.applySelectedStagingDiff();
+    await mergeEnteredPromise;
+    expect(store.isWritingAsset.value).toBe(true);
+
+    // All navigation / storage / unbind mutations MUST be blocked while isWritingAsset === true
+    await store.selectThread(threadBId);
+    expect(store.activeThread.value.id).toBe(threadAId);
+    await store.createThread('Blocked Thread');
+    expect(store.activeThread.value.id).toBe(threadAId);
+    await store.unbindActiveThreadCard();
+    expect(store.activeThread.value.boundCard?.avatar).toBe('Alice.png');
+    await expect(store.switchStorageMode('indexeddb')).rejects.toThrow(/正在写入宿主资产/);
+
+    // Simulate a forced view change to thread B before A's write settles (origin-locked settlement proof)
+    const threadBLoaded = await new ThreadRepository(storage).loadThread(threadBId);
+    expect(threadBLoaded.status).toBe('ok');
+    if (threadBLoaded.status === 'ok') {
+      store.activeThread.value = threadBLoaded.thread;
+      store.boundAsset.value = makeAsset('Bob.png', 'Bob V0', { worldName: 'Bob_WB' });
+    }
+
+    // Release A's in-flight write
+    const releaseAlice = holdAliceMerge as () => void;
+    holdAliceMerge = null;
+    releaseAlice();
+    const writeRes = await writeAPromise;
+    expect(writeRes.status).toBe('ok');
+
+    // Thread B's live boundAsset MUST NOT be overwritten by late-settling Alice write!
+    expect(store.activeThread.value.id).toBe(threadBId);
+    expect(store.boundAsset.value?.avatar).toBe('Bob.png');
+
+    // AND Thread A's persisted stagingDiff on disk MUST accurately mark diff_a1 as 'applied'!
+    const reloadedA = await new ThreadRepository(storage).loadThread(threadAId);
+    expect(reloadedA.status).toBe('ok');
+    if (reloadedA.status === 'ok') {
+      const settledItem = reloadedA.thread.stagingDiff?.find((d) => d.id === 'diff_a1');
+      expect(settledItem?.status).toBe('applied');
+      expect(settledItem?.selected).toBe(false);
+    }
+
+    await store.dispose();
+  });
 });

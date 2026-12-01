@@ -102,6 +102,7 @@ async function handleSend(): Promise<void> {
   if (
     props.store.isGenerating.value ||
     props.store.threadReadError.value !== null ||
+    Boolean(props.store.boundAssetBlockReason.value) ||
     !props.store.draftInput.value.trim()
   ) {
     return;
@@ -125,6 +126,7 @@ async function handleQuickPromptClick(chip: ActiveQuickPromptChip): Promise<void
     if (
       props.store.isGenerating.value ||
       props.store.threadReadError.value !== null ||
+      Boolean(props.store.boundAssetBlockReason.value) ||
       !props.store.generationAvailable.value
     ) {
       return;
@@ -197,6 +199,7 @@ defineExpose({
         <select
           class="st-cw-select st-cw-thread-select"
           :value="store.threadsIndex.activeThreadId ?? store.activeThread.value.id"
+          :disabled="store.isWritingAsset.value"
           aria-label="切换写卡对话线程"
           @change="handleSelectThread"
         >
@@ -213,6 +216,7 @@ defineExpose({
           type="button"
           class="st-cw-btn st-cw-btn--sm"
           title="新建未绑卡自由脑暴对话"
+          :disabled="store.isWritingAsset.value"
           @click="handleCreateThread"
         >
           + 新建
@@ -231,6 +235,7 @@ defineExpose({
           class="st-cw-btn st-cw-btn--sm"
           :class="confirmDeleteThread ? 'st-cw-btn--danger' : 'st-cw-btn--ghost'"
           :title="confirmDeleteThread ? '再次点击确认删除当前对话' : '删除当前对话'"
+          :disabled="store.isWritingAsset.value"
           @click="handleDeleteThread"
           @blur="confirmDeleteThread = false"
         >
@@ -279,6 +284,27 @@ defineExpose({
       </div>
     </div>
 
+    <!-- P1-2: Bound-Card Asset Readiness Gate Banner -->
+    <div
+      v-if="store.boundAssetBlockReason.value && store.threadReadError.value === null"
+      style="padding: 8px 12px 0;"
+    >
+      <div
+        class="st-cw-banner"
+        :class="store.assetLoading.value ? 'st-cw-banner--info' : 'st-cw-banner--warn'"
+      >
+        <span>{{ store.boundAssetBlockReason.value }}</span>
+        <button
+          v-if="!store.assetLoading.value && !store.isWritingAsset.value"
+          type="button"
+          class="st-cw-btn st-cw-btn--sm"
+          @click="store.loadBoundAssetForActiveThread({ ensureBaseline: true })"
+        >
+          重试加载
+        </button>
+      </div>
+    </div>
+
     <!-- Transient Action / Switch Error Banner -->
     <div v-if="store.threadActionError.value" style="padding: 8px 12px 0;">
       <div class="st-cw-banner st-cw-banner--danger">
@@ -313,6 +339,7 @@ defineExpose({
         <button
           type="button"
           class="st-cw-btn"
+          :disabled="store.isWritingAsset.value"
           @click="handleCreateThread"
         >
           + 新建对话
@@ -339,7 +366,7 @@ defineExpose({
         v-for="msg in store.activeThread.value.messages"
         :key="msg.id"
         :message="msg"
-        :is-busy="store.isGenerating.value"
+        :is-busy="store.isGenerating.value || Boolean(store.boundAssetBlockReason.value)"
         :has-bound-card="Boolean(store.boundAsset.value)"
         @edit="(id, content) => store.editMessage(id, content)"
         @delete="(id) => store.deleteMessage(id)"
@@ -395,7 +422,10 @@ defineExpose({
           class="st-cw-capsule"
           :disabled="
             chip.action === 'send' &&
-            (store.isGenerating.value || !store.generationAvailable.value || store.threadReadError.value !== null)
+            (store.isGenerating.value ||
+              !store.generationAvailable.value ||
+              store.threadReadError.value !== null ||
+              Boolean(store.boundAssetBlockReason.value))
           "
           :title="`[${chip.packName}] ${chip.action === 'send' ? '点击立即发送' : '点击填入输入框'}\n${chip.prompt}`"
           @click="handleQuickPromptClick(chip)"
@@ -436,7 +466,8 @@ defineExpose({
             :disabled="
               !store.draftInput.value.trim() ||
               !store.generationAvailable.value ||
-              store.threadReadError.value !== null
+              store.threadReadError.value !== null ||
+              Boolean(store.boundAssetBlockReason.value)
             "
             @click="handleSend"
           >

@@ -194,7 +194,7 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
             type="button"
             class="st-cw-btn st-cw-btn--sm"
             :class="{ 'st-cw-btn--primary': store.storageMode.value === 'server_files' }"
-            :disabled="isSwitchingStorage"
+            :disabled="isSwitchingStorage || store.isWritingAsset.value"
             @click="handleStorageChange('server_files')"
           >
             服务端文件 (默认)
@@ -203,7 +203,7 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
             type="button"
             class="st-cw-btn st-cw-btn--sm"
             :class="{ 'st-cw-btn--primary': store.storageMode.value === 'indexeddb' }"
-            :disabled="isSwitchingStorage"
+            :disabled="isSwitchingStorage || store.isWritingAsset.value"
             @click="handleStorageChange('indexeddb')"
           >
             浏览器 IndexedDB
@@ -231,7 +231,12 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
           <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleExportBackup">
             导出整库 JSON 备份
           </button>
-          <button type="button" class="st-cw-btn st-cw-btn--sm" @click="triggerImportBackup">
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :disabled="store.isWritingAsset.value"
+            @click="triggerImportBackup"
+          >
             从 JSON 合并恢复
           </button>
           <input

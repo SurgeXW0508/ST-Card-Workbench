@@ -252,3 +252,59 @@ export function createDefaultRegexScript(
     ...overrides,
   };
 }
+
+// --- Worldbook Filename Sanitization (Mirrors SillyTavern `sanitize-filename`) ---
+
+const ILLEGAL_FILENAME_RE = /[/?<>\\:*|"]/g;
+const CONTROL_FILENAME_RE = /[\x00-\x1f\x80-\x9f]/g;
+const DOTS_ONLY_RE = /^\.+$/;
+const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
+const WINDOWS_TRAILING_RE = /[. ]+$/;
+// Leave headroom below 255-byte filesystem cap for `.json` + dedup suffix `_99`
+const MAX_WORLDBOOK_NAME_UTF8_BYTES = 240;
+
+function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  const encoder = new TextEncoder();
+  if (encoder.encode(input).length <= maxBytes) {
+    return input;
+  }
+  let out = '';
+  let usedBytes = 0;
+  for (const ch of Array.from(input)) {
+    const chBytes = encoder.encode(ch).length;
+    if (usedBytes + chBytes > maxBytes) {
+      break;
+    }
+    out += ch;
+    usedBytes += chBytes;
+  }
+  return out;
+}
+
+/**
+ * Pure equivalent of SillyTavern's `sanitize-filename` rule applied before `/api/worldinfo/edit`:
+ * strips illegal path/wildcard chars (`/ ? < > \ : * | "`), control chars, leading/trailing spaces,
+ * trailing dots/spaces, Windows reserved device names, and truncates safely on UTF-8 boundaries.
+ */
+export function sanitizeWorldbookName(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  let cleaned = raw
+    .replace(ILLEGAL_FILENAME_RE, '')
+    .replace(CONTROL_FILENAME_RE, '')
+    .trim()
+    .replace(WINDOWS_TRAILING_RE, '');
+
+  if (!cleaned || DOTS_ONLY_RE.test(cleaned) || WINDOWS_RESERVED_RE.test(cleaned)) {
+    return '';
+  }
+
+  cleaned = truncateUtf8Bytes(cleaned, MAX_WORLDBOOK_NAME_UTF8_BYTES)
+    .trim()
+    .replace(WINDOWS_TRAILING_RE, '');
+
+  if (!cleaned || DOTS_ONLY_RE.test(cleaned) || WINDOWS_RESERVED_RE.test(cleaned)) {
+    return '';
+  }
+
+  return cleaned;
+}

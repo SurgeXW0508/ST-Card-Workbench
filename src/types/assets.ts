@@ -197,10 +197,14 @@ export type PatchOperation =
     }
   | {
       kind: 'worldbook_add';
+      /** Target primary worldbook name locked when the op was created (prevents cross-book miswrites after rebind) */
+      worldbookName?: string;
       fields: Partial<RawWorldbookEntry> & { content: string };
     }
   | {
       kind: 'worldbook_update';
+      /** Target primary worldbook name locked when the op was created */
+      worldbookName?: string;
       uid: number;
       fields: Partial<RawWorldbookEntry>;
       contentEdit?: TextEditSpec;
@@ -208,6 +212,8 @@ export type PatchOperation =
     }
   | {
       kind: 'worldbook_delete';
+      /** Target primary worldbook name locked when the op was created */
+      worldbookName?: string;
       uid: number;
       expectedBefore: {
         comment?: string;

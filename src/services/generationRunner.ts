@@ -88,6 +88,15 @@ interface ActiveRunRecord {
   settlement: Promise<void>;
 }
 
+interface ActiveRegenerateOverlay {
+  threadId: string;
+  startIndex: number;
+  getInsertedCount: () => number;
+  originalChain: WorkbenchMessage[];
+  originalStagingLength: number;
+  sideSaveTriggered: boolean;
+}
+
 /**
  * Lossless thread clone for disk persistence:
  * preserves ALL Phase 1 & Phase 2 optional fields (`boundCard`, `authoringMode`,
@@ -128,16 +137,41 @@ function appendNotice(existing: string | undefined, addition: string): string {
  * - Strict binding to originating `{ thread, storage, persistenceQueue }`.
  * - Immediate persistence on send before model response; memory-only stream updates; directed settlement write.
  * - Bounded `<= 2`-hop `<cw_read>` continuation loop & `<cw_patch>` staging strictly from final `content` (never `reasoning`).
- * - Whole-chain lossless regenerate: restores original chain & staging diff on `stopped` or `error`.
+ * - Whole-chain lossless regenerate with persistence isolation: side saves during regen NEVER write empty
+ *   streaming placeholders to disk; abort/error restores original chain and reconciles disk state.
  * - Stop status determined strictly by local `controller.signal.aborted`.
  */
 export class GenerationRunner {
   private readonly channel: ChatCompletionChannel;
   private activeRun: ActiveRunRecord | null = null;
+  private activeRegenerate: ActiveRegenerateOverlay | null = null;
   private readonly listeners = new Set<(state: GenerationRunState) => void>();
 
   constructor(channel: ChatCompletionChannel = defaultChatCompletionChannel) {
     this.channel = channel;
+  }
+
+  /**
+   * Produces a persistence-safe clone of `thread` (P1-6):
+   * while a regeneration is in flight for `thread.id`, substitutes the original pre-regeneration
+   * message chain and stagingDiff length so concurrent side saves (e.g. toggling brainstorm/patch
+   * mode, editing diff checkboxes, renaming thread) NEVER flush an empty streaming placeholder to disk.
+   */
+  public cloneThreadSafeForPersistence(thread: ThreadDocument): ThreadDocument {
+    const cloned = cloneThreadForPersistence(thread);
+    const overlay = this.activeRegenerate;
+    if (overlay && overlay.threadId === thread.id) {
+      overlay.sideSaveTriggered = true;
+      const restored = normalizeThreadMessages(overlay.originalChain);
+      cloned.messages.splice(overlay.startIndex, overlay.getInsertedCount(), ...restored);
+      if (
+        Array.isArray(cloned.stagingDiff) &&
+        cloned.stagingDiff.length > overlay.originalStagingLength
+      ) {
+        cloned.stagingDiff.splice(overlay.originalStagingLength);
+      }
+    }
+    return cloned;
   }
 
   public isRunning(): boolean {
@@ -483,6 +517,18 @@ export class GenerationRunner {
     target.thread.messages.splice(startIndex, endIndex - startIndex, firstAssistant);
     let insertedCount = 1;
 
+    // P1-6: Register persistence overlay synchronously so any side save during regen
+    // writes `originalChain` rather than the temporary empty placeholder.
+    const regenOverlay: ActiveRegenerateOverlay = {
+      threadId: target.thread.id,
+      startIndex,
+      getInsertedCount: () => insertedCount,
+      originalChain,
+      originalStagingLength,
+      sideSaveTriggered: false,
+    };
+    this.activeRegenerate = regenOverlay;
+
     const restoreOriginalChain = (notice: string): void => {
       // Revert any staging diff items added during the aborted/failed regeneration attempt
       if (Array.isArray(target.thread.stagingDiff) && target.thread.stagingDiff.length > originalStagingLength) {
@@ -615,7 +661,11 @@ export class GenerationRunner {
             : `重生成失败（${reason}），已保留原有回复。`,
         );
       } finally {
-        if (replaced) {
+        const hadSideSave = regenOverlay.sideSaveTriggered;
+        if (this.activeRegenerate === regenOverlay) {
+          this.activeRegenerate = null;
+        }
+        if (replaced || hadSideSave) {
           await this.persistBoundThreadAndIndex(target);
         }
       }

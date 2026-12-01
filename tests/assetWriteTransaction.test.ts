@@ -5,7 +5,15 @@ import type {
   SillyTavernContext,
   StagingDiffItem,
 } from '@/types';
-import { DEFAULT_UNSET_SENTINEL } from '@/domain/diffEngine';
+import {
+  buildIncrementalRegexUpdateOp,
+  buildIncrementalWorldbookUpdateOp,
+  createRegexScriptFormState,
+  createWorldbookEntryFormState,
+  deepClone,
+  DEFAULT_UNSET_SENTINEL,
+} from '@/domain/diffEngine';
+import { parseAssistantProtocolContent } from '@/domain/protocolParser';
 import { AssetWriteTransaction } from '@/services/assetWriteTransaction';
 import { HostAssetBridge } from '@/services/hostAssetBridge';
 import { SnapshotRepository } from '@/services/snapshotRepository';
@@ -117,6 +125,7 @@ function createTxHarness() {
   ]);
 
   let failCardMerge = false;
+  let silentCardMergeDrop = false;
 
   function mergeDeep(target: Record<string, unknown>, patch: Record<string, unknown>) {
     for (const [k, v] of Object.entries(patch)) {
@@ -170,7 +179,10 @@ function createTxHarness() {
       }
       const card = diskCards.get(body.avatar);
       if (!card) return new Response('Not found', { status: 404 });
-      mergeDeep(card as Record<string, unknown>, body);
+      // Mirrors SillyTavern writeCharacterData returning false while mergeCharacterUpdate returns HTTP 200!
+      if (!silentCardMergeDrop) {
+        mergeDeep(card as Record<string, unknown>, body);
+      }
       return new Response('OK', { status: 200 });
     }
     if (url === '/api/characters/duplicate') {
@@ -181,6 +193,15 @@ function createTxHarness() {
       dup.avatar = path;
       diskCards.set(path, dup);
       return new Response(JSON.stringify({ path }), { status: 200 });
+    }
+    if (url === '/api/characters/create') {
+      const path = `${body.ch_name}.png`;
+      diskCards.set(path, {
+        avatar: path,
+        name: body.ch_name,
+        data: { name: body.ch_name, extensions: {} },
+      });
+      return new Response(path, { status: 200 });
     }
     if (url === '/api/worldinfo/get') {
       const wb = diskWorldbooks.get(body.name) ?? { entries: {} };
@@ -205,6 +226,9 @@ function createTxHarness() {
     diskWorldbooks,
     setFailCardMerge: (v: boolean) => {
       failCardMerge = v;
+    },
+    setSilentCardMergeDrop: (v: boolean) => {
+      silentCardMergeDrop = v;
     },
   };
 }
@@ -239,6 +263,7 @@ describe('AssetWriteTransaction — op-level conflict detection, partial failure
         id: 'd_wb0',
         op: {
           kind: 'worldbook_update',
+          worldbookName: 'Alice_WB',
           uid: 0,
           fields: { content: 'Local updated entry 0' },
           expectedBefore: { content: 'Content 0' },
@@ -314,6 +339,7 @@ describe('AssetWriteTransaction — op-level conflict detection, partial failure
         id: 'd_wb0',
         op: {
           kind: 'worldbook_update',
+          worldbookName: 'Alice_WB',
           uid: 0,
           fields: { content: 'New WB content' },
           expectedBefore: { content: 'Content 0' },
@@ -400,5 +426,335 @@ describe('AssetWriteTransaction — op-level conflict detection, partial failure
       expect(continued.preWriteSnapshotId).toBeNull();
     }
     expect(h.diskCards.get('Alice.png')!.data?.description).toBe('After write');
+  });
+
+  it('P1-3: blocks worldbook op after rebinding WB_1 -> WB_2 even when uid & fields match, and emits strictly dirty fields on manual worldbook & regex saves', async () => {
+    const h = createTxHarness();
+
+    // 1. Parse AI proposal while Alice is bound to Alice_WB (WB_1) -> must stamp worldbookName='Alice_WB'
+    const freshV1 = await h.bridge.readFreshBoundAsset('Alice.png');
+    expect(freshV1.status).toBe('ok');
+    if (freshV1.status !== 'ok') return;
+
+    const parsed = parseAssistantProtocolContent(
+      `<cw_patch>${JSON.stringify({
+        ops: [
+          {
+            kind: 'worldbook_update',
+            uid: 0,
+            fields: { content: 'Should not silently land in WB_2' },
+            summary: 'Update entry 0 in WB_1',
+          },
+        ],
+      })}</cw_patch>`,
+      'patch',
+      freshV1.asset,
+    );
+    expect(parsed.stagedItems).toHaveLength(1);
+    expect(parsed.stagedItems[0].op.kind).toBe('worldbook_update');
+    if (parsed.stagedItems[0].op.kind === 'worldbook_update') {
+      expect(parsed.stagedItems[0].op.worldbookName).toBe('Alice_WB');
+    }
+
+    // 2. Create WB_2 with IDENTICAL uid=0 and IDENTICAL content='Content 0', then rebind Alice.png -> WB_2
+    h.diskWorldbooks.set('WB_2', deepClone(h.diskWorldbooks.get('Alice_WB')!));
+    h.diskCards.get('Alice.png')!.data!.extensions!.world = 'WB_2';
+
+    // Default apply MUST report worldbook identity conflict (naming both Alice_WB and WB_2) and NOT mutate WB_2
+    const blocked = await h.tx.executeOps({
+      avatar: 'Alice.png',
+      items: parsed.stagedItems,
+    });
+    expect(blocked.status).toBe('conflict');
+    if (blocked.status !== 'conflict') return;
+    expect(blocked.conflicts[0].reason).toContain('Alice_WB');
+    expect(blocked.conflicts[0].reason).toContain('WB_2');
+    expect(h.diskWorldbooks.get('WB_2')!.entries['0'].content).toBe('Content 0');
+
+    // Explicit force-overwrite allows applying to current WB_2
+    const forced = await h.tx.executeOps({
+      avatar: 'Alice.png',
+      items: parsed.stagedItems,
+      forceOverwriteConflictIds: new Set([parsed.stagedItems[0].id]),
+    });
+    expect(forced.status).toBe('ok');
+    expect(h.diskWorldbooks.get('WB_2')!.entries['0'].content).toBe('Should not silently land in WB_2');
+
+    // 3. Manual Worldbook editor: untouched comma-regex keyword `["/foo,bar/i"]` & boolean `delayUntilRecursion: true` stay 100% lossless!
+    const wbEntry0 = h.diskWorldbooks.get('WB_2')!.entries['0'];
+    wbEntry0.key = ['/foo,bar/i', 'plain_key'];
+    wbEntry0.delayUntilRecursion = true;
+    wbEntry0.custom_unrendered_prop = { nested: 'untouched' };
+
+    const initWbForm = createWorldbookEntryFormState(wbEntry0);
+    expect(initWbForm.delayUntilRecursionText).toBe('true');
+
+    // No changes -> returns null (no transaction)
+    expect(buildIncrementalWorldbookUpdateOp(wbEntry0, initWbForm, deepClone(initWbForm), 'WB_2')).toBeNull();
+
+    // Edit ONLY content
+    const dirtyWbForm = deepClone(initWbForm);
+    dirtyWbForm.content = 'Edited content only';
+    const incWbOp = buildIncrementalWorldbookUpdateOp(wbEntry0, initWbForm, dirtyWbForm, 'WB_2');
+    expect(incWbOp).not.toBeNull();
+    expect(Object.keys(incWbOp!.fields)).toEqual(['content']);
+    expect(incWbOp!.worldbookName).toBe('WB_2');
+
+    const wbApply = await h.tx.executeOps({
+      avatar: 'Alice.png',
+      items: [
+        {
+          id: 'man_wb',
+          op: incWbOp!,
+          summary: 'Edit wb content only',
+          selected: true,
+          status: 'pending',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    expect(wbApply.status).toBe('ok');
+    const savedWb0 = h.diskWorldbooks.get('WB_2')!.entries['0'];
+    expect(savedWb0.content).toBe('Edited content only');
+    expect(savedWb0.key).toEqual(['/foo,bar/i', 'plain_key']);
+    expect(savedWb0.delayUntilRecursion).toBe(true);
+    expect(savedWb0.custom_unrendered_prop).toEqual({ nested: 'untouched' });
+
+    // 4. Manual Regex editor: editing ONLY replaceString preserves trimStrings, findRegex, minDepth & unknown fields verbatim
+    h.diskCards.get('Alice.png')!.data!.extensions!.regex_scripts = [
+      {
+        id: 'rx_keep',
+        scriptName: 'Keep Regex',
+        findRegex: '/(foo,bar)/gi',
+        replaceString: 'old_rep',
+        trimStrings: ['trim_a', 'trim_b'],
+        placement: [2, 5],
+        disabled: false,
+        markdownOnly: true,
+        promptOnly: false,
+        runOnEdit: true,
+        substituteRegex: 1,
+        minDepth: 2,
+        maxDepth: 8,
+        extra_rx_meta: 'keep_rx_meta',
+      },
+    ];
+    const origRx = h.diskCards.get('Alice.png')!.data!.extensions!.regex_scripts![0];
+    const initRxForm = createRegexScriptFormState(origRx);
+    expect(buildIncrementalRegexUpdateOp(origRx, initRxForm, deepClone(initRxForm))).toBeNull();
+
+    const dirtyRxForm = deepClone(initRxForm);
+    dirtyRxForm.replaceString = 'new_rep';
+    const incRxOp = buildIncrementalRegexUpdateOp(origRx, initRxForm, dirtyRxForm);
+    expect(incRxOp).not.toBeNull();
+    expect(Object.keys(incRxOp!.patch)).toEqual(['replaceString']);
+
+    const rxApply = await h.tx.executeOps({
+      avatar: 'Alice.png',
+      items: [
+        {
+          id: 'man_rx',
+          op: incRxOp!,
+          summary: 'Edit regex replaceString only',
+          selected: true,
+          status: 'pending',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    expect(rxApply.status).toBe('ok');
+    const savedRx = h.diskCards.get('Alice.png')!.data!.extensions!.regex_scripts![0];
+    expect(savedRx.replaceString).toBe('new_rep');
+    expect(savedRx.findRegex).toBe('/(foo,bar)/gi');
+    expect(savedRx.trimStrings).toEqual(['trim_a', 'trim_b']);
+    expect(savedRx.minDepth).toBe(2);
+    expect(savedRx.maxDepth).toBe(8);
+    expect(savedRx.extra_rx_meta).toBe('keep_rx_meta');
+  });
+
+  it('P1-4: detects silent HTTP 200 card write failure via post-write read-back across executeOps, rollback, bindWorldbook, and saveAsNewCardCopy', async () => {
+    const h = createTxHarness();
+    // Capture a baseline snapshot first while writes still work
+    const initialFresh = await h.bridge.readFreshBoundAsset('Alice.png');
+    expect(initialFresh.status).toBe('ok');
+    if (initialFresh.status !== 'ok') return;
+    const baseSnap = await h.snapRepo.ensureInitialBaseline(initialFresh.asset);
+    expect(baseSnap?.status).toBe('created');
+    const baseDoc = await h.snapRepo.loadSnapshotDocument(
+      'Alice.png',
+      baseSnap?.status === 'created' ? baseSnap.snapshot.id : '',
+    );
+
+    // Mutate disk Alice so rollback has a real diff to restore
+    h.diskCards.get('Alice.png')!.description = 'Mutated before silent failure';
+    h.diskCards.get('Alice.png')!.data!.description = 'Mutated before silent failure';
+
+    // Enable silent HTTP 200 drop on /api/characters/merge-attributes (SillyTavern writeCharacterData=false)
+    h.setSilentCardMergeDrop(true);
+
+    // 1. Single card op -> MUST return 'error', NOT 'ok'
+    const singleCardRes = await h.tx.executeOps({
+      avatar: 'Alice.png',
+      items: [
+        {
+          id: 'd_card_only',
+          op: {
+            kind: 'card_field_update',
+            field: 'description',
+            edit: { mode: 'full', value: 'Should fail read-back' },
+            expectedBefore: 'Mutated before silent failure',
+          },
+          summary: 'Card-only edit',
+          selected: true,
+          status: 'pending',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    expect(singleCardRes.status).toBe('error');
+    if (singleCardRes.status === 'error') {
+      expect(singleCardRes.error).toContain('回读验真失败');
+    }
+
+    // 2. Mixed worldbook + card batch -> worldbook succeeds on disk, card read-back fails -> MUST return 'partial_failure'
+    const mixedRes = await h.tx.executeOps({
+      avatar: 'Alice.png',
+      items: [
+        {
+          id: 'd_wb_ok',
+          op: {
+            kind: 'worldbook_update',
+            worldbookName: 'Alice_WB',
+            uid: 0,
+            fields: { content: 'WB persisted' },
+            expectedBefore: { content: 'Content 0' },
+          },
+          summary: 'WB edit',
+          selected: true,
+          status: 'pending',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        {
+          id: 'd_card_drop',
+          op: {
+            kind: 'card_field_update',
+            field: 'description',
+            edit: { mode: 'full', value: 'Dropped silently' },
+            expectedBefore: 'Mutated before silent failure',
+          },
+          summary: 'Card edit',
+          selected: true,
+          status: 'pending',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    expect(mixedRes.status).toBe('partial_failure');
+    if (mixedRes.status === 'partial_failure') {
+      expect(mixedRes.appliedIds).toEqual(['d_wb_ok']);
+      expect(mixedRes.failedIds).toEqual(['d_card_drop']);
+      expect(mixedRes.preWriteSnapshotId).toBeTruthy();
+      expect(mixedRes.error).toContain('回读验真未通过');
+    }
+
+    // 3. executeRollback with silent card drop -> MUST report partial_failure (since WB restored) or error
+    const rbRes = await h.tx.executeRollback({
+      avatar: 'Alice.png',
+      snapshotDoc: baseDoc!,
+    });
+    expect(rbRes.status).toBe('partial_failure');
+    if (rbRes.status === 'partial_failure') {
+      expect(rbRes.error).toContain('回读验真失败');
+    }
+
+    // 4. bindOrCreatePrimaryWorldbook with silent card drop -> MUST report 'error'
+    h.diskWorldbooks.set('Other_WB', { entries: {} });
+    const bindRes = await h.tx.bindOrCreatePrimaryWorldbook({
+      avatar: 'Alice.png',
+      mode: 'existing',
+      worldbookName: 'Other_WB',
+    });
+    expect(bindRes.status).toBe('error');
+    if (bindRes.status === 'error') {
+      expect(bindRes.error).toContain('回读验真失败');
+    }
+
+    // 5. saveAsNewCardCopy with silent card drop -> MUST return { ok: false }
+    const copyRes = await h.tx.saveAsNewCardCopy({
+      sourceAvatar: 'Alice.png',
+      newName: 'AliceCopySilentFail',
+      sourceCard: baseDoc!.card,
+      sourceWorldbook: baseDoc!.worldbook,
+    });
+    expect(copyRes.ok).toBe(false);
+    if (!copyRes.ok) {
+      expect(copyRes.error).toContain('回读验真失败');
+    }
+
+    // 6. Store-level settlement check: single-card silent drop keeps diff pending + selected;
+    //    mixed wb+card silent drop marks ONLY wb applied and keeps card pending + selected!
+    const { createWorkbenchStore } = await import('@/state/workbenchStore');
+    const storeStorage = createMemoryStorage();
+    const store = createWorkbenchStore({
+      hostAssetBridge: h.bridge,
+      storageFactory: () => storeStorage,
+    });
+    await store.initialize();
+    await store.bindActiveThreadToExistingCard('Alice.png', 'Alice');
+
+    store.activeThread.value.stagingDiff = [
+      {
+        id: 'store_card_only',
+        op: {
+          kind: 'card_field_update',
+          field: 'description',
+          edit: { mode: 'full', value: 'Dropped desc' },
+          expectedBefore: 'Mutated before silent failure',
+        },
+        summary: 'Store card only',
+        selected: true,
+        status: 'pending',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    const storeSingleRes = await store.applySelectedStagingDiff();
+    expect(storeSingleRes.status).toBe('error');
+    expect(store.stagingDiffItems.value[0].status).toBe('pending');
+    expect(store.stagingDiffItems.value[0].selected).toBe(true);
+
+    // Mixed batch through store
+    const currentWb0Content = h.diskWorldbooks.get('Alice_WB')!.entries['0'].content;
+    store.activeThread.value.stagingDiff.unshift({
+      id: 'store_wb_ok',
+      op: {
+        kind: 'worldbook_update',
+        worldbookName: 'Alice_WB',
+        uid: 0,
+        fields: { content: 'Store WB persisted' },
+        expectedBefore: { content: currentWb0Content },
+      },
+      summary: 'Store WB update',
+      selected: true,
+      status: 'pending',
+      createdAt: 1,
+      updatedAt: 1,
+    });
+
+    const storeMixedRes = await store.applySelectedStagingDiff();
+    expect(storeMixedRes.status).toBe('partial_failure');
+    const wbDiff = store.stagingDiffItems.value.find((i) => i.id === 'store_wb_ok')!;
+    const cardDiff = store.stagingDiffItems.value.find((i) => i.id === 'store_card_only')!;
+    expect(wbDiff.status).toBe('applied');
+    expect(wbDiff.selected).toBe(false);
+    expect(cardDiff.status).toBe('pending');
+    expect(cardDiff.selected).toBe(true);
+
+    await store.dispose();
   });
 });

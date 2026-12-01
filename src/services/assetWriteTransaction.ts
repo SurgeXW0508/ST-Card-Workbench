@@ -12,8 +12,10 @@ import {
   buildRollbackMergePayload,
   deepClone,
   evaluateOpsAgainstFresh,
+  verifyCardMatchesMergePayload,
 } from '@/domain/diffEngine';
-import { HostAssetBridge } from './hostAssetBridge';
+import { computeFingerprint } from '@/domain/fingerprint';
+import { HostAssetBridge, stripRedundantJsonData } from './hostAssetBridge';
 import { SnapshotRepository } from './snapshotRepository';
 
 export interface ExecuteOpsParams {
@@ -56,16 +58,19 @@ export interface BindWorldbookParams {
   mode: 'existing' | 'create_new';
   worldbookName: string;
   initialData?: RawWorldbookData;
+  autoSanitizeWorldbookName?: boolean;
   skipSnapshotOnFailure?: boolean;
 }
 
 /**
- * Serialized host asset write transaction coordinator (Phase 2 §2.2 & §2.4).
+ * Serialized host asset write transaction coordinator (Phase 2 §2.2, §2.4 & Pre-Merge Safety Hardening).
  * Ensures:
  * - Single in-flight host write per workbench instance (never blocks chat generation).
- * - Fresh server read before every op-level conflict check and lossless field merge.
- * - Pre-write bounded snapshot (default abort on snapshot failure unless explicitly overridden).
+ * - Fresh server read before every op-level & worldbook-identity conflict check and lossless field merge.
+ * - Pre-write bounded snapshot (default abort on snapshot failure unless explicitly overridden), plus
+ *   cross-worldbook dual backup before overwriting a different existing worldbook during rollback.
  * - Deterministic write order: Primary Worldbook (with read-back check) -> Card merge-attributes.
+ * - Mandatory post-write card read-back field verification (guards against silent `writeCharacterData` false).
  * - Explicit partial-failure reporting with pre-write snapshot handle (no blind auto-retry).
  */
 export class AssetWriteTransaction {
@@ -166,11 +171,12 @@ export class AssetWriteTransaction {
 
       const freshAsset = freshRead.asset;
 
-      // 2. Op-level conflict evaluation against fresh data
+      // 2. Op-level & primary-worldbook-identity conflict evaluation against fresh data (P1-3)
       const allConflicts = evaluateOpsAgainstFresh(
         params.items,
         freshAsset.card,
         freshAsset.worldbook,
+        freshAsset.primaryWorldbookName,
       );
       const overrideSet = params.forceOverwriteConflictIds;
       const blockingConflicts = overrideSet
@@ -272,13 +278,63 @@ export class AssetWriteTransaction {
         }
       }
 
-      // 6. Post-write fresh read to confirm baseline & fingerprints
-      const postRead = await this.bridge.readFreshBoundAsset(params.avatar);
+      // 6. Post-write fresh read & mandatory card read-back field verification (P1-4)
+      let postRead;
+      try {
+        postRead = await this.bridge.readFreshBoundAsset(params.avatar);
+      } catch (err) {
+        const message = `写入后回读角色卡失败：${err instanceof Error ? err.message : String(err)}`;
+        if (worldbookWritten && applied.cardChanged) {
+          return {
+            status: 'partial_failure',
+            appliedIds: applied.worldbookOpIds,
+            failedIds: applied.cardOpIds,
+            preWriteSnapshotId,
+            error: message,
+            freshAsset: null,
+          };
+        }
+        return { status: 'error', error: message };
+      }
+
       if (postRead.status !== 'ok') {
-        return {
-          status: 'error',
-          error: '写入后回读角色卡失败',
-        };
+        const message = '写入后回读角色卡失败：服务端未返回有效卡片';
+        if (worldbookWritten && applied.cardChanged) {
+          return {
+            status: 'partial_failure',
+            appliedIds: applied.worldbookOpIds,
+            failedIds: applied.cardOpIds,
+            preWriteSnapshotId,
+            error: message,
+            freshAsset: null,
+          };
+        }
+        return { status: 'error', error: message };
+      }
+
+      if (applied.cardChanged && applied.characterMergePayload) {
+        const verified = verifyCardMatchesMergePayload(
+          postRead.asset.card,
+          applied.characterMergePayload,
+          this.bridge.getUnsetSentinel(),
+        );
+        if (!verified.ok) {
+          const detail = verified.mismatches.slice(0, 4).join('；');
+          if (worldbookWritten) {
+            return {
+              status: 'partial_failure',
+              appliedIds: applied.worldbookOpIds,
+              failedIds: applied.cardOpIds,
+              preWriteSnapshotId,
+              error: `主世界书已写入成功，但角色卡写后回读验真未通过（宿主可能静默落盘失败：${detail}）；角色卡项已保留在待审队列，可一键回滚至写前快照。`,
+              freshAsset: postRead.asset,
+            };
+          }
+          return {
+            status: 'error',
+            error: `角色卡写后回读验真失败，宿主未成功落盘（${detail}），修改未结算。`,
+          };
+        }
       }
 
       return {
@@ -291,9 +347,13 @@ export class AssetWriteTransaction {
   }
 
   /**
-   * Exact full-card & primary-worldbook rollback to a captured snapshot (Phase 2 §2.4 item 3).
-   * Captures a `pre_rollback` snapshot first, restores worldbook, then restores content fields
-   * & extensions using SillyTavern's `UNSET_VALUE` sentinel for removed keys.
+   * Exact full-card & primary-worldbook rollback to a captured snapshot (Phase 2 §2.4 item 3 + P1-4 + P1-5).
+   * - Captures `pre_rollback` snapshot of current state first.
+   * - When rolling back across worldbooks (target worldbook differs from current bound worldbook and
+   *   already exists on host with differing content), captures an additional `pre_rollback` protection
+   *   snapshot of the target worldbook BEFORE overwriting it (P1-5 item 1).
+   * - Restores embedded `data.character_book` when target has no standalone worldbook (P1-5 item 2).
+   * - Verifies post-write card read-back fields (P1-4).
    */
   public async executeRollback(params: ExecuteRollbackParams): Promise<AssetWriteOutcome> {
     return this.runSerialized<AssetWriteOutcome>(async () => {
@@ -326,9 +386,73 @@ export class AssetWriteTransaction {
 
       // 1. Restore primary worldbook first when present in snapshot
       if (snapshotDoc.primaryWorldbookName && snapshotDoc.worldbook) {
+        let existingNames: string[];
         try {
-          const existingNames = await this.bridge.listWorldbookNames({ refresh: true });
-          if (existingNames.includes(snapshotDoc.primaryWorldbookName)) {
+          existingNames = await this.bridge.listWorldbookNames({ refresh: true });
+        } catch (err) {
+          return {
+            status: 'error',
+            error: `回滚前读取世界书列表失败：${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+
+        const targetWbExists = existingNames.includes(snapshotDoc.primaryWorldbookName);
+
+        // P1-5 item 1: Cross-worldbook rollback dual protection backup BEFORE overwriting existing WB_target
+        if (
+          targetWbExists &&
+          snapshotDoc.primaryWorldbookName !== freshAsset.primaryWorldbookName
+        ) {
+          const currentTargetWbRead = await this.bridge.readFreshWorldbook(
+            snapshotDoc.primaryWorldbookName,
+            { knownNames: existingNames },
+          );
+          if (
+            currentTargetWbRead.status === 'ok' &&
+            computeFingerprint(currentTargetWbRead.worldbook) !==
+              computeFingerprint(snapshotDoc.worldbook)
+          ) {
+            const protectionCard = deepClone(freshAsset.card);
+            if (!protectionCard.data || typeof protectionCard.data !== 'object') {
+              protectionCard.data = {};
+            }
+            if (
+              !protectionCard.data.extensions ||
+              typeof protectionCard.data.extensions !== 'object'
+            ) {
+              protectionCard.data.extensions = {};
+            }
+            protectionCard.data.extensions.world = snapshotDoc.primaryWorldbookName;
+
+            const protectionAsset: BoundAssetState = {
+              avatar: freshAsset.avatar,
+              card: protectionCard,
+              primaryWorldbookName: snapshotDoc.primaryWorldbookName,
+              primaryWorldbookStatus: 'loaded',
+              worldbook: currentTargetWbRead.worldbook,
+              cardFingerprint: computeFingerprint(stripRedundantJsonData(protectionCard)),
+              worldbookFingerprint: computeFingerprint(currentTargetWbRead.worldbook),
+              loadedAt: Date.now(),
+              externalModified: false,
+            };
+
+            const crossSnap = await this.capturePreWriteSnapshot(
+              protectionAsset,
+              'pre_rollback',
+              `跨书回滚保护：覆盖「${snapshotDoc.primaryWorldbookName}」前备份`,
+              Boolean(params.skipSnapshotOnFailure),
+            );
+            if (!crossSnap.ok) {
+              return {
+                status: 'snapshot_failed',
+                error: `跨世界书覆盖前备份「${snapshotDoc.primaryWorldbookName}」失败，已中止回滚：${crossSnap.error}`,
+              };
+            }
+          }
+        }
+
+        try {
+          if (targetWbExists) {
             await this.bridge.saveWorldbookVerified(
               snapshotDoc.primaryWorldbookName,
               snapshotDoc.worldbook,
@@ -338,6 +462,7 @@ export class AssetWriteTransaction {
             const recreated = await this.bridge.createUniqueWorldbook(
               snapshotDoc.primaryWorldbookName,
               snapshotDoc.worldbook,
+              { autoSanitize: true },
             );
             resolvedWorldName = recreated.name;
           }
@@ -350,13 +475,14 @@ export class AssetWriteTransaction {
         }
       }
 
-      // 2. Restore card content fields & extensions with unset sentinel
+      // 2. Restore card content fields & extensions with unset sentinel (incl. embedded character_book)
+      const unsetSentinel = this.bridge.getUnsetSentinel();
       const { payload, tavernHelperChanged } = buildRollbackMergePayload(
         params.avatar,
         freshAsset.card,
         snapshotDoc.card,
         resolvedWorldName,
-        this.bridge.getUnsetSentinel(),
+        unsetSentinel,
       );
 
       try {
@@ -377,9 +503,33 @@ export class AssetWriteTransaction {
         return { status: 'error', error: message };
       }
 
+      // 3. Post-write fresh read & mandatory card read-back verification (P1-4)
       const postRead = await this.bridge.readFreshBoundAsset(params.avatar);
       if (postRead.status !== 'ok') {
         return { status: 'error', error: '回滚后回读角色卡失败' };
+      }
+
+      const verified = verifyCardMatchesMergePayload(
+        postRead.asset.card,
+        payload,
+        unsetSentinel,
+      );
+      if (!verified.ok) {
+        const detail = verified.mismatches.slice(0, 4).join('；');
+        if (worldbookRestored) {
+          return {
+            status: 'partial_failure',
+            appliedIds: ['rollback_worldbook'],
+            failedIds: ['rollback_card'],
+            preWriteSnapshotId,
+            error: `回滚时主世界书已恢复，但角色卡回读验真失败（宿主未落盘：${detail}）；可使用回滚前快照恢复。`,
+            freshAsset: postRead.asset,
+          };
+        }
+        return {
+          status: 'error',
+          error: `回滚后角色卡回读验真失败，宿主未成功落盘（${detail}）。`,
+        };
       }
 
       return {
@@ -394,7 +544,8 @@ export class AssetWriteTransaction {
 
   /**
    * Binds an existing primary worldbook or creates a new unique worldbook (e.g. blank or
-   * converted from embedded `data.character_book`) and writes `data.extensions.world` via merge-attributes.
+   * converted from embedded `data.character_book`) and writes `data.extensions.world` via
+   * merge-attributes, verified by post-write card read-back.
    */
   public async bindOrCreatePrimaryWorldbook(
     params: BindWorldbookParams,
@@ -427,6 +578,7 @@ export class AssetWriteTransaction {
           const created = await this.bridge.createUniqueWorldbook(
             targetWorldName,
             params.initialData ?? { entries: {} },
+            { autoSanitize: Boolean(params.autoSanitizeWorldbookName) },
           );
           targetWorldName = created.name;
         } catch (err) {
@@ -445,15 +597,17 @@ export class AssetWriteTransaction {
         }
       }
 
-      try {
-        await this.bridge.mergeCharacterAttributes(params.avatar, {
-          avatar: params.avatar,
-          data: {
-            extensions: {
-              world: targetWorldName,
-            },
+      const bindPayload: Record<string, unknown> = {
+        avatar: params.avatar,
+        data: {
+          extensions: {
+            world: targetWorldName,
           },
-        });
+        },
+      };
+
+      try {
+        await this.bridge.mergeCharacterAttributes(params.avatar, bindPayload);
       } catch (err) {
         return {
           status: 'error',
@@ -464,6 +618,19 @@ export class AssetWriteTransaction {
       const postRead = await this.bridge.readFreshBoundAsset(params.avatar);
       if (postRead.status !== 'ok') {
         return { status: 'error', error: '绑定世界书后回读角色卡失败' };
+      }
+
+      // P1-4: Verify `data.extensions.world` actually persisted on disk
+      const verified = verifyCardMatchesMergePayload(
+        postRead.asset.card,
+        bindPayload,
+        this.bridge.getUnsetSentinel(),
+      );
+      if (!verified.ok) {
+        return {
+          status: 'error',
+          error: `换绑世界书后角色卡回读验真失败，宿主未成功落盘（${verified.mismatches.join('；')}）。`,
+        };
       }
 
       return {
@@ -477,7 +644,8 @@ export class AssetWriteTransaction {
 
   /**
    * Saves the current card state or any historical snapshot as a brand-new isolated card copy
-   * with its own unique primary worldbook (`<newName>_WB` + dedup suffix).
+   * with its own unique primary worldbook (`<newName>_WB` + dedup suffix) or preserved embedded
+   * `data.character_book` when unbound (P1-5 item 2), verified by post-write read-back (P1-4).
    * Preserves original PNG avatar via `/api/characters/duplicate`; degrades to `/api/characters/create`
    * when original PNG no longer exists on disk.
    */
@@ -491,10 +659,24 @@ export class AssetWriteTransaction {
 
     return this.runSerialized<SaveAsNewCardCopyOutcome>(async () => {
       try {
+        // 1. Validate / create independent cloned primary worldbook FIRST if source has one
+        //    so invalid custom worldbook names fail cleanly before duplicating/creating the PNG!
+        let newWorldbookName = '';
+        if (params.sourceWorldbook) {
+          const hasExplicitWbName = Boolean(params.worldbookBaseName?.trim());
+          const baseName = hasExplicitWbName ? params.worldbookBaseName!.trim() : `${newName}_WB`;
+          const createdWb = await this.bridge.createUniqueWorldbook(
+            baseName,
+            deepClone(params.sourceWorldbook),
+            { autoSanitize: !hasExplicitWbName },
+          );
+          newWorldbookName = createdWb.name;
+        }
+
+        // 2. Duplicate original PNG (preserving avatar) or degrade to create if source missing
         let newAvatar = '';
         let usedFallbackCreate = false;
 
-        // 1. Duplicate original PNG (preserving avatar) or degrade to create if source missing
         const dupRes = await this.bridge.duplicateCharacterCard(params.sourceAvatar);
         if (dupRes.status === 'ok') {
           newAvatar = dupRes.avatar;
@@ -503,27 +685,17 @@ export class AssetWriteTransaction {
           newAvatar = await this.bridge.createCharacterCard({ name: newName });
         }
 
-        // 2. Create independent cloned primary worldbook when source has one
-        let newWorldbookName = '';
-        if (params.sourceWorldbook) {
-          const baseName = params.worldbookBaseName?.trim() || `${newName}_WB`;
-          const createdWb = await this.bridge.createUniqueWorldbook(
-            baseName,
-            deepClone(params.sourceWorldbook),
-          );
-          newWorldbookName = createdWb.name;
-        }
-
-        // 3. Read fresh target copy and write new name + full source content + isolated worldbook binding
+        // 3. Read fresh target copy and write new name + full source content + isolated worldbook / embedded character_book
         const freshCopy = await this.bridge.readFreshCharacter(newAvatar);
         const currentCopyCard = freshCopy.status === 'ok' ? freshCopy.card : {};
+        const unsetSentinel = this.bridge.getUnsetSentinel();
 
         const { payload } = buildRollbackMergePayload(
           newAvatar,
           currentCopyCard,
           params.sourceCard,
           newWorldbookName,
-          this.bridge.getUnsetSentinel(),
+          unsetSentinel,
         );
 
         payload.name = newName;
@@ -534,6 +706,26 @@ export class AssetWriteTransaction {
         payload.data = dataObj;
 
         await this.bridge.mergeCharacterAttributes(newAvatar, payload);
+
+        // 4. Mandatory post-write read-back verification (P1-4)
+        const postCopy = await this.bridge.readFreshCharacter(newAvatar);
+        if (postCopy.status !== 'ok') {
+          return {
+            ok: false,
+            error: `另存副本「${newAvatar}」写后回读失败，服务端未找到新卡`,
+          };
+        }
+        const verified = verifyCardMatchesMergePayload(
+          postCopy.card,
+          payload,
+          unsetSentinel,
+        );
+        if (!verified.ok) {
+          return {
+            ok: false,
+            error: `另存副本「${newAvatar}」回读验真失败，宿主未成功落盘（${verified.mismatches.slice(0, 4).join('；')}）`,
+          };
+        }
 
         const hasCardRegex = getCardScopedRegexes(params.sourceCard).length > 0;
         return {

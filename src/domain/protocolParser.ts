@@ -590,6 +590,7 @@ function validateAndBuildDiffItem(
         item: makeItem(
           {
             kind: 'worldbook_add',
+            worldbookName: asset.primaryWorldbookName,
             fields: {
               ...sanitized.fields,
               content: rawOp.fields.content,
@@ -662,6 +663,7 @@ function validateAndBuildDiffItem(
         item: makeItem(
           {
             kind: 'worldbook_update',
+            worldbookName: asset.primaryWorldbookName,
             uid,
             fields: sanitizedFields,
             contentEdit,
@@ -689,6 +691,7 @@ function validateAndBuildDiffItem(
         item: makeItem(
           {
             kind: 'worldbook_delete',
+            worldbookName: asset.primaryWorldbookName,
             uid,
             expectedBefore: {
               comment: existing.comment,

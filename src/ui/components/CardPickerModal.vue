@@ -95,7 +95,7 @@ async function handleCreateNewCard(): Promise<void> {
       description: newDescription.value,
       first_mes: newFirstMes.value,
       createWorldbook: createWorldbook.value,
-      worldbookName: customWorldbookName.value.trim() || `${trimmedName}_WB`,
+      worldbookName: customWorldbookName.value.trim() || undefined,
     });
     if (!res.ok) {
       errorMsg.value = res.error;

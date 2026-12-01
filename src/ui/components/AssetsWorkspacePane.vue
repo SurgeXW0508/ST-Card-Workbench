@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import type {
   AssetSubTab,
   RawWorldbookEntry,
@@ -7,16 +7,21 @@ import type {
   StagingDiffItem,
 } from '@/types';
 import {
-  getCardAlternateGreetings,
   getCardScopedRegexes,
   getCardTextField,
   getSortedWorldbookEntries,
 } from '@/domain/cardCatalogBuilder';
 import { normalizeCardScriptsReadOnly } from '@/domain/cardScriptsNormalizer';
-import { deepClone } from '@/domain/diffEngine';
+import {
+  buildIncrementalRegexUpdateOp,
+  buildIncrementalWorldbookUpdateOp,
+  createRegexScriptFormState,
+  createWorldbookEntryFormState,
+  deepClone,
+  parseWorldbookDelayValue,
+} from '@/domain/diffEngine';
 import { generateSafeId } from '@/domain/fingerprint';
 import {
-  createDefaultRegexScript,
   parseHostRegexString,
   REGEX_PLACEMENT,
   WORLDBOOK_LOGIC_LABELS,
@@ -33,71 +38,43 @@ const emit = defineEmits<{
   (e: 'open-card-picker'): void;
 }>();
 
-const activeSubTab = ref<AssetSubTab>('card');
+const draft = props.store.assetEditorDraft;
 const feedback = ref<{ type: 'info' | 'warn' | 'danger'; text: string } | null>(null);
 
-// --- Card Editor Draft State ---
-const cardDraft = reactive({
-  description: '',
-  first_mes: '',
-  creator: '',
-  character_version: '',
-  creator_notes: '',
-  alternate_greetings: [] as string[],
+// Store-hosted editor state (survives tab switches, Full <-> Docked toggles, and breakpoint crossings)
+const activeSubTab = computed<AssetSubTab>({
+  get: () => draft.activeSubTab,
+  set: (val) => {
+    draft.activeSubTab = val;
+  },
 });
-
-const cardBaseline = reactive({
-  description: '',
-  first_mes: '',
-  creator: '',
-  character_version: '',
-  creator_notes: '',
-  alternate_greetings: [] as string[],
+const cardDraft = computed(() => draft.cardDraft);
+const editingWbUid = computed<number | 'new' | null>({
+  get: () => draft.editingWbUid,
+  set: (val) => {
+    draft.editingWbUid = val;
+    if (val === null) {
+      draft.wbBaselineEntry = null;
+    }
+  },
 });
+const wbDraft = computed(() => draft.wbDraftForm);
+const editingRegexId = computed<string | 'new' | null>({
+  get: () => draft.editingRegexId,
+  set: (val) => {
+    draft.editingRegexId = val;
+    if (val === null) {
+      draft.rxBaselineEntry = null;
+    }
+  },
+});
+const rxDraft = computed(() => draft.rxDraftForm);
 
-// --- Worldbook Editor State ---
+// --- Worldbook Local UI Filter / Picker State ---
 const wbSearch = ref('');
 const selectedWorldbookToBind = ref('');
 const newWorldbookName = ref('');
 const showWorldbookSwitcher = ref(false);
-const editingWbUid = ref<number | 'new' | null>(null);
-const wbDraft = reactive({
-  comment: '',
-  content: '',
-  constant: false,
-  disable: false,
-  keyText: '',
-  keysecondaryText: '',
-  selective: true,
-  selectiveLogic: 0,
-  position: 0,
-  depth: 4,
-  role: 0,
-  order: 100,
-  scanDepthText: '',
-  excludeRecursion: false,
-  preventRecursion: false,
-  delayUntilRecursionText: '0',
-});
-const wbBaselineEntry = ref<RawWorldbookEntry | null>(null);
-
-// --- Regex Editor State ---
-const editingRegexId = ref<string | 'new' | null>(null);
-const rxDraft = reactive({
-  scriptName: '',
-  findRegex: '',
-  replaceString: '',
-  trimStringsText: '',
-  placement: [REGEX_PLACEMENT.AI_OUTPUT] as number[],
-  disabled: false,
-  markdownOnly: false,
-  promptOnly: false,
-  runOnEdit: false,
-  substituteRegex: 0,
-  minDepthText: '',
-  maxDepthText: '',
-});
-const rxBaseline = ref<RegexScriptData | null>(null);
 
 // --- Snapshots & Copy State ---
 const manualSnapLabel = ref('');
@@ -112,71 +89,76 @@ const copySwitchThread = ref(true);
 const pendingManualOps = ref<StagingDiffItem[] | null>(null);
 
 function syncCardDraftFromAsset(): void {
-  const asset = props.store.boundAsset.value;
-  if (!asset) return;
-  const c = asset.card;
-  const desc = getCardTextField(c, 'description');
-  const firstMes = getCardTextField(c, 'first_mes');
-  const creator = getCardTextField(c, 'creator');
-  const ver = getCardTextField(c, 'character_version');
-  const notes = getCardTextField(c, 'creator_notes');
-  const alts = getCardAlternateGreetings(c);
-
-  cardBaseline.description = desc;
-  cardBaseline.first_mes = firstMes;
-  cardBaseline.creator = creator;
-  cardBaseline.character_version = ver;
-  cardBaseline.creator_notes = notes;
-  cardBaseline.alternate_greetings = [...alts];
-
-  cardDraft.description = desc;
-  cardDraft.first_mes = firstMes;
-  cardDraft.creator = creator;
-  cardDraft.character_version = ver;
-  cardDraft.creator_notes = notes;
-  cardDraft.alternate_greetings = [...alts];
+  props.store.syncAssetEditorDraftWithBoundAsset(true);
 }
 
 const isCardDirty = computed(() => {
   if (!props.store.boundAsset.value) return false;
+  const cur = draft.cardDraft;
+  const base = draft.cardBaseline;
   if (
-    cardDraft.description !== cardBaseline.description ||
-    cardDraft.first_mes !== cardBaseline.first_mes ||
-    cardDraft.creator !== cardBaseline.creator ||
-    cardDraft.character_version !== cardBaseline.character_version ||
-    cardDraft.creator_notes !== cardBaseline.creator_notes
+    cur.description !== base.description ||
+    cur.first_mes !== base.first_mes ||
+    cur.creator !== base.creator ||
+    cur.character_version !== base.character_version ||
+    cur.creator_notes !== base.creator_notes
   ) {
     return true;
   }
-  if (cardDraft.alternate_greetings.length !== cardBaseline.alternate_greetings.length) {
+  if (cur.alternate_greetings.length !== base.alternate_greetings.length) {
     return true;
   }
-  for (let i = 0; i < cardDraft.alternate_greetings.length; i++) {
-    if (cardDraft.alternate_greetings[i] !== cardBaseline.alternate_greetings[i]) {
+  for (let i = 0; i < cur.alternate_greetings.length; i++) {
+    if (cur.alternate_greetings[i] !== base.alternate_greetings[i]) {
       return true;
     }
   }
   return false;
 });
 
+const isWbDirty = computed(() => {
+  if (!props.store.boundAsset.value || draft.editingWbUid === null) return false;
+  if (draft.editingWbUid === 'new') return true;
+  if (!draft.wbBaselineEntry) return false;
+  return (
+    buildIncrementalWorldbookUpdateOp(
+      draft.wbBaselineEntry,
+      draft.wbInitialForm,
+      draft.wbDraftForm,
+      props.store.boundAsset.value.primaryWorldbookName ?? '',
+    ) !== null
+  );
+});
+
+const isRxDirty = computed(() => {
+  if (!props.store.boundAsset.value || draft.editingRegexId === null) return false;
+  if (draft.editingRegexId === 'new') return true;
+  if (!draft.rxBaselineEntry) return false;
+  return (
+    buildIncrementalRegexUpdateOp(
+      draft.rxBaselineEntry,
+      draft.rxInitialForm,
+      draft.rxDraftForm,
+    ) !== null
+  );
+});
+
+// Sync baseline only if boundAsset identity/fingerprint changed; NEVER wipe drafts on remount!
 watch(
-  () => [props.store.boundAsset.value?.avatar, props.store.boundAsset.value?.cardFingerprint],
+  () => [
+    props.store.activeThread.value.id,
+    props.store.boundAsset.value?.avatar,
+    props.store.boundAsset.value?.cardFingerprint,
+    props.store.boundAsset.value?.worldbookFingerprint,
+  ],
   () => {
-    syncCardDraftFromAsset();
-    editingWbUid.value = null;
-    editingRegexId.value = null;
-    if (props.store.boundAsset.value) {
-      const charName =
-        getCardTextField(props.store.boundAsset.value.card, 'name') ||
-        props.store.boundAsset.value.avatar;
-      newWorldbookName.value = `${charName}_WB`;
-    }
+    props.store.syncAssetEditorDraftWithBoundAsset(false);
   },
   { immediate: true },
 );
 
 watch(
-  () => isCardDirty.value || editingWbUid.value !== null || editingRegexId.value !== null,
+  () => isCardDirty.value || isWbDirty.value || isRxDirty.value,
   (dirty) => {
     props.store.setHasUnsavedAssetDrafts(dirty);
   },
@@ -191,17 +173,17 @@ watch(
     if (!req || !props.store.boundAsset.value) return;
 
     if (req.target === 'description') {
-      activeSubTab.value = 'card';
-      cardDraft.description = cardDraft.description.trim()
-        ? `${cardDraft.description.replace(/\s+$/, '')}\n\n${req.content}`
+      draft.activeSubTab = 'card';
+      draft.cardDraft.description = draft.cardDraft.description.trim()
+        ? `${draft.cardDraft.description.replace(/\s+$/, '')}\n\n${req.content}`
         : req.content;
       feedback.value = { type: 'info', text: '已填入角色描述草稿，检查后点击「保存角色卡修改」落盘。' };
     } else if (req.target === 'greeting_new') {
-      activeSubTab.value = 'card';
-      cardDraft.alternate_greetings.push(req.content);
+      draft.activeSubTab = 'card';
+      draft.cardDraft.alternate_greetings.push(req.content);
       feedback.value = { type: 'info', text: '已追加为新额外开场白草稿，检查后点击「保存角色卡修改」落盘。' };
     } else if (req.target === 'worldbook_new') {
-      activeSubTab.value = 'worldbook';
+      draft.activeSubTab = 'worldbook';
       startCreateWorldbookEntry(req.title || '新世界书条目', req.content);
       feedback.value = { type: 'info', text: '已预填新世界书条目表单，完善关键词与位置后点击保存。' };
     }
@@ -212,7 +194,7 @@ watch(
 onMounted(() => {
   void props.store.refreshHostWorldbookNames();
   if (props.store.activeThread.value.boundCard?.missing) {
-    activeSubTab.value = 'snapshots';
+    draft.activeSubTab = 'snapshots';
   }
 });
 
@@ -285,8 +267,14 @@ const cardRegexList = computed(() =>
 );
 
 const rxFindValidationError = computed(() => {
-  if (!rxDraft.findRegex.trim()) return '查找正则不能为空';
-  return parseHostRegexString(rxDraft.findRegex) ? null : '正则表达式语法无法被宿主引擎解析';
+  if (
+    draft.editingRegexId !== 'new' &&
+    draft.rxDraftForm.findRegex === draft.rxInitialForm.findRegex
+  ) {
+    return null;
+  }
+  if (!draft.rxDraftForm.findRegex.trim()) return '查找正则不能为空';
+  return parseHostRegexString(draft.rxDraftForm.findRegex) ? null : '正则表达式语法无法被宿主引擎解析';
 });
 
 const normalizedScriptsInfo = computed(() =>
@@ -302,6 +290,8 @@ const snapshotList = computed(() => props.store.cardSnapshotsIndex.value?.snapsh
 function buildCardManualOps(): StagingDiffItem[] {
   const ops: StagingDiffItem[] = [];
   const now = Date.now();
+  const cur = draft.cardDraft;
+  const base = draft.cardBaseline;
   const pushOp = (op: StagingDiffItem['op'], summary: string) => {
     ops.push({
       id: generateSafeId('man'),
@@ -314,74 +304,74 @@ function buildCardManualOps(): StagingDiffItem[] {
     });
   };
 
-  if (cardDraft.description !== cardBaseline.description) {
+  if (cur.description !== base.description) {
     pushOp(
       {
         kind: 'card_field_update',
         field: 'description',
-        edit: { mode: 'full', value: cardDraft.description },
-        expectedBefore: cardBaseline.description,
+        edit: { mode: 'full', value: cur.description },
+        expectedBefore: base.description,
       },
       '更新角色描述 (description)',
     );
   }
-  if (cardDraft.first_mes !== cardBaseline.first_mes) {
+  if (cur.first_mes !== base.first_mes) {
     pushOp(
       {
         kind: 'greeting_set_main',
-        edit: { mode: 'full', value: cardDraft.first_mes },
-        expectedBefore: cardBaseline.first_mes,
+        edit: { mode: 'full', value: cur.first_mes },
+        expectedBefore: base.first_mes,
       },
       '更新主开场白 (first_mes)',
     );
   }
-  if (cardDraft.creator !== cardBaseline.creator) {
+  if (cur.creator !== base.creator) {
     pushOp(
       {
         kind: 'card_field_update',
         field: 'creator',
-        edit: { mode: 'full', value: cardDraft.creator },
-        expectedBefore: cardBaseline.creator,
+        edit: { mode: 'full', value: cur.creator },
+        expectedBefore: base.creator,
       },
       '更新创作者 (creator)',
     );
   }
-  if (cardDraft.character_version !== cardBaseline.character_version) {
+  if (cur.character_version !== base.character_version) {
     pushOp(
       {
         kind: 'card_field_update',
         field: 'character_version',
-        edit: { mode: 'full', value: cardDraft.character_version },
-        expectedBefore: cardBaseline.character_version,
+        edit: { mode: 'full', value: cur.character_version },
+        expectedBefore: base.character_version,
       },
       '更新版本号 (character_version)',
     );
   }
-  if (cardDraft.creator_notes !== cardBaseline.creator_notes) {
+  if (cur.creator_notes !== base.creator_notes) {
     pushOp(
       {
         kind: 'card_field_update',
         field: 'creator_notes',
-        edit: { mode: 'full', value: cardDraft.creator_notes },
-        expectedBefore: cardBaseline.creator_notes,
+        edit: { mode: 'full', value: cur.creator_notes },
+        expectedBefore: base.creator_notes,
       },
       '更新创作者注释 (creator_notes)',
     );
   }
 
   // Alternate greetings diff against baseline
-  const oldLen = cardBaseline.alternate_greetings.length;
-  const newLen = cardDraft.alternate_greetings.length;
+  const oldLen = base.alternate_greetings.length;
+  const newLen = cur.alternate_greetings.length;
   const common = Math.min(oldLen, newLen);
 
   for (let i = 0; i < common; i++) {
-    if (cardDraft.alternate_greetings[i] !== cardBaseline.alternate_greetings[i]) {
+    if (cur.alternate_greetings[i] !== base.alternate_greetings[i]) {
       pushOp(
         {
           kind: 'greeting_update',
           index: i,
-          edit: { mode: 'full', value: cardDraft.alternate_greetings[i] },
-          expectedBefore: cardBaseline.alternate_greetings[i],
+          edit: { mode: 'full', value: cur.alternate_greetings[i] },
+          expectedBefore: base.alternate_greetings[i],
         },
         `更新额外开场白 #${i}`,
       );
@@ -392,7 +382,7 @@ function buildCardManualOps(): StagingDiffItem[] {
       {
         kind: 'greeting_delete',
         index: i,
-        expectedBefore: cardBaseline.alternate_greetings[i],
+        expectedBefore: base.alternate_greetings[i],
       },
       `删除额外开场白 #${i}`,
     );
@@ -401,7 +391,7 @@ function buildCardManualOps(): StagingDiffItem[] {
     pushOp(
       {
         kind: 'greeting_add',
-        value: cardDraft.alternate_greetings[i],
+        value: cur.alternate_greetings[i],
       },
       `新增额外开场白 #${i}`,
     );
@@ -443,11 +433,11 @@ async function handleSaveCard(): Promise<void> {
 }
 
 function addAlternateGreeting(): void {
-  cardDraft.alternate_greetings.push('');
+  draft.cardDraft.alternate_greetings.push('');
 }
 
 function removeAlternateGreeting(idx: number): void {
-  cardDraft.alternate_greetings.splice(idx, 1);
+  draft.cardDraft.alternate_greetings.splice(idx, 1);
 }
 
 // --- Worldbook Actions ---
@@ -460,129 +450,115 @@ function splitKeywords(text: string): string[] {
 }
 
 function startCreateWorldbookEntry(initialComment = '', initialContent = ''): void {
-  editingWbUid.value = 'new';
-  wbBaselineEntry.value = null;
-  wbDraft.comment = initialComment;
-  wbDraft.content = initialContent;
-  wbDraft.constant = false;
-  wbDraft.disable = false;
-  wbDraft.keyText = '';
-  wbDraft.keysecondaryText = '';
-  wbDraft.selective = true;
-  wbDraft.selectiveLogic = 0;
-  wbDraft.position = 0;
-  wbDraft.depth = 4;
-  wbDraft.role = 0;
-  wbDraft.order = 100;
-  wbDraft.scanDepthText = '';
-  wbDraft.excludeRecursion = false;
-  wbDraft.preventRecursion = false;
-  wbDraft.delayUntilRecursionText = '0';
+  const fresh = createWorldbookEntryFormState(null, {
+    comment: initialComment,
+    content: initialContent,
+  });
+  draft.editingWbUid = 'new';
+  draft.wbBaselineEntry = null;
+  draft.wbInitialForm = deepClone(fresh);
+  draft.wbDraftForm = fresh;
 }
 
 function startEditWorldbookEntry(entry: RawWorldbookEntry): void {
-  editingWbUid.value = entry.uid;
-  wbBaselineEntry.value = deepClone(entry);
-  wbDraft.comment = entry.comment ?? '';
-  wbDraft.content = entry.content ?? '';
-  wbDraft.constant = Boolean(entry.constant);
-  wbDraft.disable = Boolean(entry.disable);
-  wbDraft.keyText = Array.isArray(entry.key) ? entry.key.join(', ') : '';
-  wbDraft.keysecondaryText = Array.isArray(entry.keysecondary) ? entry.keysecondary.join(', ') : '';
-  wbDraft.selective = entry.selective !== false;
-  wbDraft.selectiveLogic = typeof entry.selectiveLogic === 'number' ? entry.selectiveLogic : 0;
-  wbDraft.position = typeof entry.position === 'number' ? entry.position : 0;
-  wbDraft.depth = typeof entry.depth === 'number' ? entry.depth : 4;
-  wbDraft.role = typeof entry.role === 'number' ? entry.role : 0;
-  wbDraft.order = typeof entry.order === 'number' ? entry.order : 100;
-  wbDraft.scanDepthText = entry.scanDepth === null || entry.scanDepth === undefined ? '' : String(entry.scanDepth);
-  wbDraft.excludeRecursion = Boolean(entry.excludeRecursion);
-  wbDraft.preventRecursion = Boolean(entry.preventRecursion);
-  wbDraft.delayUntilRecursionText =
-    typeof entry.delayUntilRecursion === 'boolean'
-      ? (entry.delayUntilRecursion ? '1' : '0')
-      : String(entry.delayUntilRecursion ?? 0);
+  const form = createWorldbookEntryFormState(entry);
+  draft.editingWbUid = entry.uid;
+  draft.wbBaselineEntry = deepClone(entry);
+  draft.wbInitialForm = deepClone(form);
+  draft.wbDraftForm = form;
 }
 
 async function saveWorldbookEntry(): Promise<void> {
-  const scanDepthVal = wbDraft.scanDepthText.trim() === ''
-    ? null
-    : Math.max(0, Number.parseInt(wbDraft.scanDepthText, 10) || 0);
-  const delayRaw = wbDraft.delayUntilRecursionText.trim();
-  const delayVal =
-    wbBaselineEntry.value && typeof wbBaselineEntry.value.delayUntilRecursion === 'boolean' && (delayRaw === 'true' || delayRaw === 'false')
-      ? delayRaw === 'true'
-      : Number.parseInt(delayRaw, 10) || 0;
-
-  const fields: Partial<RawWorldbookEntry> = {
-    comment: wbDraft.comment,
-    content: wbDraft.content,
-    constant: wbDraft.constant,
-    disable: wbDraft.disable,
-    key: splitKeywords(wbDraft.keyText),
-    keysecondary: splitKeywords(wbDraft.keysecondaryText),
-    selective: wbDraft.selective,
-    selectiveLogic: wbDraft.selectiveLogic,
-    position: wbDraft.position,
-    depth: wbDraft.depth,
-    role: wbDraft.role,
-    order: wbDraft.order,
-    scanDepth: scanDepthVal,
-    excludeRecursion: wbDraft.excludeRecursion,
-    preventRecursion: wbDraft.preventRecursion,
-    delayUntilRecursion: delayVal,
-  };
-
+  const worldbookName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
   const now = Date.now();
-  if (editingWbUid.value === 'new') {
+
+  if (draft.editingWbUid === 'new') {
+    const cur = draft.wbDraftForm;
+    const scanDepthVal =
+      cur.scanDepthText.trim() === ''
+        ? null
+        : Math.max(0, Number.parseInt(cur.scanDepthText, 10) || 0);
+    const delayVal = parseWorldbookDelayValue(cur.delayUntilRecursionText);
+
+    const fields: Partial<RawWorldbookEntry> & { content: string } = {
+      comment: cur.comment,
+      content: cur.content,
+      constant: cur.constant,
+      disable: cur.disable,
+      key: splitKeywords(cur.keyText),
+      keysecondary: splitKeywords(cur.keysecondaryText),
+      selective: cur.selective,
+      selectiveLogic: cur.selectiveLogic,
+      position: cur.position,
+      depth: cur.depth,
+      role: cur.role,
+      order: cur.order,
+      scanDepth: scanDepthVal,
+      excludeRecursion: cur.excludeRecursion,
+      preventRecursion: cur.preventRecursion,
+      delayUntilRecursion: delayVal,
+    };
+
     const item: StagingDiffItem = {
       id: generateSafeId('man'),
       op: {
         kind: 'worldbook_add',
-        fields: { ...fields, content: wbDraft.content },
+        worldbookName,
+        fields,
       },
-      summary: `新增世界书条目「${wbDraft.comment || '未命名'}」`,
+      summary: `新增世界书条目「${cur.comment || '未命名'}」`,
       selected: true,
       status: 'pending',
       createdAt: now,
       updatedAt: now,
     };
     const ok = await runManualOps([item], '新增世界书条目前');
-    if (ok) editingWbUid.value = null;
+    if (ok) {
+      draft.editingWbUid = null;
+      draft.wbBaselineEntry = null;
+    }
     return;
   }
 
-  if (typeof editingWbUid.value === 'number' && wbBaselineEntry.value) {
-    const base = wbBaselineEntry.value;
-    const expectedBefore: Partial<RawWorldbookEntry> = {};
-    for (const k of Object.keys(fields)) {
-      expectedBefore[k] = deepClone(base[k]);
+  if (typeof draft.editingWbUid === 'number' && draft.wbBaselineEntry) {
+    // P1-3: Strictly emit ONLY dirty fields; untouched regex keywords & boolean delayUntilRecursion stay verbatim!
+    const op = buildIncrementalWorldbookUpdateOp(
+      draft.wbBaselineEntry,
+      draft.wbInitialForm,
+      draft.wbDraftForm,
+      worldbookName,
+    );
+    if (!op) {
+      feedback.value = { type: 'info', text: '未检测到任何字段修改。' };
+      return;
     }
+
+    const uid = draft.editingWbUid;
     const item: StagingDiffItem = {
       id: generateSafeId('man'),
-      op: {
-        kind: 'worldbook_update',
-        uid: editingWbUid.value,
-        fields,
-        expectedBefore,
-      },
-      summary: `更新世界书条目 uid=${editingWbUid.value}「${wbDraft.comment || base.comment || '未命名'}」`,
+      op,
+      summary: `更新世界书条目 uid=${uid}「${draft.wbDraftForm.comment || draft.wbBaselineEntry.comment || '未命名'}」`,
       selected: true,
       status: 'pending',
       createdAt: now,
       updatedAt: now,
     };
-    const ok = await runManualOps([item], `编辑世界书条目 uid=${editingWbUid.value} 前`);
-    if (ok) editingWbUid.value = null;
+    const ok = await runManualOps([item], `编辑世界书条目 uid=${uid} 前`);
+    if (ok) {
+      draft.editingWbUid = null;
+      draft.wbBaselineEntry = null;
+    }
   }
 }
 
 async function deleteWorldbookEntry(entry: RawWorldbookEntry): Promise<void> {
+  const worldbookName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
   const now = Date.now();
   const item: StagingDiffItem = {
     id: generateSafeId('man'),
     op: {
       kind: 'worldbook_delete',
+      worldbookName,
       uid: entry.uid,
       expectedBefore: {
         comment: entry.comment,
@@ -612,14 +588,17 @@ async function handleBindExistingWorldbook(): Promise<void> {
 }
 
 async function handleCreateAndBindWorldbook(): Promise<void> {
-  const base = newWorldbookName.value.trim() || `${cardDisplayName.value}_WB`;
+  const explicit = newWorldbookName.value.trim();
+  const base = explicit || `${cardDisplayName.value}_WB`;
   feedback.value = null;
   const res = await props.store.bindOrCreatePrimaryWorldbook({
     mode: 'create_new',
     worldbookName: base,
+    autoSanitizeWorldbookName: !explicit,
   });
   if (res.status === 'ok') {
     showWorldbookSwitcher.value = false;
+    newWorldbookName.value = '';
     feedback.value = { type: 'info', text: `已新建并绑定专属主世界书「${res.freshAsset.primaryWorldbookName}」。` };
   }
 }
@@ -628,6 +607,7 @@ async function handleImportEmbeddedBook(): Promise<void> {
   feedback.value = null;
   const res = await props.store.importEmbeddedCharacterBookAsPrimary(newWorldbookName.value.trim() || undefined);
   if (res.status === 'ok') {
+    newWorldbookName.value = '';
     feedback.value = {
       type: 'info',
       text: `已将卡内嵌世界书导入为独立主世界书「${res.freshAsset.primaryWorldbookName}」并完成绑定。`,
@@ -638,44 +618,25 @@ async function handleImportEmbeddedBook(): Promise<void> {
 // --- Regex Actions ---
 
 function startCreateRegex(): void {
-  const fresh = createDefaultRegexScript();
-  editingRegexId.value = 'new';
-  rxBaseline.value = null;
-  rxDraft.scriptName = fresh.scriptName;
-  rxDraft.findRegex = '';
-  rxDraft.replaceString = '';
-  rxDraft.trimStringsText = '';
-  rxDraft.placement = [...fresh.placement];
-  rxDraft.disabled = false;
-  rxDraft.markdownOnly = false;
-  rxDraft.promptOnly = false;
-  rxDraft.runOnEdit = false;
-  rxDraft.substituteRegex = 0;
-  rxDraft.minDepthText = '';
-  rxDraft.maxDepthText = '';
+  const form = createRegexScriptFormState(null);
+  draft.editingRegexId = 'new';
+  draft.rxBaselineEntry = null;
+  draft.rxInitialForm = deepClone(form);
+  draft.rxDraftForm = form;
 }
 
 function startEditRegex(rx: RegexScriptData): void {
-  editingRegexId.value = rx.id;
-  rxBaseline.value = deepClone(rx);
-  rxDraft.scriptName = rx.scriptName ?? '';
-  rxDraft.findRegex = rx.findRegex ?? '';
-  rxDraft.replaceString = rx.replaceString ?? '';
-  rxDraft.trimStringsText = Array.isArray(rx.trimStrings) ? rx.trimStrings.join('\n') : '';
-  rxDraft.placement = Array.isArray(rx.placement) ? [...rx.placement] : [REGEX_PLACEMENT.AI_OUTPUT];
-  rxDraft.disabled = Boolean(rx.disabled);
-  rxDraft.markdownOnly = Boolean(rx.markdownOnly);
-  rxDraft.promptOnly = Boolean(rx.promptOnly);
-  rxDraft.runOnEdit = Boolean(rx.runOnEdit);
-  rxDraft.substituteRegex = typeof rx.substituteRegex === 'number' ? rx.substituteRegex : 0;
-  rxDraft.minDepthText = rx.minDepth === null || rx.minDepth === undefined ? '' : String(rx.minDepth);
-  rxDraft.maxDepthText = rx.maxDepth === null || rx.maxDepth === undefined ? '' : String(rx.maxDepth);
+  const form = createRegexScriptFormState(rx);
+  draft.editingRegexId = rx.id;
+  draft.rxBaselineEntry = deepClone(rx);
+  draft.rxInitialForm = deepClone(form);
+  draft.rxDraftForm = form;
 }
 
 function toggleRegexPlacement(val: number): void {
-  const idx = rxDraft.placement.indexOf(val);
-  if (idx >= 0) rxDraft.placement.splice(idx, 1);
-  else rxDraft.placement.push(val);
+  const idx = draft.rxDraftForm.placement.indexOf(val);
+  if (idx >= 0) draft.rxDraftForm.placement.splice(idx, 1);
+  else draft.rxDraftForm.placement.push(val);
 }
 
 async function saveRegex(): Promise<void> {
@@ -683,69 +644,78 @@ async function saveRegex(): Promise<void> {
     feedback.value = { type: 'danger', text: rxFindValidationError.value };
     return;
   }
-  const patch: Partial<RegexScriptData> = {
-    scriptName: rxDraft.scriptName.trim() || '未命名局部正则',
-    findRegex: rxDraft.findRegex,
-    replaceString: rxDraft.replaceString,
-    trimStrings: rxDraft.trimStringsText
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean),
-    placement: rxDraft.placement.length > 0 ? [...rxDraft.placement] : [REGEX_PLACEMENT.AI_OUTPUT],
-    disabled: rxDraft.disabled,
-    markdownOnly: rxDraft.markdownOnly,
-    promptOnly: rxDraft.promptOnly,
-    runOnEdit: rxDraft.runOnEdit,
-    substituteRegex: rxDraft.substituteRegex,
-    minDepth: rxDraft.minDepthText.trim() === '' ? null : Number.parseInt(rxDraft.minDepthText, 10),
-    maxDepth: rxDraft.maxDepthText.trim() === '' ? null : Number.parseInt(rxDraft.maxDepthText, 10),
-  };
 
   const now = Date.now();
-  if (editingRegexId.value === 'new') {
+  if (draft.editingRegexId === 'new') {
+    const cur = draft.rxDraftForm;
+    const minTrim = cur.minDepthText.trim();
+    const maxTrim = cur.maxDepthText.trim();
+    const minParsed = minTrim === '' ? null : Number.parseInt(minTrim, 10);
+    const maxParsed = maxTrim === '' ? null : Number.parseInt(maxTrim, 10);
+    const scriptName = cur.scriptName.trim() || '未命名局部正则';
+
     const item: StagingDiffItem = {
       id: generateSafeId('man'),
       op: {
         kind: 'regex_add',
         script: {
-          ...patch,
-          scriptName: patch.scriptName!,
-          findRegex: patch.findRegex!,
-          replaceString: patch.replaceString!,
+          scriptName,
+          findRegex: cur.findRegex,
+          replaceString: cur.replaceString,
+          trimStrings: cur.trimStringsText
+            .split('\n')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          placement: cur.placement.length > 0 ? [...cur.placement] : [REGEX_PLACEMENT.AI_OUTPUT],
+          disabled: cur.disabled,
+          markdownOnly: cur.markdownOnly,
+          promptOnly: cur.promptOnly,
+          runOnEdit: cur.runOnEdit,
+          substituteRegex: cur.substituteRegex,
+          minDepth: minParsed !== null && Number.isFinite(minParsed) ? minParsed : null,
+          maxDepth: maxParsed !== null && Number.isFinite(maxParsed) ? maxParsed : null,
         },
       },
-      summary: `新增局部正则「${patch.scriptName}」`,
+      summary: `新增局部正则「${scriptName}」`,
       selected: true,
       status: 'pending',
       createdAt: now,
       updatedAt: now,
     };
     const ok = await runManualOps([item], '新增卡级局部正则前');
-    if (ok) editingRegexId.value = null;
+    if (ok) {
+      draft.editingRegexId = null;
+      draft.rxBaselineEntry = null;
+    }
     return;
   }
 
-  if (typeof editingRegexId.value === 'string' && rxBaseline.value) {
-    const expectedBefore: Partial<RegexScriptData> = {};
-    for (const k of Object.keys(patch)) {
-      expectedBefore[k] = deepClone(rxBaseline.value[k]);
+  if (typeof draft.editingRegexId === 'string' && draft.rxBaselineEntry) {
+    // P1-3: Strictly emit ONLY dirty fields; untouched regex fields stay verbatim!
+    const op = buildIncrementalRegexUpdateOp(
+      draft.rxBaselineEntry,
+      draft.rxInitialForm,
+      draft.rxDraftForm,
+    );
+    if (!op) {
+      feedback.value = { type: 'info', text: '未检测到任何字段修改。' };
+      return;
     }
+
     const item: StagingDiffItem = {
       id: generateSafeId('man'),
-      op: {
-        kind: 'regex_update',
-        id: editingRegexId.value,
-        patch,
-        expectedBefore,
-      },
-      summary: `修改局部正则「${patch.scriptName}」`,
+      op,
+      summary: `修改局部正则「${draft.rxDraftForm.scriptName.trim() || draft.rxBaselineEntry.scriptName || op.id}」`,
       selected: true,
       status: 'pending',
       createdAt: now,
       updatedAt: now,
     };
     const ok = await runManualOps([item], '修改卡级局部正则前');
-    if (ok) editingRegexId.value = null;
+    if (ok) {
+      draft.editingRegexId = null;
+      draft.rxBaselineEntry = null;
+    }
   }
 }
 
@@ -781,8 +751,10 @@ async function handleForceOverwriteManualConflicts(): Promise<void> {
   });
   if (ok) {
     syncCardDraftFromAsset();
-    editingWbUid.value = null;
-    editingRegexId.value = null;
+    draft.editingWbUid = null;
+    draft.wbBaselineEntry = null;
+    draft.editingRegexId = null;
+    draft.rxBaselineEntry = null;
   }
 }
 
@@ -793,8 +765,10 @@ async function handleSkipSnapshotManualSave(): Promise<void> {
   });
   if (ok) {
     syncCardDraftFromAsset();
-    editingWbUid.value = null;
-    editingRegexId.value = null;
+    draft.editingWbUid = null;
+    draft.wbBaselineEntry = null;
+    draft.editingRegexId = null;
+    draft.rxBaselineEntry = null;
   }
 }
 
@@ -1272,19 +1246,19 @@ defineExpose({
             <hr class="st-cw-divider" />
 
             <div class="st-cw-field">
-              <label>或新建专属主世界书（自动查重避免覆盖同名文件）</label>
+              <label>或新建专属主世界书（留空默认 &lt;角色名&gt;_WB 自动清洗去重；自定义名称禁止非法文件名字符）</label>
               <div class="st-cw-toolbar-row">
                 <input
                   v-model="newWorldbookName"
                   class="st-cw-input"
                   style="flex: 1 1 auto;"
                   type="text"
-                  placeholder="例如：Alice_WB"
+                  :placeholder="cardDisplayName ? `${cardDisplayName}_WB（留空将自动清洗去重）` : '例如：Alice_WB'"
                 />
                 <button
                   type="button"
                   class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-                  :disabled="!newWorldbookName.trim() || store.isWritingAsset.value"
+                  :disabled="(!newWorldbookName.trim() && !cardDisplayName) || store.isWritingAsset.value"
                   @click="handleCreateAndBindWorldbook"
                 >
                   新建并绑定

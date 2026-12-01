@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type {
   AssetSubTab,
   ConfigSubTab,
@@ -69,12 +69,14 @@ function handleRequestClose(): void {
 }
 
 function handleRequestRefresh(): void {
+  if (props.store.isWritingAsset.value) return;
   guardUnsavedAction(async () => {
     await props.store.refreshLatestState();
   });
 }
 
 function handleOpenCardPicker(): void {
+  if (props.store.isWritingAsset.value) return;
   guardUnsavedAction(() => {
     showCardPicker.value = true;
   });
@@ -126,6 +128,23 @@ const isDualPane = computed(
   () => !isMobileViewport.value && props.store.layoutMode.value === 'full',
 );
 
+// Lazy activation + v-show keep-alive for Assets/Diff tabs (§2.7 draft preservation)
+const hasOpenedAssetsPane = ref(false);
+const hasOpenedDiffPane = ref(false);
+
+watch(
+  () => [isDualPane.value, activeRightTab.value, activeSingleTab.value] as const,
+  ([dual, rightTab, singleTab]) => {
+    if ((dual && rightTab === 'assets') || (!dual && singleTab === 'assets')) {
+      hasOpenedAssetsPane.value = true;
+    }
+    if ((dual && rightTab === 'diff') || (!dual && singleTab === 'diff')) {
+      hasOpenedDiffPane.value = true;
+    }
+  },
+  { immediate: true },
+);
+
 const overlayModeClass = computed(() => {
   if (isMobileViewport.value) return 'st-cw-overlay--full';
   return props.store.layoutMode.value === 'docked'
@@ -135,6 +154,9 @@ const overlayModeClass = computed(() => {
 
 function toggleDesktopLayout(): void {
   const next = props.store.layoutMode.value === 'full' ? 'docked' : 'full';
+  if (next === 'full' && activeSingleTab.value !== 'chat') {
+    activeRightTab.value = activeSingleTab.value;
+  }
   props.store.setLayoutMode(next);
 }
 
@@ -152,6 +174,7 @@ function openTab(tab: WorkbenchTab, configSub?: ConfigSubTab): void {
 }
 
 async function openAssetsSubTab(subTab: AssetSubTab): Promise<void> {
+  props.store.assetEditorDraft.activeSubTab = subTab;
   openTab('assets');
   await nextTick();
   assetsPaneRef.value?.selectSubTab?.(subTab);
@@ -218,6 +241,7 @@ const boundCardLabel = computed(() => {
               'st-cw-card-pill--bound': Boolean(store.boundAsset.value),
               'st-cw-btn--danger': Boolean(store.activeThread.value.boundCard?.missing),
             }"
+            :disabled="store.isWritingAsset.value"
             :title="store.activeThread.value.boundCard?.avatar || '点击绑定已有角色卡或新建角色卡'"
             @click="handleOpenCardPicker"
           >
@@ -399,18 +423,20 @@ const boundCardLabel = computed(() => {
 
             <div class="st-cw-pane st-cw-pane--single">
               <AssetsWorkspacePane
-                v-if="activeRightTab === 'assets'"
+                v-if="hasOpenedAssetsPane"
+                v-show="activeRightTab === 'assets'"
                 ref="assetsPaneRef"
                 :store="store"
                 @open-card-picker="handleOpenCardPicker"
               />
               <StagingDiffPane
-                v-else-if="activeRightTab === 'diff'"
+                v-if="hasOpenedDiffPane"
+                v-show="activeRightTab === 'diff'"
                 :store="store"
                 @open-card-picker="handleOpenCardPicker"
                 @open-snapshots="openAssetsSubTab('snapshots')"
               />
-              <div v-else class="st-cw-panel">
+              <div v-if="activeRightTab === 'config'" class="st-cw-panel">
                 <nav class="st-cw-subtabs" aria-label="配置子面板">
                   <button
                     type="button"
@@ -498,7 +524,7 @@ const boundCardLabel = computed(() => {
           <main class="st-cw-body">
             <div class="st-cw-pane st-cw-pane--single">
               <ChatPane
-                v-if="activeSingleTab === 'chat'"
+                v-show="activeSingleTab === 'chat'"
                 ref="chatPaneRef"
                 :store="store"
                 :guard-unsaved="guardUnsavedAction"
@@ -509,18 +535,20 @@ const boundCardLabel = computed(() => {
                 @open-assets-tab="openTab('assets')"
               />
               <AssetsWorkspacePane
-                v-else-if="activeSingleTab === 'assets'"
+                v-if="hasOpenedAssetsPane"
+                v-show="activeSingleTab === 'assets'"
                 ref="assetsPaneRef"
                 :store="store"
                 @open-card-picker="handleOpenCardPicker"
               />
               <StagingDiffPane
-                v-else-if="activeSingleTab === 'diff'"
+                v-if="hasOpenedDiffPane"
+                v-show="activeSingleTab === 'diff'"
                 :store="store"
                 @open-card-picker="handleOpenCardPicker"
                 @open-snapshots="openAssetsSubTab('snapshots')"
               />
-              <div v-else class="st-cw-panel">
+              <div v-if="activeSingleTab === 'config'" class="st-cw-panel">
                 <nav class="st-cw-subtabs" aria-label="配置子面板">
                   <button
                     type="button"

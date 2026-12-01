@@ -223,7 +223,7 @@ function createSyntheticHostHarness() {
     },
   };
 
-  const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const body = init?.body ? JSON.parse(String(init.body)) : {};
 
@@ -285,7 +285,8 @@ function createSyntheticHostHarness() {
     }
 
     return new Response('Unknown endpoint', { status: 404 });
-  }) as unknown as typeof fetch;
+  });
+  const fetchImpl = fetchMock as unknown as typeof fetch;
 
   const bridge = new HostAssetBridge({
     fetchImpl,
@@ -297,7 +298,7 @@ function createSyntheticHostHarness() {
     context,
     diskCards,
     diskWorldbooks,
-    fetchImpl,
+    fetchImpl: fetchMock,
     selectCharacterById,
     getOneCharacter,
     getCharacters,
@@ -436,7 +437,7 @@ describe('HostAssetBridge — native lossless SillyTavern asset IO', () => {
     );
   });
 
-  it('detects missing primary worldbook despite /api/worldinfo/get allowDummy quirk, deduplicates case-insensitively, and aborts on sanitized-name mismatch', async () => {
+  it('detects missing primary worldbook despite /api/worldinfo/get allowDummy quirk, blocks unsafe custom names pre-write (P1-1), auto-sanitizes derived names, and keeps post-write rename guard', async () => {
     const h = createSyntheticHostHarness();
 
     // Missing worldbook must NOT return dummy empty worldbook
@@ -448,11 +449,103 @@ describe('HostAssetBridge — native lossless SillyTavern asset IO', () => {
     expect(created.name).toBe('alice_wb_2');
     expect(h.diskWorldbooks.has('alice_wb_2')).toBe(true);
 
-    // Server sanitizes name differently -> must abort and throw
-    h.setSanitizeWorldNameOnCreate((n) => n.replace(/:/g, '_'));
+    // P1-1: Explicit custom name containing illegal chars (`:`, `/`, `?`) whose sanitized form collides
+    // with existing `AliceWB` MUST be rejected BEFORE calling `/api/worldinfo/edit` (zero overwrite!)
+    h.diskWorldbooks.set('AliceWB', {
+      entries: {
+        '0': {
+          uid: 0,
+          key: ['keep'],
+          keysecondary: [],
+          comment: 'Existing Protected Book',
+          content: 'Must NOT be overwritten!',
+          constant: false,
+          selective: true,
+          selectiveLogic: 0,
+          order: 100,
+          position: 0,
+          disable: false,
+          excludeRecursion: false,
+          preventRecursion: false,
+          delayUntilRecursion: 0,
+          depth: 4,
+          role: 0,
+          scanDepth: null,
+        },
+      },
+    });
+    h.fetchImpl.mockClear();
+
+    for (const unsafeName of ['Alice:WB', 'Alice/WB', 'Alice?WB', 'CON', '...']) {
+      await expect(
+        h.bridge.createUniqueWorldbook(unsafeName, { entries: {} }),
+      ).rejects.toThrow(/包含非法文件名字符|无法清洗为合法文件名/);
+    }
+    // Zero `/api/worldinfo/edit` requests fired & existing AliceWB 100% intact
+    const editCallsAfterReject = h.fetchImpl.mock.calls.filter(
+      ([url]) => String(url) === '/api/worldinfo/edit',
+    );
+    expect(editCallsAfterReject).toHaveLength(0);
+    expect(h.diskWorldbooks.get('AliceWB')!.entries['0'].content).toBe('Must NOT be overwritten!');
+
+    // P1-1: Derived default name with special chars (`autoSanitize: true`) sanitizes FIRST then deduplicates!
+    const derived = await h.bridge.createUniqueWorldbook(
+      'Alice:WB',
+      { entries: {} },
+      { autoSanitize: true },
+    );
+    expect(derived.name).toBe('AliceWB_2');
+    expect(h.diskWorldbooks.get('AliceWB')!.entries['0'].content).toBe('Must NOT be overwritten!');
+    expect(h.diskWorldbooks.has('AliceWB_2')).toBe(true);
+
+    // Fallback post-write verification: even if a clean ASCII name is unexpectedly rewritten server-side, abort
+    h.setSanitizeWorldNameOnCreate((n) => `${n}_rewritten`);
     await expect(
-      h.bridge.createUniqueWorldbook('Bad:Name', { entries: {} }),
+      h.bridge.createUniqueWorldbook('CleanAsciiName', { entries: {} }),
     ).rejects.toThrow(/未出现在宿主世界书列表中/);
+  });
+
+  it('re-checks live host characterId AFTER awaits in mergeCharacterAttributes so switching host from A to B mid-write never snaps back to A (§2.7)', async () => {
+    const h = createSyntheticHostHarness();
+    // Host starts with Alice.png (index 1) selected
+    h.context.characterId = 1;
+    h.context.groupId = null;
+
+    // Simulate user switching SillyTavern from Alice.png (idx 1) to Bob.png (idx 0) during async getOneCharacter wait
+    h.getOneCharacter.mockImplementationOnce(async () => {
+      h.context.characterId = 0;
+    });
+
+    await h.bridge.mergeCharacterAttributes('Alice.png', {
+      avatar: 'Alice.png',
+      description: 'Async updated Alice',
+      data: { description: 'Async updated Alice' },
+    });
+
+    // Must NOT call selectCharacterById(1) since host has already switched to Bob (idx 0)!
+    expect(h.selectCharacterById).not.toHaveBeenCalled();
+
+    // Also verify group chat switch mid-write blocks selectCharacterById
+    h.context.characterId = 1;
+    h.getOneCharacter.mockImplementationOnce(async () => {
+      h.context.groupId = 'grp_123';
+    });
+    await h.bridge.mergeCharacterAttributes('Alice.png', {
+      avatar: 'Alice.png',
+      description: 'Group switch mid-write',
+      data: { description: 'Group switch mid-write' },
+    });
+    expect(h.selectCharacterById).not.toHaveBeenCalled();
+
+    // When host stays on Alice.png (idx 1) with no groupId, selectCharacterById(1, { switchMenu: false }) IS called
+    h.context.characterId = 1;
+    h.context.groupId = null;
+    await h.bridge.mergeCharacterAttributes('Alice.png', {
+      avatar: 'Alice.png',
+      description: 'Still on Alice',
+      data: { description: 'Still on Alice' },
+    });
+    expect(h.selectCharacterById).toHaveBeenCalledWith(1, { switchMenu: false });
   });
 
   it('uses server-returned actual filenames for create/duplicate and enforces pure ASCII snapshot filenames for non-ASCII avatars', async () => {

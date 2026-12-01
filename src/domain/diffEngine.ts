@@ -330,12 +330,25 @@ function previewValue(value: unknown, maxLen = 120): string {
   return `${str.slice(0, maxLen)}…`;
 }
 
+function resolveFreshWorldbookName(
+  freshCard: RawCharacterCard,
+  explicitName?: string,
+): string {
+  if (typeof explicitName === 'string') {
+    return explicitName.trim();
+  }
+  const raw = freshCard.data?.extensions?.world;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
 export function evaluateSingleOpAgainstFresh(
   item: StagingDiffItem,
   freshCard: RawCharacterCard,
   freshWorldbook: RawWorldbookData | null,
+  freshWorldbookName?: string,
 ): OpConflictItem | null {
   const { op } = item;
+  const actualWorldbookName = resolveFreshWorldbookName(freshCard, freshWorldbookName);
 
   switch (op.kind) {
     case 'card_field_update': {
@@ -454,6 +467,15 @@ export function evaluateSingleOpAgainstFresh(
     }
 
     case 'worldbook_add': {
+      if (op.worldbookName !== undefined && op.worldbookName !== actualWorldbookName) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `目标主世界书已变更：该提案原针对「${op.worldbookName}」，当前主世界书为「${actualWorldbookName || '未绑定'}」`,
+          expectedValue: op.worldbookName,
+          actualValue: actualWorldbookName || '（未绑定）',
+        };
+      }
       if (!freshWorldbook) {
         return {
           diffId: item.id,
@@ -465,6 +487,15 @@ export function evaluateSingleOpAgainstFresh(
     }
 
     case 'worldbook_update': {
+      if (op.worldbookName !== undefined && op.worldbookName !== actualWorldbookName) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `目标主世界书已变更：该提案原针对「${op.worldbookName}」，当前主世界书为「${actualWorldbookName || '未绑定'}」（禁止凭相同 uid 误写他书）`,
+          expectedValue: op.worldbookName,
+          actualValue: actualWorldbookName || '（未绑定）',
+        };
+      }
       if (!freshWorldbook) {
         return {
           diffId: item.id,
@@ -509,6 +540,15 @@ export function evaluateSingleOpAgainstFresh(
     }
 
     case 'worldbook_delete': {
+      if (op.worldbookName !== undefined && op.worldbookName !== actualWorldbookName) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `目标主世界书已变更：该删除提案原针对「${op.worldbookName}」，当前主世界书为「${actualWorldbookName || '未绑定'}」`,
+          expectedValue: op.worldbookName,
+          actualValue: actualWorldbookName || '（未绑定）',
+        };
+      }
       if (!freshWorldbook) {
         return {
           diffId: item.id,
@@ -632,10 +672,16 @@ export function evaluateOpsAgainstFresh(
   items: readonly StagingDiffItem[],
   freshCard: RawCharacterCard,
   freshWorldbook: RawWorldbookData | null,
+  freshWorldbookName?: string,
 ): OpConflictItem[] {
   const conflicts: OpConflictItem[] = [];
   for (const item of items) {
-    const conflict = evaluateSingleOpAgainstFresh(item, freshCard, freshWorldbook);
+    const conflict = evaluateSingleOpAgainstFresh(
+      item,
+      freshCard,
+      freshWorldbook,
+      freshWorldbookName,
+    );
     if (conflict) {
       conflicts.push(conflict);
     }
@@ -1061,6 +1107,38 @@ export function buildRollbackMergePayload(
     v: snapExt.TavernHelper_characterScriptVariables,
   });
 
+  const dataObj: Record<string, unknown> = {
+    description: desc,
+    first_mes: firstMes,
+    personality,
+    scenario,
+    mes_example: mesExample,
+    creator_notes: creatorNotes,
+    creator,
+    character_version: charVersion,
+    system_prompt: sysPrompt,
+    post_history_instructions: postHistory,
+    alternate_greetings: [...altGreetings],
+    extensions: extPatch,
+  };
+
+  // Preserve embedded `data.character_book` when target state has NO standalone primary worldbook (P1-5 item 2)
+  const resolvedWorldName =
+    targetWorldbookName !== null
+      ? targetWorldbookName
+      : typeof snapExt.world === 'string'
+        ? snapExt.world
+        : '';
+  const hasStandaloneWorldbook = Boolean(resolvedWorldName.trim());
+  const curCharBook = currentCard.data?.character_book;
+  const snapCharBook = snapshotCard.data?.character_book;
+
+  if (!hasStandaloneWorldbook && isPlainObject(snapCharBook) && Object.keys(snapCharBook).length > 0) {
+    dataObj.character_book = buildDeepMergePatchWithUnset(curCharBook, snapCharBook, unsetSentinel);
+  } else if (curCharBook !== undefined) {
+    dataObj.character_book = unsetSentinel;
+  }
+
   const payload: Record<string, unknown> = {
     avatar,
     description: desc,
@@ -1069,24 +1147,383 @@ export function buildRollbackMergePayload(
     scenario,
     mes_example: mesExample,
     creatorcomment: creatorNotes,
-    data: {
-      description: desc,
-      first_mes: firstMes,
-      personality,
-      scenario,
-      mes_example: mesExample,
-      creator_notes: creatorNotes,
-      creator,
-      character_version: charVersion,
-      system_prompt: sysPrompt,
-      post_history_instructions: postHistory,
-      alternate_greetings: [...altGreetings],
-      extensions: extPatch,
-    },
+    data: dataObj,
   };
 
   return {
     payload,
     tavernHelperChanged: curTH !== snapTH,
+  };
+}
+
+// --- Post-Write Card Read-Back Verification (P1-4) ---
+
+export type CardReadBackVerifyResult =
+  | { ok: true }
+  | { ok: false; mismatches: string[] };
+
+function verifyRecursive(
+  actual: unknown,
+  expected: unknown,
+  path: string,
+  unsetSentinel: string,
+  mismatches: string[],
+): void {
+  if (expected === unsetSentinel) {
+    if (actual !== undefined) {
+      mismatches.push(`${path}: 期望删除键但回读仍存在`);
+    }
+    return;
+  }
+
+  if (Array.isArray(expected)) {
+    if (!Array.isArray(actual) || stableStringify(actual) !== stableStringify(expected)) {
+      mismatches.push(`${path}: 回读数组与期望修改不一致`);
+    }
+    return;
+  }
+
+  if (isPlainObject(expected)) {
+    if (!isPlainObject(actual)) {
+      mismatches.push(`${path}: 回读对象缺失或类型不匹配`);
+      return;
+    }
+    for (const [key, expectedChild] of Object.entries(expected)) {
+      if (path === '' && key === 'avatar') continue;
+      if (expectedChild === undefined) continue;
+      verifyRecursive(
+        actual[key],
+        expectedChild,
+        path ? `${path}.${key}` : key,
+        unsetSentinel,
+        mismatches,
+      );
+    }
+    return;
+  }
+
+  if (actual !== expected) {
+    mismatches.push(`${path}: 回读值与期望不符`);
+  }
+}
+
+/**
+ * Verifies that a freshly read-back character card (`/api/characters/get`) actually reflects
+ * every field, array, and `UNSET_VALUE` deletion sent to `/api/characters/merge-attributes`.
+ * Guards against SillyTavern's `writeCharacterData` returning `false` while endpoint replies HTTP 200.
+ */
+export function verifyCardMatchesMergePayload(
+  readBackCard: RawCharacterCard,
+  expectedPayload: Record<string, unknown>,
+  unsetSentinel = DEFAULT_UNSET_SENTINEL,
+): CardReadBackVerifyResult {
+  const mismatches: string[] = [];
+  verifyRecursive(readBackCard, expectedPayload, '', unsetSentinel, mismatches);
+  if (mismatches.length > 0) {
+    return { ok: false, mismatches };
+  }
+  return { ok: true };
+}
+
+// --- Dirty-Field-Only Manual Editor Builders (P1-3) ---
+
+export interface WorldbookEntryFormState {
+  comment: string;
+  content: string;
+  constant: boolean;
+  disable: boolean;
+  keyText: string;
+  keysecondaryText: string;
+  selective: boolean;
+  selectiveLogic: number;
+  position: number;
+  depth: number;
+  role: number;
+  order: number;
+  scanDepthText: string;
+  excludeRecursion: boolean;
+  preventRecursion: boolean;
+  delayUntilRecursionText: string;
+}
+
+export interface RegexScriptFormState {
+  scriptName: string;
+  findRegex: string;
+  replaceString: string;
+  trimStringsText: string;
+  placement: number[];
+  disabled: boolean;
+  markdownOnly: boolean;
+  promptOnly: boolean;
+  runOnEdit: boolean;
+  substituteRegex: number;
+  minDepthText: string;
+  maxDepthText: string;
+}
+
+export function createWorldbookEntryFormState(
+  entry?: RawWorldbookEntry | null,
+  overrides: { comment?: string; content?: string } = {},
+): WorldbookEntryFormState {
+  if (!entry) {
+    return {
+      comment: overrides.comment ?? '',
+      content: overrides.content ?? '',
+      constant: false,
+      disable: false,
+      keyText: '',
+      keysecondaryText: '',
+      selective: true,
+      selectiveLogic: 0,
+      position: 0,
+      depth: 4,
+      role: 0,
+      order: 100,
+      scanDepthText: '',
+      excludeRecursion: false,
+      preventRecursion: false,
+      delayUntilRecursionText: '0',
+    };
+  }
+  return {
+    comment: entry.comment ?? '',
+    content: entry.content ?? '',
+    constant: Boolean(entry.constant),
+    disable: Boolean(entry.disable),
+    keyText: Array.isArray(entry.key) ? entry.key.join(', ') : '',
+    keysecondaryText: Array.isArray(entry.keysecondary) ? entry.keysecondary.join(', ') : '',
+    selective: entry.selective !== false,
+    selectiveLogic: typeof entry.selectiveLogic === 'number' ? entry.selectiveLogic : 0,
+    position: typeof entry.position === 'number' ? entry.position : 0,
+    depth: typeof entry.depth === 'number' ? entry.depth : 4,
+    role: typeof entry.role === 'number' ? entry.role : 0,
+    order: typeof entry.order === 'number' ? entry.order : 100,
+    scanDepthText:
+      entry.scanDepth === null || entry.scanDepth === undefined ? '' : String(entry.scanDepth),
+    excludeRecursion: Boolean(entry.excludeRecursion),
+    preventRecursion: Boolean(entry.preventRecursion),
+    delayUntilRecursionText:
+      typeof entry.delayUntilRecursion === 'boolean'
+        ? entry.delayUntilRecursion
+          ? 'true'
+          : 'false'
+        : String(entry.delayUntilRecursion ?? 0),
+  };
+}
+
+export function parseWorldbookDelayValue(rawText: string): boolean | number {
+  const trimmed = rawText.trim().toLowerCase();
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function splitKeywordsList(text: string): string[] {
+  return text
+    .split(/[,，]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Produces a strictly dirty-field-only `worldbook_update` operation by comparing
+ * `currentForm` against `initialForm`. Untouched fields (e.g. regex keywords containing
+ * commas like `["/foo,bar/i"]`, boolean `delayUntilRecursion: true`, and unknown entry fields)
+ * NEVER enter `fields` or `expectedBefore` and remain 100% lossless on disk.
+ */
+export function buildIncrementalWorldbookUpdateOp(
+  original: RawWorldbookEntry,
+  initialForm: WorldbookEntryFormState,
+  currentForm: WorldbookEntryFormState,
+  worldbookName: string,
+): Extract<PatchOperation, { kind: 'worldbook_update' }> | null {
+  const fields: Partial<RawWorldbookEntry> = {};
+  const expectedBefore: Partial<RawWorldbookEntry> = {};
+
+  const recordChange = <K extends keyof RawWorldbookEntry>(key: K, nextVal: RawWorldbookEntry[K]) => {
+    fields[key] = nextVal;
+    expectedBefore[key] = deepClone(original[key]);
+  };
+
+  if (currentForm.comment !== initialForm.comment) {
+    recordChange('comment', currentForm.comment);
+  }
+  if (currentForm.content !== initialForm.content) {
+    recordChange('content', currentForm.content);
+  }
+  if (currentForm.constant !== initialForm.constant) {
+    recordChange('constant', currentForm.constant);
+  }
+  if (currentForm.disable !== initialForm.disable) {
+    recordChange('disable', currentForm.disable);
+  }
+  if (currentForm.keyText !== initialForm.keyText) {
+    recordChange('key', splitKeywordsList(currentForm.keyText));
+  }
+  if (currentForm.keysecondaryText !== initialForm.keysecondaryText) {
+    recordChange('keysecondary', splitKeywordsList(currentForm.keysecondaryText));
+  }
+  if (currentForm.selective !== initialForm.selective) {
+    recordChange('selective', currentForm.selective);
+  }
+  if (currentForm.selectiveLogic !== initialForm.selectiveLogic) {
+    recordChange('selectiveLogic', currentForm.selectiveLogic);
+  }
+  if (currentForm.position !== initialForm.position) {
+    recordChange('position', currentForm.position);
+  }
+  if (currentForm.depth !== initialForm.depth) {
+    recordChange('depth', currentForm.depth);
+  }
+  if (currentForm.role !== initialForm.role) {
+    recordChange('role', currentForm.role);
+  }
+  if (currentForm.order !== initialForm.order) {
+    recordChange('order', currentForm.order);
+  }
+  if (currentForm.scanDepthText !== initialForm.scanDepthText) {
+    const val =
+      currentForm.scanDepthText.trim() === ''
+        ? null
+        : Math.max(0, Number.parseInt(currentForm.scanDepthText, 10) || 0);
+    recordChange('scanDepth', val);
+  }
+  if (currentForm.excludeRecursion !== initialForm.excludeRecursion) {
+    recordChange('excludeRecursion', currentForm.excludeRecursion);
+  }
+  if (currentForm.preventRecursion !== initialForm.preventRecursion) {
+    recordChange('preventRecursion', currentForm.preventRecursion);
+  }
+  if (currentForm.delayUntilRecursionText !== initialForm.delayUntilRecursionText) {
+    recordChange('delayUntilRecursion', parseWorldbookDelayValue(currentForm.delayUntilRecursionText));
+  }
+
+  if (Object.keys(fields).length === 0) {
+    return null;
+  }
+
+  return {
+    kind: 'worldbook_update',
+    worldbookName,
+    uid: original.uid,
+    fields,
+    expectedBefore,
+  };
+}
+
+export function createRegexScriptFormState(script?: RegexScriptData | null): RegexScriptFormState {
+  if (!script) {
+    return {
+      scriptName: '新局部正则',
+      findRegex: '',
+      replaceString: '',
+      trimStringsText: '',
+      placement: [2],
+      disabled: false,
+      markdownOnly: false,
+      promptOnly: false,
+      runOnEdit: false,
+      substituteRegex: 0,
+      minDepthText: '',
+      maxDepthText: '',
+    };
+  }
+  return {
+    scriptName: script.scriptName ?? '',
+    findRegex: script.findRegex ?? '',
+    replaceString: script.replaceString ?? '',
+    trimStringsText: Array.isArray(script.trimStrings) ? script.trimStrings.join('\n') : '',
+    placement: Array.isArray(script.placement) ? [...script.placement] : [2],
+    disabled: Boolean(script.disabled),
+    markdownOnly: Boolean(script.markdownOnly),
+    promptOnly: Boolean(script.promptOnly),
+    runOnEdit: Boolean(script.runOnEdit),
+    substituteRegex: typeof script.substituteRegex === 'number' ? script.substituteRegex : 0,
+    minDepthText:
+      script.minDepth === null || script.minDepth === undefined ? '' : String(script.minDepth),
+    maxDepthText:
+      script.maxDepth === null || script.maxDepth === undefined ? '' : String(script.maxDepth),
+  };
+}
+
+/**
+ * Produces a strictly dirty-field-only `regex_update` operation by comparing
+ * `currentForm` against `initialForm`. Untouched fields remain verbatim on disk.
+ */
+export function buildIncrementalRegexUpdateOp(
+  original: RegexScriptData,
+  initialForm: RegexScriptFormState,
+  currentForm: RegexScriptFormState,
+): Extract<PatchOperation, { kind: 'regex_update' }> | null {
+  const patch: Partial<RegexScriptData> = {};
+  const expectedBefore: Partial<RegexScriptData> = {};
+
+  const recordChange = <K extends keyof RegexScriptData>(key: K, nextVal: RegexScriptData[K]) => {
+    patch[key] = nextVal;
+    expectedBefore[key] = deepClone(original[key]);
+  };
+
+  if (currentForm.scriptName !== initialForm.scriptName) {
+    recordChange('scriptName', currentForm.scriptName.trim() || '未命名局部正则');
+  }
+  if (currentForm.findRegex !== initialForm.findRegex) {
+    recordChange('findRegex', currentForm.findRegex);
+  }
+  if (currentForm.replaceString !== initialForm.replaceString) {
+    recordChange('replaceString', currentForm.replaceString);
+  }
+  if (currentForm.trimStringsText !== initialForm.trimStringsText) {
+    recordChange(
+      'trimStrings',
+      currentForm.trimStringsText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    );
+  }
+  const initPlacementKey = [...initialForm.placement].sort((a, b) => a - b).join(',');
+  const currPlacementKey = [...currentForm.placement].sort((a, b) => a - b).join(',');
+  if (currPlacementKey !== initPlacementKey) {
+    recordChange(
+      'placement',
+      currentForm.placement.length > 0 ? [...currentForm.placement] : [2],
+    );
+  }
+  if (currentForm.disabled !== initialForm.disabled) {
+    recordChange('disabled', currentForm.disabled);
+  }
+  if (currentForm.markdownOnly !== initialForm.markdownOnly) {
+    recordChange('markdownOnly', currentForm.markdownOnly);
+  }
+  if (currentForm.promptOnly !== initialForm.promptOnly) {
+    recordChange('promptOnly', currentForm.promptOnly);
+  }
+  if (currentForm.runOnEdit !== initialForm.runOnEdit) {
+    recordChange('runOnEdit', currentForm.runOnEdit);
+  }
+  if (currentForm.substituteRegex !== initialForm.substituteRegex) {
+    recordChange('substituteRegex', currentForm.substituteRegex);
+  }
+  if (currentForm.minDepthText !== initialForm.minDepthText) {
+    const trimmed = currentForm.minDepthText.trim();
+    const parsed = trimmed === '' ? null : Number.parseInt(trimmed, 10);
+    recordChange('minDepth', parsed !== null && Number.isFinite(parsed) ? parsed : null);
+  }
+  if (currentForm.maxDepthText !== initialForm.maxDepthText) {
+    const trimmed = currentForm.maxDepthText.trim();
+    const parsed = trimmed === '' ? null : Number.parseInt(trimmed, 10);
+    recordChange('maxDepth', parsed !== null && Number.isFinite(parsed) ? parsed : null);
+  }
+
+  if (Object.keys(patch).length === 0) {
+    return null;
+  }
+
+  return {
+    kind: 'regex_update',
+    id: original.id,
+    patch,
+    expectedBefore,
   };
 }

@@ -10,8 +10,9 @@
     "test:watch": "vitest",
     "build": "vite build --mode production",
     "watch": "vite build --watch --mode development",
+    "check:bundle": "node scripts/check-bundle.mjs",
     "check:privacy": "node scripts/check-privacy.mjs",
-    "verify": "npm run typecheck && npm test && npm run build && npm run check:privacy"
+    "verify": "npm run typecheck && npm test && npm run build && npm run check:bundle && npm run check:privacy"
   },
   "dependencies": {
     "vue": "^3.5.13"

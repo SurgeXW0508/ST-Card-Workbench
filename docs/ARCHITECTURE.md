@@ -9,7 +9,7 @@
 | Phase | Scope Summary | Status | Notes |
 | --- | --- | --- | --- |
 | **Phase 0** | Repository bootstrap, hygiene check script, and master architecture anchors | **Completed** | `AGENTS.md`, `.gitignore`, `scripts/check-privacy.mjs`, and this ledger established |
-| **Phase 1** | Extension shell (`#extensionsMenu`), responsive container, storage abstraction, isolated `ChatCompletionService` streaming chat, Preset Lens, Prompt Packs, and v2 pre-merge hardening | **Completed** | Implemented & hardened on `feat/phase1-foundation` (`vue-tsc`, Vitest, deterministic `dist/`, privacy check passing) |
+| **Phase 1** | Extension shell (`#extensionsMenu`), thin lazy-load launcher, responsive container, storage abstraction, isolated `ChatCompletionService` streaming chat, Preset Lens, Prompt Packs, and v2 pre-merge hardening | **Completed** | Implemented & hardened on `feat/phase1-foundation` (`vue-tsc`, Vitest, deterministic split `dist/`, bundle gate, privacy check passing) |
 | **Phase 2** | Card/Worldbook/Regex asset IO, on-demand read tools, Staging Diff approval, and snapshot rollback | **Planned** | — |
 | **Phase 3** | Modern MVU (Zod Schema) single-source generation and live sandbox preview for status bars & micro-UI widgets | **Planned** | — |
 | **Phase 4** | Side-docked `[Workbench_Test]` live chat audition, World Info dry-run inspection, and one-click error feedback | **Planned** | — |
@@ -18,14 +18,19 @@
 
 ## 2. Current Implemented Baseline
 
-- **Repository Hygiene Gate**:
-  - [AGENTS.md](../AGENTS.md) defines repository hygiene, host boundaries, living-ledger maintenance, and pragmatic personal-tool engineering guidelines.
+- **Repository Hygiene & Performance Budget Gates**:
+  - [AGENTS.md](../AGENTS.md) defines repository hygiene, host boundaries, living-ledger maintenance, pragmatic personal-tool engineering, and lazy-activation performance budgets.
   - [scripts/check-privacy.mjs](../scripts/check-privacy.mjs) enforces pre-commit checks against credentials, non-public IPv4 literals, local user paths, runtime config files, and PNG images containing embedded `chara` metadata chunks.
-- **Extension Manifest & Build Toolchain**:
-  - [manifest.json](../manifest.json), [package.json](../package.json), [tsconfig.json](../tsconfig.json), and [vite.config.mjs](../vite.config.mjs) compile Vue 3 + TypeScript into deterministic single-file bundles (`dist/index.js` and `dist/index.css`) with zero bundled SillyTavern internals.
+  - [scripts/check-bundle.mjs](../scripts/check-bundle.mjs) enforces the thin-shell entry size budget (`<= 15 KB` raw for `dist/index.js`), blocks static imports of body/Vue chunks and preload helpers in the entry, verifies hashless deterministic `dist/` artifacts with zero standalone `.css`, and asserts `manifest.json` omits `css`.
+- **Extension Manifest & Split Build Toolchain**:
+  - [manifest.json](../manifest.json) declares only `"js": "dist/index.js"` (no eager `"css"` entry).
+  - [package.json](../package.json), [tsconfig.json](../tsconfig.json), and [vite.config.mjs](../vite.config.mjs) compile Vue 3 + TypeScript into a two-layer deterministic ES bundle without content hashes or modulepreload helpers:
+    1. **Thin Launcher Shell (`dist/index.js`)**: host launcher, enable/open settings controls, and open/close orchestrator only (~9.65 KB minified / ~2.92 KB gzip).
+    2. **On-Demand Workbench Body (`dist/workbenchMount.chunk.js`)**: Vue 3 runtime, UI components, Store, services, and inlined workbench CSS text (`?inline`), loaded via a single relative dynamic `import('./workbenchMount.chunk.js')`.
 - **Host Integration & Zero-Footprint Lifecycle**:
-  - [src/index.ts](../src/index.ts), [src/services/hostContext.ts](../src/services/hostContext.ts), and [src/services/hostLauncher.ts](../src/services/hostLauncher.ts) wait for `APP_READY` (with bounded fallback cleanup), inject the magic-wand menu item inside `#extensionsMenu` (ensuring `#extensionsMenuButton` visibility), and render enable/open controls inside `#extensions_settings2`.
-  - Mounts the Vue app strictly on demand when opened. Closing or unchecking "启用写卡工作台" executes a closed-loop teardown sequence: mark disposed → wait for in-flight init exit → remove host event listeners → abort active generation and wait for settlement → flush persistence queue (surfacing visible errors if flush fails) → dispose storage → unmount DOM. Zero background timers, `fetch` wrappers, or lingering listeners remain when idle.
+  - [src/index.ts](../src/index.ts), [src/services/hostContext.ts](../src/services/hostContext.ts), [src/services/hostLauncher.ts](../src/services/hostLauncher.ts), and [src/services/workbenchShellController.ts](../src/services/workbenchShellController.ts) wait for `APP_READY` (with bounded fallback cleanup), inject the magic-wand menu item inside `#extensionsMenu` (ensuring `#extensionsMenuButton` visibility), and render enable/open controls inside `#extensions_settings2` with zero Vue, Store, or CSS loading at startup.
+  - On first open, `WorkbenchShellController` dynamically imports [src/workbenchMount.ts](../src/workbenchMount.ts) (single in-flight load, retryable failure without caching errors, cancel-safe close/disable mid-load, zero import if disabled before ever opened). `mountWorkbench` injects a single `<style id="st_cw_styles">` node on mount and returns a narrow `{ dispose() }` handle.
+  - Closing or unchecking "启用写卡工作台" executes a closed-loop teardown sequence: mark disposed → wait for in-flight init exit → remove host event listeners → abort active generation and wait for settlement → flush persistence queue (surfacing visible errors if flush fails) → dispose storage → unmount Vue app & remove `<style id="st_cw_styles">` → remove `#st_cw_root`. Zero Vue instances, DOM/style nodes, background timers, `fetch` wrappers, or lingering listeners remain when idle.
 - **Modular Service Decomposition & Lifecycle Invariants**:
   - **View Store (Composition Root)** — [src/state/workbenchStore.ts](../src/state/workbenchStore.ts): Owns reactive UI state, init/dispose race guards, core read-only error protection vs single-thread read error isolation, and coordinates specialized services without building raw HTTP payloads or writing storage files directly.
   - **Single-Flight Persistence Queue** — [src/services/storage/persistenceQueue.ts](../src/services/storage/persistenceQueue.ts): Per-document-key single-flight coalesced async write queue (`st_cw_config_v1.json`, `st_cw_threads_index_v1.json`, `st_cw_thread_<id>.json`). Deep-clones snapshots on enqueue so older writes never overwrite newer snapshots; retains dirty flag and failed snapshot on error for retry on subsequent writes or close flush.
@@ -49,17 +54,17 @@
   - [WorkbenchApp.vue](../src/ui/WorkbenchApp.vue) and [workbench.css](../src/ui/styles/workbench.css): Desktop full dual-pane IDE (`>= 1024px`), desktop side-docked drawer (`width: min(560px, 48vw)`), mobile/tablet (`< 1024px`) `100dvh` single-column tabbed layout (`>= 40px` touch targets), plus core read-only error screen and save-failure retry controls.
   - [ChatPane.vue](../src/ui/components/ChatPane.vue), [PromptPreviewDrawer.vue](../src/ui/components/PromptPreviewDrawer.vue) (collapsed by default), [MessageItem.vue](../src/ui/components/MessageItem.vue) (collapsible reasoning, safe fenced code-block copy, edit/delete/lossless regenerate, Pin to Scratchpad), [PromptPacksPane.vue](../src/ui/components/PromptPacksPane.vue), [PresetLensPane.vue](../src/ui/components/PresetLensPane.vue), and [ScratchpadPane.vue](../src/ui/components/ScratchpadPane.vue).
 - **Automated Verification Suite**:
-  - [tests/chatCompletionChannel.test.ts](../tests/chatCompletionChannel.test.ts), [tests/hostPresetSync.test.ts](../tests/hostPresetSync.test.ts), [tests/promptAssembler.test.ts](../tests/promptAssembler.test.ts), [tests/persistenceQueue.test.ts](../tests/persistenceQueue.test.ts), [tests/storage.test.ts](../tests/storage.test.ts), [tests/assetTransfer.test.ts](../tests/assetTransfer.test.ts), [tests/hostLauncher.test.ts](../tests/hostLauncher.test.ts), and [tests/workbenchStore.test.ts](../tests/workbenchStore.test.ts).
+  - [tests/workbenchShell.test.ts](../tests/workbenchShell.test.ts), [tests/chatCompletionChannel.test.ts](../tests/chatCompletionChannel.test.ts), [tests/hostPresetSync.test.ts](../tests/hostPresetSync.test.ts), [tests/promptAssembler.test.ts](../tests/promptAssembler.test.ts), [tests/persistenceQueue.test.ts](../tests/persistenceQueue.test.ts), [tests/storage.test.ts](../tests/storage.test.ts), [tests/assetTransfer.test.ts](../tests/assetTransfer.test.ts), [tests/hostLauncher.test.ts](../tests/hostLauncher.test.ts), and [tests/workbenchStore.test.ts](../tests/workbenchStore.test.ts).
 
 ---
 
 ## 3. Locked Project Architecture Anchors
 
 ### Anchor 1 — Host Form, Entry Point & Zero-Intrusion Boundary
-- Implemented as a standalone SillyTavern third-party frontend extension (`public/scripts/extensions/third-party/ST-Card-Workbench`) built with Vue 3, TypeScript, and Vite (`dist/index.js` + `dist/index.css`).
+- Implemented as a standalone SillyTavern third-party frontend extension (`public/scripts/extensions/third-party/ST-Card-Workbench`) built with Vue 3, TypeScript, and Vite (`dist/index.js` thin launcher shell + on-demand `dist/workbenchMount.chunk.js` with mount-scoped style injection).
 - **Launcher Entry**: Injects a clean launcher item inside SillyTavern's magic-wand extensions menu (`#extensionsMenu`) plus a standard enable/open control in `#extensions_settings2`, avoiding top-navbar clutter on both desktop and mobile.
 - **Host Capability Separation**: Dispatches isolated authoring LLM requests exclusively through SillyTavern's public `getContext().ChatCompletionService` (zero World Info scan, zero RP lifecycle events); uses `window.TavernHelper` strictly for read-only preset prompt projection in Phase 1 (and script/regex/variable management in Phases 2–4) alongside SillyTavern's native `/api/characters/*` and `/api/worldinfo/*` endpoints.
-- **Idle Zero-Footprint**: When closed or disabled, zero background timers, `fetch` wrappers, global `MutationObserver`s, or global tool registrations remain active.
+- **Idle Zero-Footprint & Zero Startup Body Load**: At SillyTavern startup, only the thin launcher shell executes—zero UI framework, workbench body, stores, or styles are downloaded or parsed until the user clicks open. When closed or disabled, zero Vue instances, DOM/style nodes, background timers, `fetch` wrappers, global `MutationObserver`s, or global tool registrations remain active.
 
 ### Anchor 2 — Pluggable Storage Provider (`WorkbenchStorageProvider`)
 - Abstracts persistence behind a minimal async document interface (`loadJson`, `saveJson`, `deleteFile`, `listTrackedFiles`) backed by per-document-key single-flight `PersistenceQueue`, unified `ThreadRepository`, and non-destructive merge-restore/migration `AssetTransferService`:

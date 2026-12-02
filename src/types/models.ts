@@ -97,9 +97,11 @@ export type PresetSourceMode = 'in_use' | 'named';
 
 export type WorkbenchLayoutMode = 'full' | 'docked';
 
-export type WorkbenchTab = 'chat' | 'assets' | 'diff' | 'preview' | 'config';
+export type DockedWidthPreset = 'compact' | 'standard' | 'wide';
 
-export type WorkbenchRightTab = 'assets' | 'diff' | 'preview' | 'config';
+export type WorkbenchTab = 'chat' | 'assets' | 'diff' | 'preview' | 'audition' | 'config';
+
+export type WorkbenchRightTab = 'assets' | 'diff' | 'preview' | 'audition' | 'config';
 
 export type ConfigSubTab = 'packs' | 'preset' | 'scratchpad';
 

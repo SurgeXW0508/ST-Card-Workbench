@@ -1312,8 +1312,17 @@ function selectSubTab(tab: AssetSubTab): void {
   activeSubTab.value = tab;
 }
 
+function openWorldbookEntry(uid: number): void {
+  activeSubTab.value = 'worldbook';
+  const entry = worldbookEntries.value.find((e) => e.uid === uid);
+  if (entry) {
+    startEditWorldbookEntry(entry);
+  }
+}
+
 defineExpose({
   selectSubTab,
+  openWorldbookEntry,
 });
 </script>
 

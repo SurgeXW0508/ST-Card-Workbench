@@ -13,7 +13,7 @@ import PresetLensPane from './components/PresetLensPane.vue';
 import PromptPacksPane from './components/PromptPacksPane.vue';
 import ScratchpadPane from './components/ScratchpadPane.vue';
 
-// Lazy-loaded heavy Phase 2 & Phase 3 panes (pay at point of use, deterministic [name].chunk.js)
+// Lazy-loaded heavy Phase 2, Phase 3 & Phase 4 panes (pay at point of use, deterministic [name].chunk.js)
 const AssetsWorkspacePane = defineAsyncComponent(
   () => import('./components/AssetsWorkspacePane.vue'),
 );
@@ -22,6 +22,9 @@ const StagingDiffPane = defineAsyncComponent(
 );
 const SandboxPreviewPane = defineAsyncComponent(
   () => import('./components/SandboxPreviewPane.vue'),
+);
+const LiveAuditionPane = defineAsyncComponent(
+  () => import('./components/LiveAuditionPane.vue'),
 );
 
 const props = defineProps<{
@@ -38,9 +41,13 @@ const activeRightTab = ref<WorkbenchRightTab>('assets');
 const activeConfigSubTab = ref<ConfigSubTab>('packs');
 const showCardPicker = ref(false);
 const pendingGuardedAction = ref<(() => void | Promise<void>) | null>(null);
+const pendingOpenWbUid = ref<number | null>(null);
 
 const chatPaneRef = ref<InstanceType<typeof ChatPane> | null>(null);
-const assetsPaneRef = ref<{ selectSubTab?: (tab: AssetSubTab) => void } | null>(null);
+const assetsPaneRef = ref<{
+  selectSubTab?: (tab: AssetSubTab) => void;
+  openWorldbookEntry?: (uid: number) => void;
+} | null>(null);
 
 let mediaQueryList: MediaQueryList | null = null;
 
@@ -91,6 +98,7 @@ function handleViewportChange(ev?: MediaQueryListEvent): void {
 
 function handleKeydown(ev: KeyboardEvent): void {
   if (ev.key !== 'Escape') return;
+  if (props.store.isMinimizedPill.value) return;
   if (showCardPicker.value) {
     showCardPicker.value = false;
     return;
@@ -131,10 +139,11 @@ const isDualPane = computed(
   () => !isMobileViewport.value && props.store.layoutMode.value === 'full',
 );
 
-// Lazy activation + v-show keep-alive for Assets/Diff/Preview tabs (§2.7 draft preservation)
+// Lazy activation + v-show keep-alive for Assets/Diff/Preview/Audition tabs (§2.4 & §2.7)
 const hasOpenedAssetsPane = ref(false);
 const hasOpenedDiffPane = ref(false);
 const hasOpenedPreviewPane = ref(false);
+const hasOpenedAuditionPane = ref(false);
 
 watch(
   () => [isDualPane.value, activeRightTab.value, activeSingleTab.value] as const,
@@ -148,15 +157,52 @@ watch(
     if ((dual && rightTab === 'preview') || (!dual && singleTab === 'preview')) {
       hasOpenedPreviewPane.value = true;
     }
+    if ((dual && rightTab === 'audition') || (!dual && singleTab === 'audition')) {
+      hasOpenedAuditionPane.value = true;
+    }
   },
   { immediate: true },
 );
 
+watch(
+  () => [assetsPaneRef.value, pendingOpenWbUid.value] as const,
+  ([pane, uid]) => {
+    if (pane?.openWorldbookEntry && uid !== null) {
+      pendingOpenWbUid.value = null;
+      pane.openWorldbookEntry(uid);
+    }
+  },
+);
+
+watch(
+  () => props.store.layoutMode.value,
+  (next, prev) => {
+    if (prev === 'full' && next === 'docked' && activeRightTab.value === 'audition') {
+      activeSingleTab.value = 'audition';
+    }
+  },
+);
+
 const overlayModeClass = computed(() => {
   if (isMobileViewport.value) return 'st-cw-overlay--full';
-  return props.store.layoutMode.value === 'docked'
-    ? 'st-cw-overlay--docked'
-    : 'st-cw-overlay--full';
+  if (props.store.layoutMode.value === 'docked') {
+    return [
+      'st-cw-overlay--docked',
+      `st-cw-overlay--dock-${props.store.dockedWidthPreset.value}`,
+    ];
+  }
+  return 'st-cw-overlay--full';
+});
+
+const isMinimized = computed(() => props.store.isMinimizedPill.value);
+
+const minimizedPillLabel = computed(() => {
+  const floor = props.store.hostLiveChat.value.latestFloorIndex;
+  const floorSuffix = floor >= 0 ? ` · #${floor}` : '';
+  if (props.store.isBoundCardInLiveAudition.value) {
+    return `试演中${floorSuffix}`;
+  }
+  return `写卡工作台${floorSuffix}`;
 });
 
 function toggleDesktopLayout(): void {
@@ -187,12 +233,32 @@ async function openAssetsSubTab(subTab: AssetSubTab): Promise<void> {
   assetsPaneRef.value?.selectSubTab?.(subTab);
 }
 
+async function openWorldbookEntryInAssets(uid: number): Promise<void> {
+  props.store.assetEditorDraft.activeSubTab = 'worldbook';
+  pendingOpenWbUid.value = uid;
+  openTab('assets');
+  await nextTick();
+  if (assetsPaneRef.value?.openWorldbookEntry && pendingOpenWbUid.value === uid) {
+    pendingOpenWbUid.value = null;
+    assetsPaneRef.value.openWorldbookEntry(uid);
+  }
+}
+
+function handleReloadScriptsFromBanner(): void {
+  guardUnsavedAction(async () => {
+    await props.store.reloadAuditionScripts();
+  });
+}
+
 function handleInsertToChat(text: string): void {
   const current = props.store.draftInput.value;
   props.store.draftInput.value = current.trim()
     ? `${current.replace(/\s+$/, '')}\n\n${text}`
     : text;
 
+  if (props.store.isMinimizedPill.value) {
+    props.store.setMinimizedPill(false);
+  }
   if (!isDualPane.value) {
     activeSingleTab.value = 'chat';
   }
@@ -203,6 +269,9 @@ function handleInsertToChat(text: string): void {
 
 function handleSendToChat(text: string): void {
   if (!text.trim()) return;
+  if (props.store.isMinimizedPill.value) {
+    props.store.setMinimizedPill(false);
+  }
   if (!isDualPane.value) {
     activeSingleTab.value = 'chat';
   }
@@ -232,7 +301,29 @@ const boundCardLabel = computed(() => {
 </script>
 
 <template>
+  <!-- Minimized Floating Edge Pill (Desktop Docked) / Emergency Capsule (Mobile < 1024px) -->
+  <button
+    v-if="isMinimized"
+    type="button"
+    class="st-cw-minimized-pill"
+    :class="isMobileViewport ? 'st-cw-minimized-pill--mobile' : 'st-cw-minimized-pill--edge'"
+    :title="`点击展开写卡工作台（${minimizedPillLabel}）`"
+    :aria-label="`展开写卡工作台：${minimizedPillLabel}`"
+    @click="store.setMinimizedPill(false)"
+  >
+    <span
+      class="st-cw-status-dot"
+      :class="store.isBoundCardInLiveAudition.value ? 'st-cw-status-dot--live' : 'st-cw-status-dot--accent'"
+      aria-hidden="true"
+    />
+    <span class="st-cw-minimized-pill-text">{{ minimizedPillLabel }}</span>
+    <span v-if="store.pendingDiffCount.value > 0" class="st-cw-badge st-cw-badge--success">
+      {{ store.pendingDiffCount.value }}
+    </span>
+  </button>
+
   <div
+    v-show="!isMinimized"
     class="st-cw-overlay"
     :class="overlayModeClass"
     role="dialog"
@@ -294,6 +385,62 @@ const boundCardLabel = computed(() => {
             @click="handleRequestRefresh"
           >
             🔄 刷新
+          </button>
+
+          <!-- Desktop Docked Width Presets & Collapse-to-Edge-Pill (§1.2 item 2) -->
+          <div
+            v-if="!isMobileViewport && store.layoutMode.value === 'docked'"
+            class="st-cw-dock-widths"
+            role="group"
+            aria-label="侧边停靠宽度档位"
+          >
+            <button
+              type="button"
+              class="st-cw-dock-width-btn"
+              :class="{ 'st-cw-dock-width-btn--active': store.dockedWidthPreset.value === 'compact' }"
+              title="紧凑停靠宽度"
+              @click="store.setDockedWidthPreset('compact')"
+            >
+              紧凑
+            </button>
+            <button
+              type="button"
+              class="st-cw-dock-width-btn"
+              :class="{ 'st-cw-dock-width-btn--active': store.dockedWidthPreset.value === 'standard' }"
+              title="标准停靠宽度"
+              @click="store.setDockedWidthPreset('standard')"
+            >
+              标准
+            </button>
+            <button
+              type="button"
+              class="st-cw-dock-width-btn"
+              :class="{ 'st-cw-dock-width-btn--active': store.dockedWidthPreset.value === 'wide' }"
+              title="宽展停靠宽度"
+              @click="store.setDockedWidthPreset('wide')"
+            >
+              宽展
+            </button>
+          </div>
+
+          <button
+            v-if="!isMobileViewport && store.layoutMode.value === 'docked'"
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            title="收折为右侧贴边浮标，不遮挡左侧酒馆聊天区"
+            @click="store.setMinimizedPill(true)"
+          >
+            ⇥ 收折浮标
+          </button>
+
+          <button
+            v-if="isMobileViewport && store.isBoundCardInLiveAudition.value"
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+            title="收起为角落悬浮胶囊，返回试演聊天"
+            @click="store.setMinimizedPill(true)"
+          >
+            ↩ 返回试演
           </button>
 
           <button
@@ -387,17 +534,28 @@ const boundCardLabel = computed(() => {
           </div>
         </div>
 
-        <!-- Active Host Character tavern_helper Reload Warning (§2.1 item 3) -->
+        <!-- Active Host Character tavern_helper Reload Warning (§2.1 item 3 + Phase 4 One-Click Hot Reload) -->
         <div v-if="store.activeCharScriptReloadNotice.value" style="padding: 8px 12px 0;">
           <div class="st-cw-banner st-cw-banner--warn">
             <span>⚠️ {{ store.activeCharScriptReloadNotice.value }}</span>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-              @click="store.dismissActiveCharScriptReloadNotice()"
-            >
-              我知道了
-            </button>
+            <div class="st-cw-toolbar-row">
+              <button
+                v-if="store.isBoundCardInLiveAudition.value"
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                :disabled="store.isWritingAsset.value || store.hostLiveChat.value.isHostGenerating"
+                @click="handleReloadScriptsFromBanner"
+              >
+                ⚡ 重载脚本并刷新试演
+              </button>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+                @click="store.dismissActiveCharScriptReloadNotice()"
+              >
+                我知道了
+              </button>
+            </div>
           </div>
         </div>
 
@@ -451,6 +609,19 @@ const boundCardLabel = computed(() => {
               <button
                 type="button"
                 class="st-cw-tab"
+                :class="{ 'st-cw-tab--active': activeRightTab === 'audition' }"
+                @click="activeRightTab = 'audition'"
+              >
+                🧪 试演
+                <span
+                  v-if="store.isBoundCardInLiveAudition.value"
+                  class="st-cw-status-dot st-cw-status-dot--live"
+                  aria-hidden="true"
+                />
+              </button>
+              <button
+                type="button"
+                class="st-cw-tab"
                 :class="{ 'st-cw-tab--active': activeRightTab === 'config' }"
                 @click="activeRightTab = 'config'"
               >
@@ -487,6 +658,17 @@ const boundCardLabel = computed(() => {
                 @open-card-picker="handleOpenCardPicker"
                 @open-diff="openTab('diff')"
                 @open-mvu="openAssetsSubTab('mvu')"
+                @insert-to-chat="handleInsertToChat"
+                @send-to-chat="handleSendToChat"
+              />
+              <LiveAuditionPane
+                v-if="hasOpenedAuditionPane"
+                v-show="activeRightTab === 'audition'"
+                :store="store"
+                :is-mobile-viewport="isMobileViewport"
+                :guard-unsaved="guardUnsavedAction"
+                @open-card-picker="handleOpenCardPicker"
+                @open-worldbook-entry="openWorldbookEntryInAssets"
                 @insert-to-chat="handleInsertToChat"
                 @send-to-chat="handleSendToChat"
               />
@@ -576,6 +758,19 @@ const boundCardLabel = computed(() => {
             <button
               type="button"
               class="st-cw-tab"
+              :class="{ 'st-cw-tab--active': activeSingleTab === 'audition' }"
+              @click="activeSingleTab = 'audition'"
+            >
+              🧪 试演
+              <span
+                v-if="store.isBoundCardInLiveAudition.value"
+                class="st-cw-status-dot st-cw-status-dot--live"
+                aria-hidden="true"
+              />
+            </button>
+            <button
+              type="button"
+              class="st-cw-tab"
               :class="{ 'st-cw-tab--active': activeSingleTab === 'config' }"
               @click="activeSingleTab = 'config'"
             >
@@ -624,6 +819,17 @@ const boundCardLabel = computed(() => {
                 @open-card-picker="handleOpenCardPicker"
                 @open-diff="openTab('diff')"
                 @open-mvu="openAssetsSubTab('mvu')"
+                @insert-to-chat="handleInsertToChat"
+                @send-to-chat="handleSendToChat"
+              />
+              <LiveAuditionPane
+                v-if="hasOpenedAuditionPane"
+                v-show="activeSingleTab === 'audition'"
+                :store="store"
+                :is-mobile-viewport="isMobileViewport"
+                :guard-unsaved="guardUnsavedAction"
+                @open-card-picker="handleOpenCardPicker"
+                @open-worldbook-entry="openWorldbookEntryInAssets"
                 @insert-to-chat="handleInsertToChat"
                 @send-to-chat="handleSendToChat"
               />

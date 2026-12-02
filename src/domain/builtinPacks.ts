@@ -133,6 +133,12 @@ const BUILTIN_PACK_TEMPLATES: readonly PromptPack[] = [
         prompt: '请针对以下跨资产路径体检发现的未定义变量路径，核对 Schema 并给出最小修复补丁提案：\n',
         action: 'fill',
       },
+      {
+        id: 'qp_live_audition_diagnose',
+        label: '🧪 诊断本轮实机问题',
+        prompt: '请根据以下实机试演现场抓取的楼层变量变化、`<UpdateVariable>` 语句与世界书干跑命中情况，定位异常根因并在改卡模式下给出最小 `<cw_patch>` 修复提案：\n',
+        action: 'fill',
+      },
     ],
     builtin: true,
     updatedAt: 1,

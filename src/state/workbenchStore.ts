@@ -8,6 +8,7 @@ import type {
   CardSnapshotDocument,
   CardSnapshotIndex,
   CharacterListItem,
+  DockedWidthPreset,
   MvuCdnPreference,
   NormalizedCardScript,
   PresetLensProfile,
@@ -92,6 +93,12 @@ import {
   type ProtocolContinuationConfig,
 } from '@/services/generationRunner';
 import { HostAssetBridge, UNCONFIRMED_READBACK_PREFIX } from '@/services/hostAssetBridge';
+import {
+  HostAuditionBridge,
+  type AuditionActionOutcome,
+  type AuditionReturnBookmark,
+  type HostLiveChatSummary,
+} from '@/services/hostAuditionBridge';
 import {
   getHostWorkbenchSettings,
   notifyHost,
@@ -228,6 +235,33 @@ export interface WorkbenchStoreDeps {
   hostAssetBridge?: HostAssetBridge;
   storageFactory?: (mode: StorageMode) => WorkbenchStorageProvider;
   storagePreferenceDeps?: StoragePreferenceDeps;
+  hostAuditionBridge?: HostAuditionBridge;
+}
+
+const DOCKED_WIDTH_STORAGE_KEY = 'st_cw_docked_width_v1';
+
+function readDockedWidthPreference(): DockedWidthPreset {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const val = localStorage.getItem(DOCKED_WIDTH_STORAGE_KEY);
+      if (val === 'compact' || val === 'standard' || val === 'wide') {
+        return val;
+      }
+    }
+  } catch {
+    // Ignore restricted storage environments
+  }
+  return 'standard';
+}
+
+function writeDockedWidthPreference(preset: DockedWidthPreset): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(DOCKED_WIDTH_STORAGE_KEY, preset);
+    }
+  } catch {
+    // Ignore restricted storage environments
+  }
 }
 
 function createId(prefix: string): string {
@@ -272,6 +306,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   const presetSync = deps.presetSync ?? new HostPresetSync();
   const transferService = deps.transferService ?? defaultAssetTransferService;
   const hostAssetBridge = deps.hostAssetBridge ?? new HostAssetBridge();
+  const hostAuditionBridge =
+    deps.hostAuditionBridge ?? new HostAuditionBridge({ hostAssetBridge });
   const storageFactory = deps.storageFactory ?? createStorageProvider;
   const storagePrefDeps = deps.storagePreferenceDeps;
   const generationRunner = new GenerationRunner(channel);
@@ -281,6 +317,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   const storageMode = ref<StorageMode>(initialStorageMode);
   const layoutMode = ref<WorkbenchLayoutMode>(hostSettings.layoutMode);
+  const dockedWidthPreset = ref<DockedWidthPreset>(readDockedWidthPreference());
+  const isMinimizedPill = ref(false);
 
   let storage: WorkbenchStorageProvider = storageFactory(initialStorageMode);
   let persistenceQueue = new PersistenceQueue(storage);
@@ -332,11 +370,19 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   // --- Phase 3 Card Scripts & MVU Session State ---
   const activeCharScriptReloadNotice = ref<string | null>(null);
   const unlockedProtectedScriptKeys = reactive(new Set<string>());
+  // --- Phase 4 Live Audition & Host Chat Telemetry State ---
+  const isAuditionBusy = ref(false);
+  const auditionReturnBookmark = ref<AuditionReturnBookmark | null>(null);
+  const auditionError = ref<string | null>(null);
+  const auditionNotice = ref<string | null>(null);
+  const hostLiveChat = ref<HostLiveChatSummary>(hostAuditionBridge.getLiveChatSummary());
+  const hostChatRevision = ref(0);
 
   let disposed = false;
   let disposePromise: Promise<void> | null = null;
   let initPromise: Promise<void> | null = null;
   let unsubscribeHostAssets: (() => void) | null = null;
+  let unsubscribeHostChatEvents: (() => void) | null = null;
   let assetLoadSeq = 0;
   let writeTxWriting = false;
   const activeWriteSettlements = new Set<Promise<unknown>>();
@@ -394,7 +440,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function syncWritingAssetFlag(): void {
-    isWritingAsset.value = writeTxWriting || activeWriteSettlements.size > 0;
+    isWritingAsset.value =
+      writeTxWriting || activeWriteSettlements.size > 0 || isAuditionBusy.value;
   }
 
   let unsubscribeQueue = persistenceQueue.subscribe((snap) => {
@@ -1328,11 +1375,41 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   // --- Host Asset Event Subscriptions (Mount-scoped, zero idle footprint) ---
 
+  function refreshHostLiveChatSummary(): void {
+    hostLiveChat.value = hostAuditionBridge.getLiveChatSummary();
+    activeHostCharacter.value = hostAssetBridge.getActiveHostCharacter();
+  }
+
+  function ensureHostChatEventSubscription(): void {
+    if (unsubscribeHostChatEvents) return;
+    refreshHostLiveChatSummary();
+    unsubscribeHostChatEvents = hostAuditionBridge.subscribeHostChatEvents({
+      onChatActivity: (summary) => {
+        if (disposed) return;
+        hostLiveChat.value = summary;
+        activeHostCharacter.value = hostAssetBridge.getActiveHostCharacter();
+        hostChatRevision.value += 1;
+      },
+      onGeneratingStateChange: () => {
+        if (disposed) return;
+        hostLiveChat.value = hostAuditionBridge.getLiveChatSummary();
+      },
+    });
+  }
+
   function ensureHostAssetEventSubscription(): void {
     if (unsubscribeHostAssets) return;
     unsubscribeHostAssets = hostAssetBridge.subscribeHostAssetEvents({
       onCharacterRenamed: (oldAvatar, newAvatar) => {
         if (disposed) return;
+        if (auditionReturnBookmark.value) {
+          if (auditionReturnBookmark.value.targetAvatar === oldAvatar) {
+            auditionReturnBookmark.value.targetAvatar = newAvatar;
+          }
+          if (auditionReturnBookmark.value.originAvatar === oldAvatar) {
+            auditionReturnBookmark.value.originAvatar = newAvatar;
+          }
+        }
         void handleHostCharacterRenamed(oldAvatar, newAvatar);
       },
       onCharacterDeleted: (avatar) => {
@@ -1543,6 +1620,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
           }
         });
         ensureHostAssetEventSubscription();
+        ensureHostChatEventSubscription();
         isLoading.value = false;
       }
     }
@@ -1579,7 +1657,140 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   function setLayoutMode(mode: WorkbenchLayoutMode): void {
     layoutMode.value = mode;
+    if (mode === 'full') {
+      isMinimizedPill.value = false;
+    }
     updateHostWorkbenchSettings({ layoutMode: mode });
+  }
+
+  function setDockedWidthPreset(preset: DockedWidthPreset): void {
+    dockedWidthPreset.value = preset;
+    writeDockedWidthPreference(preset);
+  }
+
+  function setMinimizedPill(minimized: boolean): void {
+    isMinimizedPill.value = minimized;
+  }
+
+  function dismissAuditionFeedback(): void {
+    auditionError.value = null;
+    auditionNotice.value = null;
+  }
+
+  function getHostLiveContext() {
+    return hostAssetBridge.getLiveContext();
+  }
+
+  const isBoundCardActiveInHost = computed(() => {
+    const avatar = boundAsset.value?.avatar;
+    if (!avatar) return false;
+    return !hostLiveChat.value.isGroup && hostLiveChat.value.liveAvatar === avatar;
+  });
+
+  const isBoundCardInLiveAudition = computed(() => {
+    const avatar = boundAsset.value?.avatar;
+    if (!avatar) return false;
+    // Touch reactive hostLiveChat so computed updates whenever host chat changes
+    void hostLiveChat.value.liveChatId;
+    void hostLiveChat.value.liveAvatar;
+    return hostAuditionBridge.isInWorkbenchTestChat(avatar);
+  });
+
+  async function runAuditionOperation(
+    operation: (avatar: string) => Promise<AuditionActionOutcome>,
+  ): Promise<AuditionActionOutcome> {
+    if (disposed) {
+      return { ok: false, error: '工作台已关闭。' };
+    }
+    const avatar = boundAsset.value?.avatar;
+    if (!avatar) {
+      const err = '请先绑定一张目标角色卡后再执行实机试演操作。';
+      auditionError.value = err;
+      return { ok: false, error: err };
+    }
+    if (isWritingAsset.value || isGenerating.value) {
+      const err = '当前有正在进行的资产写入、AI 生成或试演切换，请稍候完成后重试。';
+      auditionError.value = err;
+      return { ok: false, error: err };
+    }
+
+    auditionError.value = null;
+    auditionNotice.value = null;
+    isAuditionBusy.value = true;
+    syncWritingAssetFlag();
+
+    try {
+      const res = await operation(avatar);
+      if (disposed) return res;
+      refreshHostLiveChatSummary();
+      hostChatRevision.value += 1;
+      if (res.ok) {
+        if (res.bookmark !== undefined) {
+          auditionReturnBookmark.value = res.bookmark;
+        }
+        if (res.message) {
+          auditionNotice.value = res.message;
+        }
+      } else {
+        auditionError.value = res.error;
+      }
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!disposed) {
+        auditionError.value = msg;
+      }
+      return { ok: false, error: msg };
+    } finally {
+      isAuditionBusy.value = false;
+      syncWritingAssetFlag();
+    }
+  }
+
+  async function enterLiveAudition(options: { isMobile?: boolean } = {}): Promise<AuditionActionOutcome> {
+    const res = await runAuditionOperation((avatar) =>
+      hostAuditionBridge.enterWorkbenchTestChat(avatar, auditionReturnBookmark.value),
+    );
+    if (res.ok && !disposed) {
+      if (options.isMobile) {
+        isMinimizedPill.value = true;
+      } else {
+        setLayoutMode('docked');
+      }
+    }
+    return res;
+  }
+
+  async function reloadAuditionScripts(): Promise<AuditionActionOutcome> {
+    const res = await runAuditionOperation((avatar) =>
+      hostAuditionBridge.reloadScriptsAndRefreshAudition(avatar),
+    );
+    if (res.ok && !disposed) {
+      activeCharScriptReloadNotice.value = null;
+    }
+    return res;
+  }
+
+  async function resetAuditionTestChat(): Promise<AuditionActionOutcome> {
+    const res = await runAuditionOperation((avatar) =>
+      hostAuditionBridge.resetWorkbenchTestChat(avatar),
+    );
+    if (res.ok && !disposed) {
+      activeCharScriptReloadNotice.value = null;
+    }
+    return res;
+  }
+
+  async function exitLiveAudition(
+    options: { deleteTestChat?: boolean } = {},
+  ): Promise<AuditionActionOutcome> {
+    const res = await runAuditionOperation((avatar) =>
+      hostAuditionBridge.exitAuditionToOrigin(avatar, auditionReturnBookmark.value, options),
+    );
+    if (res.ok && !disposed) {
+      isMinimizedPill.value = false;
+    }
+    return res;
   }
 
   function setPresetSourceMode(mode: PresetSourceMode): void {
@@ -3464,6 +3675,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         unsubscribeHostAssets();
         unsubscribeHostAssets = null;
       }
+      if (unsubscribeHostChatEvents) {
+        unsubscribeHostChatEvents();
+        unsubscribeHostChatEvents = null;
+      }
       await generationRunner.stopAndWait();
 
       while (activeWriteSettlements.size > 0) {
@@ -3484,6 +3699,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       storage.dispose?.();
       unlockedProtectedScriptKeys.clear();
       activeCharScriptReloadNotice.value = null;
+      isMinimizedPill.value = false;
+      auditionReturnBookmark.value = null;
+      auditionError.value = null;
+      auditionNotice.value = null;
     })();
 
     return disposePromise;
@@ -3499,6 +3718,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     saveStatus,
     lastSaveError,
     layoutMode,
+    dockedWidthPreset,
+    isMinimizedPill,
     storageMode,
     generationAvailable,
     generationUnavailableReason,
@@ -3531,6 +3752,14 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     // Phase 3 Card Scripts & MVU state
     activeCharScriptReloadNotice,
 
+    // Phase 4 Live Audition & Host Chat Telemetry state
+    isAuditionBusy,
+    auditionReturnBookmark,
+    auditionError,
+    auditionNotice,
+    hostLiveChat,
+    hostChatRevision,
+
     // Computed
     resolvedPresetName,
     classifiedPreset,
@@ -3550,6 +3779,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     mvuCdnPreference,
     boundAssetBlockReason,
     assembledPreview,
+    isBoundCardActiveInHost,
+    isBoundCardInLiveAudition,
 
     // Actions
     initialize,
@@ -3558,6 +3789,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     flushSaves,
     dispose,
     setLayoutMode,
+    setDockedWidthPreset,
+    setMinimizedPill,
     refreshHostPresets,
     setPresetSourceMode,
     setSelectedNamedPreset,
@@ -3637,6 +3870,15 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     toggleCardScriptUnlock,
     dismissActiveCharScriptReloadNotice,
     updateMvuCdnPreference,
+
+    // Phase 4 Live Audition Actions
+    getHostLiveContext,
+    refreshHostLiveChatSummary,
+    dismissAuditionFeedback,
+    enterLiveAudition,
+    reloadAuditionScripts,
+    resetAuditionTestChat,
+    exitLiveAudition,
   };
 }
 

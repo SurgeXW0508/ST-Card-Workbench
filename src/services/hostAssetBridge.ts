@@ -119,11 +119,56 @@ export class HostAssetBridge {
     return this.getContextFn();
   }
 
+  public getLiveContext(): SillyTavernContext | null {
+    return this.getContextFn();
+  }
+
+  public getFetchImpl(): typeof fetch {
+    return this.fetchImpl;
+  }
+
   private buildJsonHeaders(): Record<string, string> {
     return {
       'Content-Type': 'application/json',
       ...getHostRequestHeaders(this.getContext()),
     };
+  }
+
+  /**
+   * Losslessly updates only a character's `chat` pointer via `/api/characters/merge-attributes`
+   * and syncs the matching in-memory `context.characters[idx].chat` without ever calling
+   * `/api/characters/edit` or triggering UI form reloads (§2.1).
+   */
+  public async updateCharacterChatPointer(avatar: string, chatName: string): Promise<void> {
+    if (!avatar || typeof avatar !== 'string') {
+      throw new Error('更新角色聊天指针失败：缺少 avatar 标识');
+    }
+    this.beginCardWrite(avatar);
+    try {
+      const response = await this.fetchImpl('/api/characters/merge-attributes', {
+        method: 'POST',
+        headers: this.buildJsonHeaders(),
+        body: JSON.stringify({
+          avatar,
+          chat: chatName,
+        }),
+      });
+      if (!response.ok) {
+        const detail = await response.text().catch(() => '');
+        throw new Error(
+          `更新角色「${avatar}」聊天指针失败（HTTP ${response.status}${detail ? `: ${detail.slice(0, 140)}` : ''}）`,
+        );
+      }
+      const ctx = this.getContext();
+      if (Array.isArray(ctx?.characters)) {
+        const idx = ctx.characters.findIndex((c) => c?.avatar === avatar);
+        if (idx >= 0 && ctx.characters[idx]) {
+          ctx.characters[idx].chat = chatName;
+        }
+      }
+    } finally {
+      this.endCardWrite(avatar);
+    }
   }
 
   public getUnsetSentinel(): string {

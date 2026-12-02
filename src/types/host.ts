@@ -90,10 +90,98 @@ export interface LegacyHostWorkbenchSettings extends Partial<WorkbenchHostSettin
   storageMode?: StorageMode;
 }
 
+export interface HostChatMessage {
+  name?: string;
+  is_user?: boolean;
+  is_system?: boolean;
+  mes?: string;
+  send_date?: string | number;
+  swipe_id?: number;
+  swipes?: string[];
+  variables?: Array<Record<string, unknown> | null | undefined>;
+  extra?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface WIGlobalScanData {
+  trigger: string;
+  personaDescription: string;
+  characterDescription: string;
+  characterPersonality: string;
+  characterDepthPrompt: string;
+  scenario: string;
+  creatorNotes: string;
+}
+
+export interface WIPromptEntrySource {
+  world: string;
+  uid: number | string;
+  content: string;
+}
+
+export interface WIPromptExampleSource extends WIPromptEntrySource {
+  position: number;
+}
+
+export interface WIPromptDepthSource {
+  depth: number;
+  role: number;
+  entries: WIPromptEntrySource[];
+}
+
+export interface WIPromptEntrySources {
+  version: 1;
+  before: WIPromptEntrySource[];
+  after: WIPromptEntrySource[];
+  anBefore: WIPromptEntrySource[];
+  anAfter: WIPromptEntrySource[];
+  examples: WIPromptExampleSource[];
+  depth: WIPromptDepthSource[];
+  outlets: Record<string, WIPromptEntrySource[]>;
+}
+
+export interface WIActivatedEntryLike {
+  world?: string;
+  uid?: number | string;
+  comment?: string;
+  content?: string;
+  constant?: boolean;
+  disable?: boolean;
+  key?: string[];
+  keysecondary?: string[];
+  position?: number;
+  depth?: number;
+  role?: number;
+  order?: number;
+  outletName?: string;
+  scanDepth?: number | null;
+  [key: string]: unknown;
+}
+
+export interface WIPromptResult {
+  worldInfoString?: string;
+  worldInfoBefore?: string;
+  worldInfoAfter?: string;
+  worldInfoExamples?: Array<{ position?: number; content?: string }>;
+  worldInfoDepth?: Array<{ depth?: number; role?: number; entries?: string[] }>;
+  anBefore?: string[];
+  anAfter?: string[];
+  outletEntries?: Record<string, string[]>;
+  allActivatedEntries?: Set<WIActivatedEntryLike> | WIActivatedEntryLike[];
+  promptEntrySources?: WIPromptEntrySources;
+}
+
 export interface SillyTavernExtensionSettings {
   character_attachments?: Record<string, CharacterAttachmentPointer[]>;
   character_allowed_regex?: string[];
   st_card_workbench?: LegacyHostWorkbenchSettings;
+  /** Strictly read-only inspection of host World Info global settings; NEVER mutate! */
+  world_info?: {
+    globalSelect?: string[];
+    includeNames?: boolean;
+    depth?: number;
+    [key: string]: unknown;
+  };
   /** Strictly read-only inspection of TavernHelper character script enablement; NEVER mutate! */
   tavern_helper?: {
     script?: {
@@ -113,6 +201,16 @@ export interface SillyTavernContext {
   characters?: RawCharacterCard[];
   characterId?: number | string;
   groupId?: string | null;
+  groups?: Array<{ id?: string; name?: string; chat_id?: string; [key: string]: unknown }>;
+  chat?: HostChatMessage[];
+  chatId?: string;
+  getCurrentChatId?: () => string | undefined;
+  chatMetadata?: Record<string, unknown>;
+  name1?: string;
+  name2?: string;
+  maxContext?: number;
+  streamingProcessor?: { isFinished?: boolean; isStopped?: boolean; [key: string]: unknown } | null;
+  powerUserSettings?: { persona_description?: string; [key: string]: unknown };
   ChatCompletionService?: ChatCompletionServiceApi;
   chatCompletionSettings?: ChatCompletionSettings;
   getChatCompletionModel?: (settings?: ChatCompletionSettings | null) => string;
@@ -125,6 +223,20 @@ export interface SillyTavernContext {
   getCharacters?: () => Promise<void>;
   getOneCharacter?: (avatar: string) => Promise<void>;
   selectCharacterById?: (id: number | string, options?: { switchMenu?: boolean }) => Promise<void>;
+  reloadCurrentChat?: () => Promise<void>;
+  saveChat?: () => Promise<void>;
+  openGroupChat?: (groupId: string, chatId: string) => Promise<void>;
+  executeSlashCommandsWithOptions?: (
+    command: string,
+    options?: Record<string, unknown>,
+  ) => Promise<unknown>;
+  executeSlashCommands?: (command: string) => Promise<unknown>;
+  getWorldInfoPrompt?: (
+    chat: string[],
+    maxContext: number,
+    isDryRun: boolean,
+    globalScanData: WIGlobalScanData,
+  ) => Promise<WIPromptResult>;
   saveWorldInfo?: (name: string, data: RawWorldbookData, immediately?: boolean) => Promise<void>;
   reloadWorldInfoEditor?: (name: string) => void;
   updateWorldInfoList?: () => Promise<void>;

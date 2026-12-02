@@ -619,4 +619,474 @@ describe('§2.7 Unsaved Asset Editor Draft Preservation across Tab Switches & La
     app.unmount();
     await store.dispose();
   });
+
+  it('§2.1: freezes starting cardBaseline on dirty fields so a second plain save after conflict still blocks external overwrites', async () => {
+    const diskCards = new Map<string, RawCharacterCard>([
+      [
+        'Alice.png',
+        {
+          avatar: 'Alice.png',
+          name: 'Alice',
+          description: 'V0',
+          first_mes: 'Hello!',
+          data: {
+            name: 'Alice',
+            description: 'V0',
+            first_mes: 'Hello!',
+            creator: 'Author0',
+            alternate_greetings: ['Alt0'],
+            extensions: { world: 'Alice_WB', regex_scripts: [] },
+          },
+        },
+      ],
+    ]);
+    const diskWbs = new Map<string, RawWorldbookData>([
+      ['Alice_WB', { entries: {} }],
+    ]);
+
+    function applyMerge(target: Record<string, unknown>, patch: Record<string, unknown>) {
+      for (const [k, v] of Object.entries(patch)) {
+        if (k === 'avatar') continue;
+        if (v === DEFAULT_UNSET_SENTINEL) {
+          delete target[k];
+        } else if (Array.isArray(v)) {
+          target[k] = JSON.parse(JSON.stringify(v));
+        } else if (v && typeof v === 'object') {
+          if (!target[k] || typeof target[k] !== 'object' || Array.isArray(target[k])) {
+            target[k] = {};
+          }
+          applyMerge(target[k] as Record<string, unknown>, v as Record<string, unknown>);
+        } else {
+          target[k] = v;
+        }
+      }
+    }
+
+    let mergeCallCount = 0;
+    const context: SillyTavernContext = {
+      characters: [{ avatar: 'Alice.png', name: 'Alice' }],
+      constants: { unset: DEFAULT_UNSET_SENTINEL },
+      getRequestHeaders: () => ({}),
+      updateWorldInfoList: vi.fn(async () => undefined),
+      getWorldInfoNames: () => ['Alice_WB'],
+      saveWorldInfo: vi.fn(async (name: string, data: RawWorldbookData) => {
+        diskWbs.set(name, JSON.parse(JSON.stringify(data)));
+      }),
+      reloadWorldInfoEditor: vi.fn(),
+      getOneCharacter: vi.fn(async () => undefined),
+      getCharacters: vi.fn(async () => undefined),
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (url === '/api/settings/get') {
+        return new Response(JSON.stringify({ world_names: ['Alice_WB'] }), { status: 200 });
+      }
+      if (url === '/api/characters/get') {
+        const c = diskCards.get(body.avatar_url);
+        return c ? new Response(JSON.stringify(c), { status: 200 }) : new Response('404', { status: 404 });
+      }
+      if (url === '/api/characters/merge-attributes') {
+        mergeCallCount++;
+        const c = diskCards.get(body.avatar);
+        if (!c) return new Response('404', { status: 404 });
+        applyMerge(c as Record<string, unknown>, body);
+        return new Response('OK', { status: 200 });
+      }
+      if (url === '/api/worldinfo/get') {
+        return new Response(JSON.stringify(diskWbs.get(body.name) ?? { entries: {} }), { status: 200 });
+      }
+      return new Response('404', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const bridge = new HostAssetBridge({ fetchImpl, getContext: () => context });
+    const store = createWorkbenchStore({
+      hostAssetBridge: bridge,
+      storageFactory: () => createMemoryStorage(),
+    });
+    await store.initialize();
+    await store.bindActiveThreadToExistingCard('Alice.png', 'Alice');
+
+    const app = createApp(WorkbenchApp, { store });
+    app.mount(mountEl);
+    await flushUi(10);
+
+    const findButton = (snippet: string): HTMLButtonElement => {
+      const btn = Array.from(mountEl.querySelectorAll('button')).find((b) =>
+        (b.textContent ?? '').includes(snippet),
+      );
+      if (!btn) throw new Error(`Button not found: ${snippet}`);
+      return btn;
+    };
+
+    // 1. User edits description (V0 -> V1) and alternate_greetings[0] (Alt0 -> Alt1)
+    const descTa = Array.from(mountEl.querySelectorAll('textarea')).find((el) => el.value === 'V0')!;
+    descTa.value = 'V1';
+    descTa.dispatchEvent(new Event('input', { bubbles: true }));
+    store.assetEditorDraft.cardDraft.alternate_greetings[0] = 'Alt1';
+    await flushUi();
+    expect(store.assetEditorDraft.cardBaseline.description).toBe('V0');
+    expect(store.assetEditorDraft.cardBaseline.alternate_greetings).toEqual(['Alt0']);
+    expect(store.hasUnsavedAssetDrafts.value).toBe(true);
+
+    // 2. External SillyTavern edits description to V2, alternate_greetings[0] to Alt2, and clean creator to AuthorExt
+    const diskCard = diskCards.get('Alice.png')!;
+    diskCard.description = 'V2';
+    diskCard.data!.description = 'V2';
+    diskCard.data!.alternate_greetings = ['Alt2'];
+    diskCard.data!.creator = 'AuthorExt';
+
+    // 3. First plain click on "保存角色卡修改" -> conflict; disk remains V2; dirty baselines stay frozen at V0 / Alt0
+    findButton('保存角色卡修改').click();
+    await flushUi(10);
+
+    expect(store.lastWriteOutcome.value?.status).toBe('conflict');
+    expect(mergeCallCount).toBe(0);
+    expect(diskCards.get('Alice.png')!.data?.description).toBe('V2');
+    expect(diskCards.get('Alice.png')!.data?.alternate_greetings).toEqual(['Alt2']);
+    expect(store.assetEditorDraft.cardDraft.description).toBe('V1');
+    expect(store.assetEditorDraft.cardBaseline.description).toBe('V0');
+    expect(store.assetEditorDraft.cardDraft.alternate_greetings).toEqual(['Alt1']);
+    expect(store.assetEditorDraft.cardBaseline.alternate_greetings).toEqual(['Alt0']);
+    // Clean sibling field advances both draft and baseline to external value
+    expect(store.assetEditorDraft.cardDraft.creator).toBe('AuthorExt');
+    expect(store.assetEditorDraft.cardBaseline.creator).toBe('AuthorExt');
+
+    // 4. Second plain click on "保存角色卡修改" (WITHOUT clicking force-overwrite) -> STILL conflict & disk STILL V2!
+    findButton('保存角色卡修改').click();
+    await flushUi(10);
+
+    expect(store.lastWriteOutcome.value?.status).toBe('conflict');
+    expect(mergeCallCount).toBe(0);
+    expect(diskCards.get('Alice.png')!.data?.description).toBe('V2');
+    expect(diskCards.get('Alice.png')!.data?.alternate_greetings).toEqual(['Alt2']);
+    expect(store.assetEditorDraft.cardBaseline.description).toBe('V0');
+    expect(store.assetEditorDraft.cardBaseline.alternate_greetings).toEqual(['Alt0']);
+
+    // 5. Explicit click on "3. 强制覆盖冲突项" -> writes V1 / Alt1 and aligns baseline cleanly
+    findButton('3. 强制覆盖冲突项').click();
+    await flushUi(10);
+
+    expect(store.lastWriteOutcome.value?.status).toBe('ok');
+    expect(mergeCallCount).toBe(1);
+    expect(diskCards.get('Alice.png')!.data?.description).toBe('V1');
+    expect(diskCards.get('Alice.png')!.data?.alternate_greetings).toEqual(['Alt1']);
+    expect(diskCards.get('Alice.png')!.data?.creator).toBe('AuthorExt');
+    expect(store.assetEditorDraft.cardDraft.description).toBe('V1');
+    expect(store.assetEditorDraft.cardBaseline.description).toBe('V1');
+    expect(store.assetEditorDraft.cardDraft.alternate_greetings).toEqual(['Alt1']);
+    expect(store.assetEditorDraft.cardBaseline.alternate_greetings).toEqual(['Alt1']);
+    expect(store.hasUnsavedAssetDrafts.value).toBe(false);
+
+    app.unmount();
+    await store.dispose();
+  });
+
+  it('§2.2: locks worldbook drafts to originating wbOwnerName across external rebind and unbind so saves trigger cross-worldbook conflict without corrupting WB_B', async () => {
+    const diskCards = new Map<string, RawCharacterCard>([
+      [
+        'Alice.png',
+        {
+          avatar: 'Alice.png',
+          name: 'Alice',
+          description: 'Alice Bio',
+          first_mes: 'Hello!',
+          data: {
+            name: 'Alice',
+            description: 'Alice Bio',
+            first_mes: 'Hello!',
+            creator: 'Author0',
+            alternate_greetings: [],
+            extensions: { world: 'WB_A', regex_scripts: [] },
+          },
+        },
+      ],
+    ]);
+    const diskWbs = new Map<string, RawWorldbookData>([
+      [
+        'WB_A',
+        {
+          entries: {
+            '0': {
+              uid: 0,
+              comment: 'Entry A0',
+              content: 'Original Content A0',
+              key: ['alpha'],
+              keysecondary: [],
+              constant: false,
+              selective: true,
+              selectiveLogic: 0,
+              order: 100,
+              position: 0,
+              depth: 4,
+              role: 0,
+              disable: false,
+              excludeRecursion: false,
+              preventRecursion: false,
+              delayUntilRecursion: false,
+              scanDepth: null,
+            },
+          },
+        },
+      ],
+      [
+        'WB_B',
+        {
+          entries: {
+            '0': {
+              uid: 0,
+              comment: 'Entry B0',
+              content: 'Original Content B0',
+              key: ['beta'],
+              keysecondary: [],
+              constant: false,
+              selective: true,
+              selectiveLogic: 0,
+              order: 100,
+              position: 0,
+              depth: 4,
+              role: 0,
+              disable: false,
+              excludeRecursion: false,
+              preventRecursion: false,
+              delayUntilRecursion: false,
+              scanDepth: null,
+            },
+          },
+        },
+      ],
+    ]);
+
+    function applyMerge(target: Record<string, unknown>, patch: Record<string, unknown>) {
+      for (const [k, v] of Object.entries(patch)) {
+        if (k === 'avatar') continue;
+        if (v === DEFAULT_UNSET_SENTINEL) {
+          delete target[k];
+        } else if (Array.isArray(v)) {
+          target[k] = JSON.parse(JSON.stringify(v));
+        } else if (v && typeof v === 'object') {
+          if (!target[k] || typeof target[k] !== 'object' || Array.isArray(target[k])) {
+            target[k] = {};
+          }
+          applyMerge(target[k] as Record<string, unknown>, v as Record<string, unknown>);
+        } else {
+          target[k] = v;
+        }
+      }
+    }
+
+    const saveWorldInfoMock = vi.fn(async (name: string, data: RawWorldbookData) => {
+      diskWbs.set(name, JSON.parse(JSON.stringify(data)));
+    });
+
+    const context: SillyTavernContext = {
+      characters: [{ avatar: 'Alice.png', name: 'Alice' }],
+      constants: { unset: DEFAULT_UNSET_SENTINEL },
+      getRequestHeaders: () => ({}),
+      updateWorldInfoList: vi.fn(async () => undefined),
+      getWorldInfoNames: () => Array.from(diskWbs.keys()),
+      saveWorldInfo: saveWorldInfoMock,
+      reloadWorldInfoEditor: vi.fn(),
+      getOneCharacter: vi.fn(async () => undefined),
+      getCharacters: vi.fn(async () => undefined),
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (url === '/api/settings/get') {
+        return new Response(JSON.stringify({ world_names: Array.from(diskWbs.keys()) }), { status: 200 });
+      }
+      if (url === '/api/characters/get') {
+        const c = diskCards.get(body.avatar_url);
+        return c ? new Response(JSON.stringify(c), { status: 200 }) : new Response('404', { status: 404 });
+      }
+      if (url === '/api/characters/merge-attributes') {
+        const c = diskCards.get(body.avatar);
+        if (!c) return new Response('404', { status: 404 });
+        applyMerge(c as Record<string, unknown>, body);
+        return new Response('OK', { status: 200 });
+      }
+      if (url === '/api/worldinfo/get') {
+        const wb = diskWbs.get(body.name);
+        return wb ? new Response(JSON.stringify(wb), { status: 200 }) : new Response('404', { status: 404 });
+      }
+      if (url === '/api/worldinfo/edit') {
+        diskWbs.set(body.name, JSON.parse(JSON.stringify(body.data)));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response('404', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const bridge = new HostAssetBridge({ fetchImpl, getContext: () => context });
+    const store = createWorkbenchStore({
+      hostAssetBridge: bridge,
+      storageFactory: () => createMemoryStorage(),
+    });
+    await store.initialize();
+    await store.bindActiveThreadToExistingCard('Alice.png', 'Alice');
+
+    const app = createApp(WorkbenchApp, { store });
+    app.mount(mountEl);
+    await flushUi(10);
+
+    const findButton = (snippet: string): HTMLButtonElement => {
+      const btn = Array.from(mountEl.querySelectorAll('button')).find((b) =>
+        (b.textContent ?? '').includes(snippet),
+      );
+      if (!btn) throw new Error(`Button not found: ${snippet}`);
+      return btn;
+    };
+
+    const findExactButton = (label: string): HTMLButtonElement => {
+      const btn = Array.from(mountEl.querySelectorAll('button')).find(
+        (b) => (b.textContent ?? '').trim() === label,
+      );
+      if (!btn) throw new Error(`Exact button not found: ${label}`);
+      return btn;
+    };
+
+    // --- Scenario A: "+ 新建条目" opened on WB_A -> external rebind to WB_B -> Card save reload -> Save hits conflict ---
+    findButton('主世界书').click();
+    await flushUi();
+    findButton('+ 新建条目').click();
+    await flushUi();
+
+    store.assetEditorDraft.wbDraftForm.comment = 'Draft For WB_A';
+    store.assetEditorDraft.wbDraftForm.keyText = 'secret';
+    store.assetEditorDraft.wbDraftForm.content = 'Must never leak into WB_B';
+    await flushUi();
+    expect(store.assetEditorDraft.wbOwnerName).toBe('WB_A');
+
+    // External SillyTavern rebinds Alice.png from WB_A to WB_B
+    diskCards.get('Alice.png')!.data!.extensions!.world = 'WB_B';
+
+    // Save a clean Card field (triggers same-card asset refresh to WB_B while keeping worldbook draft!)
+    findButton('角色卡').click();
+    await flushUi();
+    store.assetEditorDraft.cardDraft.creator = 'Author1';
+    await flushUi();
+    findButton('保存角色卡修改').click();
+    await flushUi(10);
+
+    expect(store.boundAsset.value?.primaryWorldbookName).toBe('WB_B');
+    expect(store.assetEditorDraft.editingWbUid).toBe('new');
+    expect(store.assetEditorDraft.wbOwnerName).toBe('WB_A');
+    expect(store.assetEditorDraft.wbDraftForm.content).toBe('Must never leak into WB_B');
+
+    // Switch back to Worldbook tab and click "保存条目" -> MUST return cross-worldbook conflict & ZERO writes to WB_B!
+    findButton('主世界书').click();
+    await flushUi();
+    findButton('保存条目').click();
+    await flushUi(10);
+
+    expect(store.lastWriteOutcome.value?.status).toBe('conflict');
+    if (store.lastWriteOutcome.value?.status === 'conflict') {
+      const reasons = store.lastWriteOutcome.value.conflicts.map((c) => c.reason).join(' | ');
+      expect(reasons).toContain('WB_A');
+      expect(reasons).toContain('WB_B');
+    }
+    expect(saveWorldInfoMock).toHaveBeenCalledTimes(0);
+    expect(Object.keys(diskWbs.get('WB_B')!.entries)).toEqual(['0']);
+    expect(diskWbs.get('WB_B')!.entries['0'].content).toBe('Original Content B0');
+
+    // Cancel closes the editor and realigns wbOwnerName to current bound WB_B
+    findExactButton('取消').click();
+    await flushUi();
+    expect(store.assetEditorDraft.editingWbUid).toBeNull();
+    expect(store.assetEditorDraft.wbOwnerName).toBe('WB_B');
+    expect(store.hasUnsavedAssetDrafts.value).toBe(false);
+
+    // --- Scenario B: Edit existing entry uid=0 on WB_A -> external rebind to WB_B -> conflict -> external unbind -> still visible & conflict ---
+    diskCards.get('Alice.png')!.data!.extensions!.world = 'WB_A';
+    await store.refreshLatestState();
+    await flushUi(10);
+    expect(store.boundAsset.value?.primaryWorldbookName).toBe('WB_A');
+
+    findButton('主世界书').click();
+    await flushUi();
+    findExactButton('编辑').click();
+    await flushUi();
+    expect(store.assetEditorDraft.editingWbUid).toBe(0);
+    expect(store.assetEditorDraft.wbOwnerName).toBe('WB_A');
+
+    store.assetEditorDraft.wbDraftForm.content = 'Edited Content For WB_A Only';
+    await flushUi();
+    expect(store.hasUnsavedAssetDrafts.value).toBe(true);
+
+    // Externally rebind to WB_B (which also has uid=0) and trigger same-card refresh via Card save
+    diskCards.get('Alice.png')!.data!.extensions!.world = 'WB_B';
+    findButton('角色卡').click();
+    await flushUi();
+    store.assetEditorDraft.cardDraft.creator = 'Author2';
+    await flushUi();
+    findButton('保存角色卡修改').click();
+    await flushUi(10);
+
+    expect(store.boundAsset.value?.primaryWorldbookName).toBe('WB_B');
+    expect(store.assetEditorDraft.editingWbUid).toBe(0);
+    expect(store.assetEditorDraft.wbOwnerName).toBe('WB_A');
+
+    findButton('主世界书').click();
+    await flushUi();
+    findButton('保存条目').click();
+    await flushUi(10);
+
+    expect(store.lastWriteOutcome.value?.status).toBe('conflict');
+    if (store.lastWriteOutcome.value?.status === 'conflict') {
+      const reasons = store.lastWriteOutcome.value.conflicts.map((c) => c.reason).join(' | ');
+      expect(reasons).toContain('WB_A');
+      expect(reasons).toContain('WB_B');
+    }
+    expect(saveWorldInfoMock).toHaveBeenCalledTimes(0);
+    expect(diskWbs.get('WB_B')!.entries['0'].content).toBe('Original Content B0');
+
+    // --- Scenario C: External unbind (world = '') must NOT silently drop the dirty draft; editor stays visible & save hits conflict ---
+    diskCards.get('Alice.png')!.data!.extensions!.world = '';
+    findButton('角色卡').click();
+    await flushUi();
+    store.assetEditorDraft.cardDraft.creator = 'Author3';
+    await flushUi();
+    findButton('保存角色卡修改').click();
+    await flushUi(10);
+
+    expect(store.boundAsset.value?.primaryWorldbookStatus).toBe('none');
+    expect(store.boundAsset.value?.primaryWorldbookName).toBe('');
+    expect(store.assetEditorDraft.editingWbUid).toBe(0);
+    expect(store.assetEditorDraft.wbOwnerName).toBe('WB_A');
+    expect(store.assetEditorDraft.wbDraftForm.content).toBe('Edited Content For WB_A Only');
+    expect(store.hasUnsavedAssetDrafts.value).toBe(true);
+
+    // Switch back to Worldbook tab: editor MUST remain visible for viewing/copying/saving!
+    findButton('主世界书').click();
+    await flushUi();
+    expect(mountEl.textContent).toContain('编辑条目 uid=0');
+    const wbTextarea = Array.from(mountEl.querySelectorAll('textarea')).find(
+      (el) => el.value === 'Edited Content For WB_A Only',
+    );
+    expect(wbTextarea).toBeDefined();
+
+    // Clicking "保存条目" while unbound triggers cross-worldbook conflict (WB_A vs 未绑定) with zero writes
+    findButton('保存条目').click();
+    await flushUi(10);
+
+    expect(store.lastWriteOutcome.value?.status).toBe('conflict');
+    if (store.lastWriteOutcome.value?.status === 'conflict') {
+      const reasons = store.lastWriteOutcome.value.conflicts.map((c) => c.reason).join(' | ');
+      expect(reasons).toContain('WB_A');
+      expect(reasons).toContain('未绑定');
+    }
+    expect(saveWorldInfoMock).toHaveBeenCalledTimes(0);
+
+    // Canceling closes the preserved form and realigns wbOwnerName to ''
+    findExactButton('取消').click();
+    await flushUi();
+    expect(store.assetEditorDraft.editingWbUid).toBeNull();
+    expect(store.assetEditorDraft.wbOwnerName).toBe('');
+    expect(store.hasUnsavedAssetDrafts.value).toBe(false);
+
+    app.unmount();
+    await store.dispose();
+  });
 });

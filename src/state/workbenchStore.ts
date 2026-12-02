@@ -485,7 +485,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         assetEditorDraft.wbBaselineEntry,
         assetEditorDraft.wbInitialForm,
         assetEditorDraft.wbDraftForm,
-        assetEditorDraft.wbOwnerName || boundAsset.value.primaryWorldbookName || '',
+        assetEditorDraft.wbOwnerName,
       ) !== null
     );
   }
@@ -566,7 +566,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     // Same thread & same card (`force === false`):
     // Advance baselines and sync ONLY clean fields/sub-editors while preserving unsaved drafts
-    // in sibling sub-tabs (e.g. saving a Regex or Worldbook edit never wipes an unsaved Card description).
+    // and freezing starting conflict baselines on dirty fields (e.g. a second plain save after
+    // conflict still checks against the original baseline instead of silently overwriting).
     const scalarKeys = [
       'description',
       'first_mes',
@@ -577,8 +578,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     for (const k of scalarKeys) {
       if (assetEditorDraft.cardDraft[k] === assetEditorDraft.cardBaseline[k]) {
         assetEditorDraft.cardDraft[k] = fresh[k];
+        assetEditorDraft.cardBaseline[k] = fresh[k];
       }
-      assetEditorDraft.cardBaseline[k] = fresh[k];
     }
 
     const curAlts = assetEditorDraft.cardDraft.alternate_greetings;
@@ -587,14 +588,17 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       curAlts.length === prevAlts.length && curAlts.every((v, i) => v === prevAlts[i]);
     if (altsClean) {
       assetEditorDraft.cardDraft.alternate_greetings = [...fresh.alternate_greetings];
+      assetEditorDraft.cardBaseline.alternate_greetings = [...fresh.alternate_greetings];
     }
-    assetEditorDraft.cardBaseline.alternate_greetings = [...fresh.alternate_greetings];
 
-    // Worldbook sub-editor: preserve dirty form; refresh or close only when clean or unloaded
+    // Worldbook sub-editor: preserve dirty form & locked wbOwnerName (even if externally unbound/missing);
+    // refresh or close only when clean.
     if (asset.primaryWorldbookStatus !== 'loaded' || !asset.worldbook) {
-      assetEditorDraft.editingWbUid = null;
-      assetEditorDraft.wbBaselineEntry = null;
-      assetEditorDraft.wbOwnerName = asset.primaryWorldbookName ?? '';
+      if (!isWorldbookDraftDirty()) {
+        assetEditorDraft.editingWbUid = null;
+        assetEditorDraft.wbBaselineEntry = null;
+        assetEditorDraft.wbOwnerName = asset.primaryWorldbookName ?? '';
+      }
     } else if (typeof assetEditorDraft.editingWbUid === 'number') {
       if (!isWorldbookDraftDirty()) {
         const wbSwitched =

@@ -59,13 +59,20 @@ const activeSubTab = computed<AssetSubTab>({
   },
 });
 const cardDraft = computed(() => draft.cardDraft);
+function closeWorldbookEditor(): void {
+  draft.editingWbUid = null;
+  draft.wbBaselineEntry = null;
+  draft.wbOwnerName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
+}
+
 const editingWbUid = computed<number | 'new' | null>({
   get: () => draft.editingWbUid,
   set: (val) => {
-    draft.editingWbUid = val;
     if (val === null) {
-      draft.wbBaselineEntry = null;
+      closeWorldbookEditor();
+      return;
     }
+    draft.editingWbUid = val;
   },
 });
 const wbDraft = computed(() => draft.wbDraftForm);
@@ -136,7 +143,7 @@ const isWbDirty = computed(() => {
       draft.wbBaselineEntry,
       draft.wbInitialForm,
       draft.wbDraftForm,
-      props.store.boundAsset.value.primaryWorldbookName ?? '',
+      draft.wbOwnerName,
     ) !== null
   );
 });
@@ -440,8 +447,7 @@ function resetScopeAfterManualRetry(scope: 'card' | 'worldbook' | 'regex' | null
   if (scope === 'card') {
     props.store.resetCardSubEditorDraft();
   } else if (scope === 'worldbook') {
-    draft.editingWbUid = null;
-    draft.wbBaselineEntry = null;
+    closeWorldbookEditor();
   } else if (scope === 'regex') {
     draft.editingRegexId = null;
     draft.rxBaselineEntry = null;
@@ -493,7 +499,9 @@ function startEditWorldbookEntry(entry: RawWorldbookEntry): void {
 
 async function saveWorldbookEntry(): Promise<void> {
   const targetAvatar = props.store.boundAsset.value?.avatar;
-  const worldbookName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
+  // Lock save target strictly to the originating worldbook captured when this form opened
+  // so an external rebind/unbind never bypasses diffEngine's cross-worldbook conflict guard.
+  const worldbookName = draft.wbOwnerName;
   const now = Date.now();
 
   if (draft.editingWbUid === 'new') {
@@ -539,8 +547,7 @@ async function saveWorldbookEntry(): Promise<void> {
     };
     const ok = await runManualOps([item], '新增世界书条目前', 'worldbook');
     if (ok) {
-      draft.editingWbUid = null;
-      draft.wbBaselineEntry = null;
+      closeWorldbookEditor();
     }
     return;
   }
@@ -571,8 +578,7 @@ async function saveWorldbookEntry(): Promise<void> {
     };
     const ok = await runManualOps([item], `编辑世界书条目 uid=${uid} 前`, 'worldbook');
     if (ok) {
-      draft.editingWbUid = null;
-      draft.wbBaselineEntry = null;
+      closeWorldbookEditor();
     }
   }
 }
@@ -601,8 +607,7 @@ async function deleteWorldbookEntry(entry: RawWorldbookEntry): Promise<void> {
   };
   const ok = await runManualOps([item], `删除世界书条目 uid=${entry.uid} 前`, 'worldbook');
   if (ok && draft.editingWbUid === entry.uid) {
-    draft.editingWbUid = null;
-    draft.wbBaselineEntry = null;
+    closeWorldbookEditor();
   }
 }
 
@@ -1346,42 +1351,41 @@ defineExpose({
             </div>
           </div>
 
-          <!-- Loaded Primary Worldbook Entries -->
-          <template v-if="store.boundAsset.value.primaryWorldbookStatus === 'loaded'">
-            <div class="st-cw-card">
-              <div class="st-cw-toolbar-row" style="justify-content: space-between;">
-                <div>
-                  <strong>📘 {{ store.boundAsset.value.primaryWorldbookName }}</strong>
-                  <span class="st-cw-badge" style="margin-left: 6px;">{{ worldbookEntries.length }} 条</span>
-                </div>
-                <div class="st-cw-toolbar-row">
-                  <button
-                    type="button"
-                    class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-                    @click="startCreateWorldbookEntry()"
-                  >
-                    + 新建条目
-                  </button>
-                  <button
-                    type="button"
-                    class="st-cw-btn st-cw-btn--sm"
-                    @click="showWorldbookSwitcher = !showWorldbookSwitcher; store.refreshHostWorldbookNames()"
-                  >
-                    换绑世界书
-                  </button>
-                </div>
+          <!-- Loaded Primary Worldbook Header -->
+          <div v-if="store.boundAsset.value.primaryWorldbookStatus === 'loaded'" class="st-cw-card">
+            <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+              <div>
+                <strong>📘 {{ store.boundAsset.value.primaryWorldbookName }}</strong>
+                <span class="st-cw-badge" style="margin-left: 6px;">{{ worldbookEntries.length }} 条</span>
               </div>
-
-              <input
-                v-model="wbSearch"
-                class="st-cw-input"
-                type="search"
-                placeholder="按 uid、标题、关键词或正文筛选条目…"
-              />
+              <div class="st-cw-toolbar-row">
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                  @click="startCreateWorldbookEntry()"
+                >
+                  + 新建条目
+                </button>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm"
+                  @click="showWorldbookSwitcher = !showWorldbookSwitcher; store.refreshHostWorldbookNames()"
+                >
+                  换绑世界书
+                </button>
+              </div>
             </div>
 
-            <!-- Worldbook Entry Editor -->
-            <div v-if="editingWbUid !== null" class="st-cw-card st-cw-card--active">
+            <input
+              v-model="wbSearch"
+              class="st-cw-input"
+              type="search"
+              placeholder="按 uid、标题、关键词或正文筛选条目…"
+            />
+          </div>
+
+          <!-- Worldbook Entry Editor (kept outside loaded guard so dirty drafts survive external unbind/missing) -->
+          <div v-if="editingWbUid !== null" class="st-cw-card st-cw-card--active">
               <div class="st-cw-toolbar-row" style="justify-content: space-between;">
                 <strong>{{ editingWbUid === 'new' ? '新建世界书条目' : `编辑条目 uid=${editingWbUid}` }}</strong>
                 <div class="st-cw-toolbar-row">
@@ -1491,9 +1495,10 @@ defineExpose({
                   <textarea v-model="wbDraft.content" class="st-cw-textarea" rows="7" />
                 </div>
               </div>
-            </div>
+          </div>
 
-            <!-- Entry List -->
+          <!-- Loaded Primary Worldbook Entry List -->
+          <template v-if="store.boundAsset.value.primaryWorldbookStatus === 'loaded'">
             <article v-for="entry in filteredWorldbookEntries" :key="entry.uid" class="st-cw-card">
               <div class="st-cw-card-head">
                 <div>

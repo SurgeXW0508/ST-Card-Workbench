@@ -463,30 +463,6 @@ function isZodSubtreeUnchanged(node: ZodFieldNode): boolean {
   return true;
 }
 
-function reindentMultilineExpr(sourceExpr: string, indentLevel: number): string {
-  const trimmed = sourceExpr.trim();
-  if (!trimmed.includes('\n')) return trimmed;
-  const lines = trimmed.split('\n');
-  let minIndent = Infinity;
-  for (let i = 1; i < lines.length; i++) {
-    if (!lines[i].trim()) continue;
-    const match = lines[i].match(/^[ \t]*/);
-    const len = match ? match[0].length : 0;
-    if (len < minIndent) minIndent = len;
-  }
-  if (!Number.isFinite(minIndent)) minIndent = 0;
-  const targetIndent = '  '.repeat(indentLevel);
-  const out: string[] = [lines[0]];
-  for (let i = 1; i < lines.length; i++) {
-    if (!lines[i].trim()) {
-      out.push('');
-    } else {
-      out.push(`${targetIndent}${lines[i].slice(minIndent)}`);
-    }
-  }
-  return out.join('\n');
-}
-
 function makeRawExprNode(key: string, originalExpr: string): ZodFieldNode {
   const cleaned = stripLeadingTrailingComments(originalExpr);
   const node: ZodFieldNode = {
@@ -500,8 +476,10 @@ function makeRawExprNode(key: string, originalExpr: string): ZodFieldNode {
 
 /**
  * Recursively parses a single Zod expression into a `ZodFieldNode`.
- * Any unrecognized complex chain (e.g. custom `.transform`, `.superRefine`) degrades
- * strictly at the individual node level (`kind: 'raw_expr'`) while preserving sibling nodes!
+ * Enforces a strict 1:1 lossless boundary: any modifier combination that the visual
+ * tree emitter cannot emit 1:1 verbatim (unrecognized chains, `.min`/`.max` combined
+ * with `_.clamp`, out-of-order modifiers, or duplicate single-value modifiers) degrades
+ * strictly at the individual node level (`kind: 'raw_expr'`) while siblings remain editable.
  */
 export function parseZodFieldExpression(key: string, rawExpr: string): ZodFieldNode {
   const cleaned = stripLeadingTrailingComments(rawExpr);
@@ -580,72 +558,63 @@ export function parseZodFieldExpression(key: string, rawExpr: string): ZodFieldN
     return makeRawExprNode(key, cleaned);
   }
 
-  // 2. Parse chain modifiers; any unrecognized modifier degrades ONLY this node to `raw_expr`
-  let explicitMin: number | undefined;
-  let explicitMax: number | undefined;
-  let clampRange: { min: number; max: number } | null = null;
+  // 2. Parse chain modifiers with strict monotonic emitter-stage order & no duplicate single-value calls:
+  //    Stage 1: .int()
+  //    Stage 2: .min()/.max() OR .transform(clamp)  (mutually exclusive; never merge .min/.max with clamp)
+  //    Stage 3: .or(z.literal(...))                 (repeatable)
+  //    Stage 4: .optional()
+  //    Stage 5: .default()/.prefault()
+  //    Stage 6: .describe()
+  let maxStage = 0;
+  let seenInt = false;
+  let seenMin = false;
+  let seenMax = false;
+  let seenClamp = false;
+  let seenOptional = false;
+  let seenDefault = false;
+  let seenDescribe = false;
 
   for (const call of chain.calls) {
-    if (call.method === 'describe') {
-      const parsed = parseJsStringLiteral(call.argsRaw);
-      if (!parsed.ok) return makeRawExprNode(key, cleaned);
-      node.description = parsed.value;
-      continue;
-    }
-
-    if (call.method === 'optional') {
-      if (stripLeadingTrailingComments(call.argsRaw)) return makeRawExprNode(key, cleaned);
-      node.optional = true;
-      continue;
-    }
-
-    if (call.method === 'default' || call.method === 'prefault') {
-      const parsed = parseSafeLiteralValue(call.argsRaw);
-      if (!parsed.ok) return makeRawExprNode(key, cleaned);
-      node.defaultMode = call.method;
-      node.defaultValue = parsed.value;
-      continue;
-    }
-
     if (call.method === 'int' && node.kind === 'number') {
-      if (stripLeadingTrailingComments(call.argsRaw)) return makeRawExprNode(key, cleaned);
+      if (maxStage > 1 || seenInt || stripLeadingTrailingComments(call.argsRaw)) {
+        return makeRawExprNode(key, cleaned);
+      }
+      seenInt = true;
+      maxStage = 1;
       node.isInt = true;
       continue;
     }
 
     if ((call.method === 'min' || call.method === 'max') && node.kind === 'number') {
+      if (maxStage > 2 || seenClamp) return makeRawExprNode(key, cleaned);
       const args = splitTopLevelByComma(call.argsRaw);
-      // Guard (§2.2 item 2): `.min(n, "custom msg")` (>1 arg) degrades safely to `raw_expr`
       if (args.length !== 1) return makeRawExprNode(key, cleaned);
       const parsed = parseSafeLiteralValue(args[0]);
       if (!parsed.ok || typeof parsed.value !== 'number') return makeRawExprNode(key, cleaned);
       if (call.method === 'min') {
-        if (explicitMin !== undefined) return makeRawExprNode(key, cleaned);
-        if (clampRange && clampRange.min !== parsed.value) return makeRawExprNode(key, cleaned);
-        explicitMin = parsed.value;
+        if (seenMin) return makeRawExprNode(key, cleaned);
+        seenMin = true;
         node.min = parsed.value;
       } else {
-        if (explicitMax !== undefined) return makeRawExprNode(key, cleaned);
-        if (clampRange && clampRange.max !== parsed.value) return makeRawExprNode(key, cleaned);
-        explicitMax = parsed.value;
+        if (seenMax) return makeRawExprNode(key, cleaned);
+        seenMax = true;
         node.max = parsed.value;
       }
+      maxStage = 2;
       continue;
     }
 
     if (call.method === 'transform' && node.kind === 'number') {
+      // Strictly forbid combining `.min`/`.max` with `_.clamp` regardless of whether ranges match (§2.2 item 2)
+      if (maxStage > 2 || seenClamp || seenMin || seenMax) {
+        return makeRawExprNode(key, cleaned);
+      }
       const clamp = tryParseClampTransform(call.argsRaw);
-      if (!clamp || clampRange !== null) {
+      if (!clamp) {
         return makeRawExprNode(key, cleaned);
       }
-      // Guard (§2.2 item 2): never allow `_.clamp` to silently override discordant `.min`/`.max`
-      if (
-        (explicitMin !== undefined && explicitMin !== clamp.min) ||
-        (explicitMax !== undefined && explicitMax !== clamp.max)
-      ) {
-        return makeRawExprNode(key, cleaned);
-      }
-      clampRange = clamp;
+      seenClamp = true;
+      maxStage = 2;
       node.min = clamp.min;
       node.max = clamp.max;
       node.clamp = true;
@@ -653,6 +622,7 @@ export function parseZodFieldExpression(key: string, rawExpr: string): ZodFieldN
     }
 
     if (call.method === 'or') {
+      if (maxStage > 3) return makeRawExprNode(key, cleaned);
       const litChain = parseZodCallChain(call.argsRaw);
       if (
         !litChain ||
@@ -671,8 +641,40 @@ export function parseZodFieldExpression(key: string, rawExpr: string): ZodFieldN
       ) {
         return makeRawExprNode(key, cleaned);
       }
+      maxStage = 3;
       if (!node.orLiterals) node.orLiterals = [];
       node.orLiterals.push(litVal.value);
+      continue;
+    }
+
+    if (call.method === 'optional') {
+      if (maxStage > 4 || seenOptional || stripLeadingTrailingComments(call.argsRaw)) {
+        return makeRawExprNode(key, cleaned);
+      }
+      seenOptional = true;
+      maxStage = 4;
+      node.optional = true;
+      continue;
+    }
+
+    if (call.method === 'default' || call.method === 'prefault') {
+      if (maxStage > 5 || seenDefault) return makeRawExprNode(key, cleaned);
+      const parsed = parseSafeLiteralValue(call.argsRaw);
+      if (!parsed.ok) return makeRawExprNode(key, cleaned);
+      seenDefault = true;
+      maxStage = 5;
+      node.defaultMode = call.method;
+      node.defaultValue = parsed.value;
+      continue;
+    }
+
+    if (call.method === 'describe') {
+      if (maxStage > 6 || seenDescribe) return makeRawExprNode(key, cleaned);
+      const parsed = parseJsStringLiteral(call.argsRaw);
+      if (!parsed.ok) return makeRawExprNode(key, cleaned);
+      seenDescribe = true;
+      maxStage = 6;
+      node.description = parsed.value;
       continue;
     }
 
@@ -800,9 +802,9 @@ function formatLiteralJs(value: unknown): string {
 }
 
 export function emitZodFieldExpression(node: ZodFieldNode, indentLevel = 0): string {
-  // §2.2 item 1: Unchanged nodes & subtrees emit their exact original parsed `sourceExpr`
+  // §2.2 item 1: Unchanged nodes & subtrees return exact `sourceExpr` byte-for-byte
   if (isZodSubtreeUnchanged(node) && typeof node.sourceExpr === 'string') {
-    return reindentMultilineExpr(node.sourceExpr, indentLevel);
+    return node.sourceExpr;
   }
 
   const indent = '  '.repeat(indentLevel);

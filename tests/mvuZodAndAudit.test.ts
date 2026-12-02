@@ -1,6 +1,11 @@
+// @vitest-environment jsdom
+import { createApp, nextTick } from 'vue';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   BoundAssetState,
+  RawCharacterCard,
+  RawWorldbookData,
+  SillyTavernContext,
   WorkbenchConfigDocument,
 } from '@/types';
 import { mergeWorkbenchData } from '@/domain/assetMerge';
@@ -13,7 +18,7 @@ import {
   reconcileBuiltinPackSeeding,
 } from '@/domain/builtinPacks';
 import { buildResidentCardCatalog } from '@/domain/cardCatalogBuilder';
-import { applyOpsToFresh, deepClone } from '@/domain/diffEngine';
+import { applyOpsToFresh, deepClone, DEFAULT_UNSET_SENTINEL } from '@/domain/diffEngine';
 import {
   parseCardInitVar,
   parseInitVarContent,
@@ -41,8 +46,10 @@ import {
   parseMvuZodScript,
   validateDataAgainstZodTree,
 } from '@/domain/mvuZodParser';
+import { HostAssetBridge } from '@/services/hostAssetBridge';
 import type { WorkbenchStorageProvider } from '@/services/storage/types';
 import { createWorkbenchStore } from '@/state/workbenchStore';
+import MvuStudioPane from '@/ui/components/MvuStudioPane.vue';
 
 function makeEmptyAliceAsset(): BoundAssetState {
   return {
@@ -164,7 +171,8 @@ describe('Phase 3 MVU (Zod) Scaffold, Arbitrary-Depth Tree, Legacy Migration, Pa
       'export const Schema = z.object({',
       '  角色: z.object({',
       '    爱丽丝: z.object({',
-      '      好感度: z.coerce.number().int().min(0).max(100).transform(v => _.clamp(v, 0, 100)).default(30).describe("关系值"),',
+      '      好感度: z.coerce.number().int().transform(v => _.clamp(v, 0, 100)).default(30).describe("关系值"),',
+      '      同范围双限制: z.coerce.number().min(0).max(100).transform(v => _.clamp(v, 0, 100)).default(30),',
       '      心情: z.enum(["平静", "开心", "警惕"]).default("平静"),',
       '      高级校验: z.string().superRefine((val, ctx) => { if (!val) ctx.addIssue({ code: "custom", message: "empty" }); }).default("ok"),',
       '    }).prefault({}),',
@@ -191,6 +199,13 @@ describe('Phase 3 MVU (Zod) Scaffold, Arbitrary-Depth Tree, Legacy Migration, Pa
     expect(affNode?.max).toBe(100);
     expect(affNode?.clamp).toBe(true);
     expect(affNode?.defaultValue).toBe(30);
+
+    // Same-range `.min(0).max(100)` + `_.clamp(v, 0, 100)` degrades cleanly to raw_expr (never silently drops .min/.max)
+    const dualBoundNode = aliceNode?.children?.find((c) => c.key === '同范围双限制');
+    expect(dualBoundNode?.kind).toBe('raw_expr');
+    expect(dualBoundNode?.rawExpr).toBe(
+      'z.coerce.number().min(0).max(100).transform(v => _.clamp(v, 0, 100)).default(30)',
+    );
 
     // Sibling with .superRefine degrades at SINGLE-NODE level to raw_expr
     const rawNode = aliceNode?.children?.find((c) => c.key === '高级校验');
@@ -743,5 +758,287 @@ describe('Phase 3 MVU (Zod) Scaffold, Arbitrary-Depth Tree, Legacy Migration, Pa
     expect(reparsedTitle.kind).toBe('enum');
     expect(reparsedTitle.enumValues).toEqual(['', 'Workshop', 'Library', 'Tower']);
     expect(reparsedTitle.defaultValue).toBe('');
+  });
+
+  it('preserves multiline backtick template literals byte-for-byte without reindenting and degrades .min/.max+clamp, out-of-order, and duplicate modifiers strictly to raw_expr', () => {
+    const multilineExpr = 'z.string().default(`line1\n    indented_line2\n        deep_line3`)';
+    const sameRangeDualBoundExpr =
+      'z.coerce.number().min(0).max(100).transform(v => _.clamp(v, 0, 100)).default(30)';
+    const outOfOrderDefaultOptExpr = 'z.string().default("a").optional()';
+    const outOfOrderOptMinExpr = 'z.number().optional().min(0)';
+    const outOfOrderDefaultOrExpr = 'z.string().default("a").or(z.literal("x"))';
+    const dupDefaultExpr = 'z.string().default("a").default("b")';
+    const dupDescribeExpr = 'z.string().describe("first").describe("second")';
+    const dupOptionalExpr = 'z.string().optional().optional()';
+
+    const schemaSource = [
+      "import { registerMvuSchema } from 'https://testingcf.jsdelivr.net/gh/StageDog/tavern_resource/dist/util/mvu_zod.js';",
+      'export const Schema = z.object({',
+      '  地点: z.string().default("Workshop"),',
+      `  备注: ${multilineExpr},`,
+      `  同范围双限制: ${sameRangeDualBoundExpr},`,
+      `  乱序可选: ${outOfOrderDefaultOptExpr},`,
+      `  乱序下限: ${outOfOrderOptMinExpr},`,
+      `  乱序联合: ${outOfOrderDefaultOrExpr},`,
+      `  重复默认: ${dupDefaultExpr},`,
+      `  重复描述: ${dupDescribeExpr},`,
+      `  重复可选: ${dupOptionalExpr},`,
+      '  常规数值: z.coerce.number().min(1).default(5),',
+      '  常规枚举: z.enum(["待机", "探索"]).default("待机"),',
+      '});',
+      '$(() => {',
+      '  registerMvuSchema(Schema);',
+      '});',
+    ].join('\n');
+
+    const parsed = parseMvuZodScript(schemaSource);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const findField = (k: string) => parsed.root.children!.find((c) => c.key === k)!;
+
+    // 1. All non-1:1 chains safely degrade to raw_expr without disturbing structured siblings
+    expect(findField('同范围双限制').kind).toBe('raw_expr');
+    expect(findField('乱序可选').kind).toBe('raw_expr');
+    expect(findField('乱序下限').kind).toBe('raw_expr');
+    expect(findField('乱序联合').kind).toBe('raw_expr');
+    expect(findField('重复默认').kind).toBe('raw_expr');
+    expect(findField('重复描述').kind).toBe('raw_expr');
+    expect(findField('重复可选').kind).toBe('raw_expr');
+
+    // Sibling standard numeric/enum/string nodes remain structured & editable
+    expect(findField('地点').kind).toBe('string');
+    expect(findField('备注').kind).toBe('string');
+    expect(findField('常规数值').kind).toBe('number');
+    expect(findField('常规枚举').kind).toBe('enum');
+
+    // 2. Edit ONLY 地点 ("Workshop" -> "Library") and emit
+    findField('地点').defaultValue = 'Library';
+    const emitted = emitMvuZodScript(parsed, parsed.root);
+
+    expect(emitted).toContain('地点: z.string().default("Library"),');
+    // Multiline backtick template literal whitespace/newlines are 100% byte-for-byte identical!
+    expect(emitted).toContain(`备注: ${multilineExpr},`);
+    // Same-range .min/.max + clamp and out-of-order chains are 100% verbatim!
+    expect(emitted).toContain(`同范围双限制: ${sameRangeDualBoundExpr},`);
+    expect(emitted).toContain(`乱序可选: ${outOfOrderDefaultOptExpr},`);
+    expect(emitted).toContain(`乱序下限: ${outOfOrderOptMinExpr},`);
+    expect(emitted).toContain(`乱序联合: ${outOfOrderDefaultOrExpr},`);
+    expect(emitted).toContain(`重复默认: ${dupDefaultExpr},`);
+    expect(emitted).toContain(`重复描述: ${dupDescribeExpr},`);
+    expect(emitted).toContain(`重复可选: ${dupOptionalExpr},`);
+  });
+
+  it('blocks MvuStudioPane scaffold staging and direct apply while Schema editor has unsaved dirty drafts and re-enables them after revert or save', async () => {
+    const initialSchemaCode = [
+      "import { registerMvuSchema } from 'https://testingcf.jsdelivr.net/gh/StageDog/tavern_resource/dist/util/mvu_zod.js';",
+      'export const Schema = z.object({',
+      '  好感度: z.coerce.number().min(0).max(100).default(0),',
+      '});',
+      '$(() => {',
+      '  registerMvuSchema(Schema);',
+      '});',
+    ].join('\n');
+
+    const aliceCard: RawCharacterCard = {
+      avatar: 'Alice.png',
+      name: 'Alice',
+      description: 'Alice is an apprentice alchemist.',
+      first_mes: 'Welcome!',
+      data: {
+        name: 'Alice',
+        description: 'Alice is an apprentice alchemist.',
+        first_mes: 'Welcome!',
+        alternate_greetings: [],
+        extensions: {
+          world: 'Alice_WB',
+          regex_scripts: [],
+          tavern_helper: {
+            scripts: [
+              {
+                type: 'script',
+                id: 'sc_loader',
+                name: 'MVU',
+                enabled: true,
+                content: "import 'https://testingcf.jsdelivr.net/gh/MagicalAstrogy/MagVarUpdate/artifact/bundle.js';",
+              },
+              {
+                type: 'script',
+                id: 'sc_schema',
+                name: '变量结构 (MVU_ZOD)',
+                enabled: true,
+                content: initialSchemaCode,
+              },
+            ],
+            variables: {},
+          },
+        },
+      },
+    };
+
+    const diskCards = new Map<string, RawCharacterCard>([['Alice.png', aliceCard]]);
+    const diskWbs = new Map<string, RawWorldbookData>([['Alice_WB', { entries: {} }]]);
+    const writeCalls: string[] = [];
+
+    const files = new Map<string, string>();
+    const storage: WorkbenchStorageProvider = {
+      mode: 'server_files',
+      async loadJson<T>(fileName: string): Promise<T | null> {
+        const raw = files.get(fileName);
+        return raw ? (JSON.parse(raw) as T) : null;
+      },
+      async saveJson<T>(fileName: string, data: T): Promise<void> {
+        files.set(fileName, JSON.stringify(data));
+      },
+      async deleteFile(fileName: string): Promise<void> {
+        files.delete(fileName);
+      },
+      async listTrackedFiles(): Promise<string[]> {
+        return Array.from(files.keys());
+      },
+    };
+
+    const mergeIntoObj = (target: Record<string, unknown>, patch: Record<string, unknown>) => {
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === DEFAULT_UNSET_SENTINEL) {
+          delete target[k];
+        } else if (
+          v &&
+          typeof v === 'object' &&
+          !Array.isArray(v) &&
+          target[k] &&
+          typeof target[k] === 'object' &&
+          !Array.isArray(target[k])
+        ) {
+          mergeIntoObj(target[k] as Record<string, unknown>, v as Record<string, unknown>);
+        } else {
+          target[k] = deepClone(v);
+        }
+      }
+    };
+
+    const context: SillyTavernContext = {
+      characters: [{ avatar: 'Alice.png', name: 'Alice' }],
+      constants: { unset: DEFAULT_UNSET_SENTINEL },
+      getRequestHeaders: () => ({}),
+      getWorldInfoNames: () => ['Alice_WB'],
+      updateWorldInfoList: vi.fn(async () => undefined),
+      saveWorldInfo: vi.fn(async (name: string, data: RawWorldbookData) => {
+        writeCalls.push(`saveWorldInfo:${name}`);
+        diskWbs.set(name, deepClone(data));
+      }),
+      getCharacters: vi.fn(async () => undefined),
+      getOneCharacter: vi.fn(async () => undefined),
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.includes('/api/characters/get')) {
+        return new Response(JSON.stringify(deepClone(diskCards.get(String(body.avatar_url))!)), { status: 200 });
+      }
+      if (url.includes('/api/characters/merge-attributes')) {
+        writeCalls.push(url);
+        const avatar = String(body.avatar);
+        const current = diskCards.get(avatar)!;
+        const { avatar: _av, ...rest } = body;
+        mergeIntoObj(current as Record<string, unknown>, rest);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.includes('/api/worldinfo/get')) {
+        return new Response(JSON.stringify(deepClone(diskWbs.get(String(body.name))!)), { status: 200 });
+      }
+      if (url.includes('/api/settings/get')) {
+        return new Response(JSON.stringify({ world_names: Array.from(diskWbs.keys()) }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const store = createWorkbenchStore({
+      storageFactory: () => storage,
+      hostAssetBridge: new HostAssetBridge({ getContext: () => context, fetchImpl }),
+    });
+    await store.initialize();
+    await store.bindActiveThreadToExistingCard('Alice.png');
+
+    const mountEl = document.createElement('div');
+    document.body.appendChild(mountEl);
+    const app = createApp(MvuStudioPane, { store });
+    app.mount(mountEl);
+
+    const flush = async () => {
+      for (let i = 0; i < 4; i++) {
+        await nextTick();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+    await flush();
+
+    const findBtn = (label: string) =>
+      Array.from(mountEl.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes(label),
+      ) as HTMLButtonElement | undefined;
+
+    const stageBtn = findBtn('生成脚手架并推入暂存 Diff')!;
+    const directBtn = findBtn('一键直写脚手架')!;
+    expect(stageBtn.disabled).toBe(false);
+    expect(directBtn.disabled).toBe(false);
+
+    // 1. Modify variable default from 0 -> 65 in the Zod tree editor (unsaved dirty draft)
+    const defaultInput = mountEl.querySelector('.st-cw-zod-node-controls input[type="number"]') as HTMLInputElement;
+    expect(defaultInput).not.toBeNull();
+    defaultInput.value = '65';
+    defaultInput.dispatchEvent(new Event('input'));
+    await flush();
+
+    expect(store.assetEditorDraft.mvuSchemaDraft.draftCode).toContain('.default(65)');
+    expect(stageBtn.disabled).toBe(true);
+    expect(directBtn.disabled).toBe(true);
+    expect(mountEl.textContent).toContain('下方 Schema 编辑器有未保存修改');
+
+    // Switch CDN mirror while dirty, and attempt direct invocation bypassing disabled attribute
+    store.updateMvuCdnPreference({ cdnHost: 'gcore.jsdelivr.net' });
+    await flush();
+    stageBtn.disabled = false;
+    stageBtn.click();
+    directBtn.disabled = false;
+    directBtn.click();
+    await flush();
+
+    // Entry guard must prevent clobbering the 65 draft, staging diffs, or writing disk!
+    expect(writeCalls).toHaveLength(0);
+    expect(store.stagingDiffItems.value).toHaveLength(0);
+    expect(store.assetEditorDraft.mvuSchemaDraft.draftCode).toContain('.default(65)');
+
+    // 2. Click 「还原草稿」 -> draft resets to 0 and scaffold buttons re-enable
+    const revertBtn = findBtn('还原草稿')!;
+    revertBtn.click();
+    await flush();
+    expect(store.assetEditorDraft.mvuSchemaDraft.draftCode).toContain('.default(0)');
+    expect(stageBtn.disabled).toBe(false);
+    expect(directBtn.disabled).toBe(false);
+
+    // 3. Edit default again to 65 -> buttons disable -> click 「保存 Schema 修改」 -> saves 65 & re-enables scaffold buttons
+    const defaultInput2 = mountEl.querySelector('.st-cw-zod-node-controls input[type="number"]') as HTMLInputElement;
+    defaultInput2.value = '65';
+    defaultInput2.dispatchEvent(new Event('input'));
+    await flush();
+    expect(stageBtn.disabled).toBe(true);
+    expect(directBtn.disabled).toBe(true);
+
+    const saveBtn = findBtn('保存 Schema 修改')!;
+    expect(saveBtn.disabled).toBe(false);
+    saveBtn.click();
+    await flush();
+
+    expect(writeCalls.length).toBeGreaterThan(0);
+    expect(store.assetEditorDraft.mvuSchemaDraft.draftCode).toContain('.default(65)');
+    expect(store.assetEditorDraft.mvuSchemaDraft.initialCode).toContain('.default(65)');
+    expect(stageBtn.disabled).toBe(false);
+    expect(directBtn.disabled).toBe(false);
+
+    app.unmount();
+    mountEl.remove();
+    await store.dispose();
   });
 });

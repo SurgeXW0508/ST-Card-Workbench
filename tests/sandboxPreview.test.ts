@@ -730,4 +730,77 @@ describe('Phase 3 Isolated Sandbox Preview, Overlay Composition & Bridge Securit
     expect(resEditDraft.overlaidDraftCount).toBe(0);
     expect(resEditDraft.overlayWarnings.some((w) => w.includes('WB_A') && w.includes('WB_B'))).toBe(true);
   });
+
+  it('guarantees byte-0 workbench-owned <head> and CSP ahead of spoofed <!-- <head> --> comments, leading external tags, and <script> "<head>" literals', () => {
+    const attackCases = [
+      {
+        label: 'spoofed comment head + leading external img',
+        html: '<!-- <head> --><img src="https://example.invalid/x.png"><html><head></head><body>Hi</body></html>',
+        firstTemplateTag: '<img src="https://example.invalid/x.png">',
+      },
+      {
+        label: 'leading external script before html',
+        html: '<script src="https://example.invalid/x.js"></script><html><head></head><body>Hi</body></html>',
+        firstTemplateTag: '<script src="https://example.invalid/x.js">',
+      },
+    ];
+
+    for (const tc of attackCases) {
+      const srcdoc = buildSandboxSrcdoc({
+        segments: [{ kind: 'frontend_block', index: 0, html: tc.html }],
+        initialVariables: { stat_data: { 好感度: 40 } },
+        sessionToken: 'tok_byte0_csp',
+        allowExternalCdn: false,
+      });
+
+      // Must start at byte 0 with workbench-owned <!DOCTYPE html>\n<html>\n<head>\n<meta http-equiv="Content-Security-Policy"
+      expect(
+        srcdoc.startsWith('<!DOCTYPE html>\n<html>\n<head>\n<meta http-equiv="Content-Security-Policy"'),
+      ).toBe(true);
+
+      const cspIdx = srcdoc.indexOf('<meta http-equiv="Content-Security-Policy"');
+      const templateTagIdx = srcdoc.indexOf(tc.firstTemplateTag);
+      expect(cspIdx).toBeGreaterThan(0);
+      expect(templateTagIdx).toBeGreaterThan(cspIdx);
+
+      // Parse via DOMParser: CSP meta MUST be inside real <head> (first child), NOT inside a comment
+      const doc = new DOMParser().parseFromString(srcdoc, 'text/html');
+      const headCsp = doc.head.querySelector('meta[http-equiv="Content-Security-Policy"]');
+      expect(headCsp).not.toBeNull();
+      expect(doc.head.firstElementChild).toBe(headCsp);
+      const policy = headCsp!.getAttribute('content') ?? '';
+      expect(policy).toContain("default-src 'none'");
+      expect(policy).toContain("connect-src 'none'");
+      expect(policy).not.toContain('https:');
+    }
+
+    // Preserve `"<head>"` string literals inside <script> AND preserve safe <html> attrs while dropping unsafe handlers
+    const scriptLiteralHtml =
+      '<!DOCTYPE html><html lang="zh-CN" class="hud" onclick="evil()"><body><script>const marker = "<head>"; window.__m = marker;</script></body></html>';
+    const literalDoc = buildSandboxSrcdoc({
+      segments: [{ kind: 'frontend_block', index: 0, html: scriptLiteralHtml }],
+      initialVariables: { stat_data: { 好感度: 40 } },
+      sessionToken: 'tok_script_literal',
+      allowExternalCdn: false,
+    });
+    expect(
+      literalDoc.startsWith(
+        '<!DOCTYPE html>\n<html lang="zh-CN" class="hud">\n<head>\n<meta http-equiv="Content-Security-Policy"',
+      ),
+    ).toBe(true);
+    expect(literalDoc).not.toContain('onclick="evil()"');
+    expect(literalDoc).toContain('const marker = "<head>"; window.__m = marker;');
+
+    // Mixed mode must likewise avoid global regexes that corrupt `"<head>"` inside <script>
+    const mixedDoc = buildSandboxSrcdoc({
+      segments: [
+        { kind: 'inline_html', html: '<p>正文段落</p>' },
+        { kind: 'frontend_block', index: 0, html: scriptLiteralHtml },
+      ],
+      initialVariables: { stat_data: { 好感度: 40 } },
+      sessionToken: 'tok_mixed_literal',
+      allowExternalCdn: false,
+    });
+    expect(mixedDoc).toContain('const marker = "<head>"; window.__m = marker;');
+  });
 });

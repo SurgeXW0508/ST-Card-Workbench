@@ -316,7 +316,14 @@ async function handleSaveSchemaScript(): Promise<void> {
   }
 }
 
+const SCHEMA_DIRTY_SCAFFOLD_GUARD_MSG =
+  '下方 Schema 编辑器有未保存修改，请先点击『保存 Schema 修改』或『还原草稿』后再执行脚手架 / 更新远端镜像。';
+
 function handleStageScaffold(): void {
+  if (isSchemaDraftDirty.value) {
+    notice.value = { type: 'warn', text: SCHEMA_DIRTY_SCAFFOLD_GUARD_MSG };
+    return;
+  }
   const asset = props.store.boundAsset.value;
   if (!asset) return;
   const ops = buildMvuZodScaffoldOps(asset, {
@@ -343,6 +350,10 @@ function handleStageScaffold(): void {
 }
 
 async function handleApplyScaffoldDirectly(): Promise<void> {
+  if (isSchemaDraftDirty.value) {
+    notice.value = { type: 'warn', text: SCHEMA_DIRTY_SCAFFOLD_GUARD_MSG };
+    return;
+  }
   const asset = props.store.boundAsset.value;
   if (!asset) return;
   const ops = buildMvuZodScaffoldOps(asset, {
@@ -636,11 +647,18 @@ function sendAuditToChat(autoSend: boolean): void {
         提示：当前卡未绑定主世界书，脚手架将先生成卡级脚本与局部正则；绑定主世界书后再次点击可幂等补齐 [InitVar] 与 D1 条目。
       </div>
 
+      <div
+        v-if="isSchemaDraftDirty"
+        class="st-cw-banner st-cw-banner--warn"
+      >
+        <span>{{ SCHEMA_DIRTY_SCAFFOLD_GUARD_MSG }}</span>
+      </div>
+
       <div class="st-cw-toolbar-row">
         <button
           type="button"
           class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-          :disabled="store.isGenerating.value || store.isWritingAsset.value || !store.boundAsset.value"
+          :disabled="store.isGenerating.value || store.isWritingAsset.value || !store.boundAsset.value || isSchemaDraftDirty"
           @click="handleStageScaffold"
         >
           生成脚手架并推入暂存 Diff
@@ -648,7 +666,7 @@ function sendAuditToChat(autoSend: boolean): void {
         <button
           type="button"
           class="st-cw-btn st-cw-btn--sm"
-          :disabled="store.isGenerating.value || store.isWritingAsset.value || !store.boundAsset.value"
+          :disabled="store.isGenerating.value || store.isWritingAsset.value || !store.boundAsset.value || isSchemaDraftDirty"
           @click="handleApplyScaffoldDirectly"
         >
           一键直写脚手架（留存快照）

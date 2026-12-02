@@ -507,23 +507,96 @@ function buildOptionalExternalCdnTags(cdnHost: string): string {
   ].join('\n');
 }
 
+function stripLeadingWsAndComments(input: string): string {
+  let rest = input;
+  while (rest.length > 0) {
+    const trimmed = rest.replace(/^[\s\uFEFF]+/, '');
+    if (trimmed !== rest) {
+      rest = trimmed;
+      continue;
+    }
+    const commentMatch = rest.match(/^<!--[\s\S]*?-->/);
+    if (commentMatch) {
+      rest = rest.slice(commentMatch[0].length);
+      continue;
+    }
+    break;
+  }
+  return rest;
+}
+
+function extractSafeHtmlAttributes(rawAttrText: string): string {
+  const safe: string[] = [];
+  const attrRe = /\b(lang|dir|class|style|data-[a-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  let m: RegExpExecArray | null;
+  while ((m = attrRe.exec(rawAttrText)) !== null) {
+    const name = m[1].toLowerCase();
+    const val = (m[2] ?? m[3] ?? '').replace(/"/g, '&quot;');
+    safe.push(`${name}="${val}"`);
+  }
+  return safe.join(' ');
+}
+
+function stripOuterDocumentPrefix(rawHtml: string): {
+  safeHtmlAttrs: string;
+  openedTemplateHead: boolean;
+  rest: string;
+} {
+  let rest = stripLeadingWsAndComments(rawHtml);
+
+  const doctypeMatch = rest.match(/^<!doctype\b[^>]*>/i);
+  if (doctypeMatch) {
+    rest = stripLeadingWsAndComments(rest.slice(doctypeMatch[0].length));
+  }
+
+  let safeHtmlAttrs = '';
+  const htmlOpenMatch = rest.match(/^<html\b([^>]*)>/i);
+  if (htmlOpenMatch) {
+    safeHtmlAttrs = extractSafeHtmlAttributes(htmlOpenMatch[1] ?? '');
+    rest = stripLeadingWsAndComments(rest.slice(htmlOpenMatch[0].length));
+  }
+
+  let openedTemplateHead = false;
+  const headOpenMatch = rest.match(/^<head\b[^>]*>/i);
+  if (headOpenMatch) {
+    const isSelfClosing = /\/\s*>$/.test(headOpenMatch[0]);
+    rest = rest.slice(headOpenMatch[0].length).replace(/^\r?\n/, '');
+    openedTemplateHead = !isSelfClosing;
+  }
+
+  return { safeHtmlAttrs, openedTemplateHead, rest };
+}
+
+/**
+ * Guarantees byte-0 workbench ownership of `<!DOCTYPE html>`, `<html>`, `<head>`, and CSP
+ * before any template byte is parsed (§2.3): strips ONLY prefix-anchored (`^`) outer document
+ * tags (never running global regex replacements that could corrupt `<script>` string literals).
+ */
 function injectStubIntoFrontendDocument(
   frontendHtml: string,
   headInjection: string,
 ): string {
-  if (/<head\b[^>]*>/i.test(frontendHtml)) {
-    return frontendHtml.replace(/<head\b[^>]*>/i, (m) => `${m}\n${headInjection}`);
+  const { safeHtmlAttrs, openedTemplateHead, rest } = stripOuterDocumentPrefix(frontendHtml);
+  const htmlOpenTag = safeHtmlAttrs ? `<html ${safeHtmlAttrs}>` : '<html>';
+  const hasClosingHtml = /<\/html\s*>\s*$/i.test(rest);
+
+  if (openedTemplateHead) {
+    return `<!DOCTYPE html>\n${htmlOpenTag}\n<head>\n${headInjection}\n${rest}${hasClosingHtml ? '' : '\n</html>'}`;
   }
-  if (/<html\b[^>]*>/i.test(frontendHtml)) {
-    return frontendHtml.replace(/<html\b[^>]*>/i, (m) => `${m}\n<head>\n${headInjection}\n</head>`);
+
+  const headShell = `<!DOCTYPE html>\n${htmlOpenTag}\n<head>\n${headInjection}\n</head>\n`;
+  if (/<body\b/i.test(rest)) {
+    return `${headShell}${rest}${hasClosingHtml ? '' : '\n</html>'}`;
   }
-  return `<!DOCTYPE html><html><head>\n${headInjection}\n<meta charset="utf-8" /></head><body>${frontendHtml}</body></html>`;
+
+  const bodyInner = rest.replace(/<\/html\s*>\s*$/i, '').trimEnd();
+  return `${headShell}<body>\n${bodyInner}\n</body>\n</html>`;
 }
 
 /**
  * Generates the isolated `srcdoc` HTML string for `<iframe sandbox="allow-scripts">`.
- * Always injects an explicit CSP `<meta>` at the very top of `<head>` before any scripts
- * or template markup (§2.3 item 2). Supports pure inline status bars, single full
+ * Always owns byte-0 `<!DOCTYPE html><html><head>` and injects an explicit CSP `<meta>`
+ * before any scripts or template markup (§2.3). Supports pure inline status bars, single full
  * ```` ```html ```` frontend widgets, and mixed message + frontend widget layouts.
  */
 export function buildSandboxSrcdoc(options: BuildSandboxSrcdocOptions): string {
@@ -535,7 +608,7 @@ export function buildSandboxSrcdoc(options: BuildSandboxSrcdocOptions): string {
   const stubScriptTag = `<script>${buildRuntimeStubScript(options.initialVariables, options.sessionToken)}</script>`;
   const headInjection = [cspMetaTag, cdnTags, stubScriptTag].filter(Boolean).join('\n');
 
-  // Single full frontend document: inject CSP + optional CDN + host stub at the very top of <head>
+  // Single full frontend document: workbench owns byte-0 <!DOCTYPE html><html><head> + CSP
   if (
     options.segments.length === 1 &&
     options.segments[0].kind === 'frontend_block'
@@ -548,12 +621,12 @@ export function buildSandboxSrcdoc(options: BuildSandboxSrcdocOptions): string {
     if (seg.kind === 'inline_html') {
       return `<div class="cw-sb-inline">${seg.html}</div>`;
     }
-    // Extract inner body/style/script from frontend block when mixed with narrative prose
-    const inner = seg.html
-      .replace(/^<!doctype[^>]*>/i, '')
-      .replace(/<\/?html[^>]*>/gi, '')
-      .replace(/<\/?head[^>]*>/gi, '')
-      .replace(/<\/?body[^>]*>/gi, '');
+    // Strip only prefix/suffix outer document tags (never global regex across <script> literals)
+    let inner = stripOuterDocumentPrefix(seg.html).rest;
+    inner = inner
+      .replace(/^<body\b[^>]*>/i, '')
+      .replace(/<\/html\s*>\s*$/i, '')
+      .replace(/<\/body\s*>\s*$/i, '');
     return `<div class="cw-sb-frontend-frame">${inner}</div>`;
   });
 

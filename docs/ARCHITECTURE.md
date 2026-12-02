@@ -12,7 +12,7 @@
 | **Phase 1** | Extension shell (`#extensionsMenu`), thin lazy-load launcher, responsive container, storage abstraction, isolated `ChatCompletionService` streaming chat, Preset Lens, Prompt Packs, and v2 pre-merge hardening | **Completed** | Implemented & hardened on `feat/phase1-foundation` (`vue-tsc`, Vitest, deterministic split `dist/`, bundle gate, privacy check passing) |
 | **Phase 2** | One-Thread-One-Card binding, native lossless Card/Primary Worldbook/Card-Scoped Regex IO, read-only card scripts, resident catalog & dual-mode `<cw_read>`/`<cw_patch>` protocol, Staging Diff with op-level / `targetAvatar` / worldbook-identity conflict guard, bounded full-fidelity snapshots/rollback, Save as Copy, Data Maid self-healing, and pre-merge asset-safety hardening | **Completed** | Implemented & hardened on `feat/phase2-card-assets-and-diff` (`vue-tsc`, 14 Vitest suites / 89 tests, deterministic split `dist/` with async asset/diff chunks, bundle gate, privacy check passing) |
 | **Phase 3** | Official remote-ESM `MVU_ZOD` scaffolding, lossless card script IO, arbitrary-depth Zod tree/code dual view, cross-asset path check, and staged-diff-overlay sandbox preview | **Completed** | Implemented & hardened on `feat/phase3-mvu-zod-and-sandbox` (`vue-tsc`, 17 Vitest suites / 112 tests, deterministic split `dist/` with lazy MVU/Sandbox chunks, bundle gate, privacy check passing) |
-| **Phase 4** | Side-docked `[Workbench_Test]` live chat audition, World Info dry-run inspection, and one-click error feedback | **Planned** | — |
+| **Phase 4** | Lossless `[Workbench_Test]` live chat audition (retained by default + script hot-reload), collapsible edge pill / mobile capsule, visually layered World Info dry-run inspector, and live floor MVU variable diff & diagnostic feedback | **Ready for Coding** | Spec locked in [ACTIVE_PHASE_SPEC.md](ACTIVE_PHASE_SPEC.md) |
 
 ---
 
@@ -104,14 +104,14 @@
 ### Anchor 7 — Responsive Layout: Desktop Dual-Pane IDE + Mobile/Tablet Quick-Edit + Side-Dock Audition
 - **Desktop Wide Viewport (`>= 1024px`)**:
   - **Full-Screen Dual-Pane IDE**: Left pane for collapsible Preset Lens/Prompt Packs and streaming agent chat; right pane for asset editors (including MVU Zod Studio), Staging Diff review, live sandbox preview, and config panels.
-  - **Side-Docked Live Audition**: Binds/switches to a dedicated `[Workbench_Test]` SillyTavern chat while docking the workbench to the side—exposing real SillyTavern message rendering, TavernHelper sandboxes, and MVU execution alongside `getWorldInfoPrompt` (`isDryRun=true`) activation inspection and one-click error-to-chat feedback (Phase 4).
+  - **Side-Docked Live Audition**: Losslessly enters/resumes a dedicated `[Workbench_Test]` SillyTavern chat (retained by default, never calling lossy `openCharacterChat` / `/api/characters/edit`) while docking the workbench to the side with width presets and collapsible edge-pill minimization—exposing real SillyTavern rendering, one-click script hot-reload, primary-worldbook-focused `getWorldInfoPrompt` (`isDryRun=true`) activation inspection, live floor MVU variable diffing, and one-click diagnostic forwarding.
 - **Mobile & Tablet Viewport (`< 1024px`) — On-the-Go Quick Patching**:
-  - Automatically adapts to a **single-column full-height (`100dvh`) tabbed layout** (`对话` / `资产` / `Diff` / `预览` / `配置`) with touch-sized controls (`>= 40px`) and virtual-keyboard-safe scrolling for quick in-play fixes.
+  - Automatically adapts to a **single-column full-height (`100dvh`) tabbed layout** (`对话` / `资产` / `Diff` / `预览` / `试演` / `配置`) with touch-sized controls (`>= 40px`), virtual-keyboard-safe scrolling, and a floating emergency capsule during live audition.
 
 ---
 
 ## 4. Planned Roadmap Summary
 
 1. **Phase 4 — Side-Docked `[Workbench_Test]` Audition & Diagnostics**:
-   - Automated `[Workbench_Test]` chat lifecycle (create/enter/reset) paired with side-docked UI mode.
-   - `getWorldInfoPrompt` dry-run activation inspector, live floor MVU variable diff/error reader, and one-click diagnostic forwarding back to the authoring chat.
+   - Lossless `[Workbench_Test]` chat lifecycle (enter/resume, confirm-guarded reset/delete, return-to-origin chat restore, and `/closechat` → `selectCharacterById` script hot-reload) paired with collapsible side-docked drawer / mobile floating capsule.
+   - Visually layered `getWorldInfoPrompt` (`isDryRun=true`, reversed `string[]`) activation inspector (primary worldbook focus + global-mount pill & collapsed drawer; offline primary-WB simulation when unbound from active host chat), live floor `stat_data` diff/schema reader, and bounded one-click diagnostic forwarding.

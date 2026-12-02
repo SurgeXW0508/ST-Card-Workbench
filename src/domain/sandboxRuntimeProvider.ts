@@ -74,11 +74,26 @@ function buildRuntimeStubScript(
   'use strict';
   var PROTOCOL = ${safeProtoJson};
   var TOKEN = ${safeTokenJson};
-  var state = ${safeInitJson};
-  if (!state || typeof state !== 'object') state = {};
-  if (!state.stat_data || typeof state.stat_data !== 'object') state.stat_data = {};
-  if (!state.display_data || typeof state.display_data !== 'object') state.display_data = JSON.parse(JSON.stringify(state.stat_data));
-  if (!state.delta_data || typeof state.delta_data !== 'object') state.delta_data = {};
+  var rawInit = ${safeInitJson};
+  var state;
+  if (rawInit && typeof rawInit === 'object' && !Array.isArray(rawInit)) {
+    if (rawInit.stat_data && typeof rawInit.stat_data === 'object' && !Array.isArray(rawInit.stat_data)) {
+      state = rawInit;
+    } else {
+      state = { stat_data: JSON.parse(JSON.stringify(rawInit)) };
+    }
+  } else {
+    state = { stat_data: {} };
+  }
+  if (!state.stat_data || typeof state.stat_data !== 'object' || Array.isArray(state.stat_data)) {
+    state.stat_data = {};
+  }
+  if (!state.display_data || typeof state.display_data !== 'object' || Array.isArray(state.display_data)) {
+    state.display_data = JSON.parse(JSON.stringify(state.stat_data));
+  }
+  if (!state.delta_data || typeof state.delta_data !== 'object' || Array.isArray(state.delta_data)) {
+    state.delta_data = {};
+  }
 
   function post(namespace, action, payload) {
     try {
@@ -470,6 +485,20 @@ function buildRuntimeStubScript(
 `;
 }
 
+export const SANDBOX_CSP_OFFLINE =
+  "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: blob:; style-src 'unsafe-inline' data: blob:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src blob:; form-action 'none';";
+
+export const SANDBOX_CSP_WITH_CDN =
+  "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: blob: https:; style-src 'unsafe-inline' data: blob: https:; img-src data: blob: https:; font-src data: blob: https:; media-src data: blob: https:; connect-src https:; frame-src 'none'; child-src 'none'; worker-src blob:; form-action 'none';";
+
+export function buildSandboxCspPolicy(allowExternalCdn: boolean): string {
+  return allowExternalCdn ? SANDBOX_CSP_WITH_CDN : SANDBOX_CSP_OFFLINE;
+}
+
+export function buildSandboxCspMetaTag(allowExternalCdn: boolean): string {
+  return `<meta http-equiv="Content-Security-Policy" content="${buildSandboxCspPolicy(allowExternalCdn)}" />`;
+}
+
 function buildOptionalExternalCdnTags(cdnHost: string): string {
   const safeHost = cdnHost.replace(/[^a-zA-Z0-9.-]/g, '') || 'testingcf.jsdelivr.net';
   return [
@@ -486,24 +515,27 @@ function injectStubIntoFrontendDocument(
     return frontendHtml.replace(/<head\b[^>]*>/i, (m) => `${m}\n${headInjection}`);
   }
   if (/<html\b[^>]*>/i.test(frontendHtml)) {
-    return frontendHtml.replace(/<html\b[^>]*>/i, (m) => `${m}\n<head>${headInjection}</head>`);
+    return frontendHtml.replace(/<html\b[^>]*>/i, (m) => `${m}\n<head>\n${headInjection}\n</head>`);
   }
-  return `<!DOCTYPE html><html><head><meta charset="utf-8" />${headInjection}</head><body>${frontendHtml}</body></html>`;
+  return `<!DOCTYPE html><html><head>\n${headInjection}\n<meta charset="utf-8" /></head><body>${frontendHtml}</body></html>`;
 }
 
 /**
  * Generates the isolated `srcdoc` HTML string for `<iframe sandbox="allow-scripts">`.
- * Supports pure inline status bars, single full ```` ```html ```` frontend widgets,
- * and mixed message + frontend widget layouts.
+ * Always injects an explicit CSP `<meta>` at the very top of `<head>` before any scripts
+ * or template markup (§2.3 item 2). Supports pure inline status bars, single full
+ * ```` ```html ```` frontend widgets, and mixed message + frontend widget layouts.
  */
 export function buildSandboxSrcdoc(options: BuildSandboxSrcdocOptions): string {
-  const cdnTags = options.allowExternalCdn
+  const allowCdn = Boolean(options.allowExternalCdn);
+  const cspMetaTag = buildSandboxCspMetaTag(allowCdn);
+  const cdnTags = allowCdn
     ? buildOptionalExternalCdnTags(options.cdnHost ?? 'testingcf.jsdelivr.net')
     : '';
   const stubScriptTag = `<script>${buildRuntimeStubScript(options.initialVariables, options.sessionToken)}</script>`;
-  const headInjection = `${cdnTags}\n${stubScriptTag}`;
+  const headInjection = [cspMetaTag, cdnTags, stubScriptTag].filter(Boolean).join('\n');
 
-  // Single full frontend document: inject host stub right at top of <head>
+  // Single full frontend document: inject CSP + optional CDN + host stub at the very top of <head>
   if (
     options.segments.length === 1 &&
     options.segments[0].kind === 'frontend_block'
@@ -529,6 +561,7 @@ export function buildSandboxSrcdoc(options: BuildSandboxSrcdocOptions): string {
     '<!DOCTYPE html>',
     '<html>',
     '<head>',
+    cspMetaTag,
     '<meta charset="utf-8" />',
     '<meta name="viewport" content="width=device-width, initial-scale=1.0" />',
     '<style>',
@@ -538,13 +571,16 @@ export function buildSandboxSrcdoc(options: BuildSandboxSrcdocOptions): string {
     '.cw-sb-inline p:last-child{margin-bottom:0;}',
     '.cw-sb-frontend-frame{border:1px solid rgba(109,139,255,0.28);border-radius:10px;overflow:hidden;background:#0c1018;}',
     '</style>',
-    headInjection,
+    cdnTags,
+    stubScriptTag,
     '</head>',
     '<body>',
     `<div class="cw-sb-root">${bodyParts.join('\n')}</div>`,
     '</body>',
     '</html>',
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 // --- Parent-Side Sandbox Bridge Controller (Closed-Loop Lifecycle) ---

@@ -491,4 +491,243 @@ describe('Phase 3 Isolated Sandbox Preview, Overlay Composition & Bridge Securit
     app.unmount();
     await store.dispose();
   });
+
+  it('exposes initial Mock variables on frame 1 via both Mvu.getMvuData().stat_data and getVariables().stat_data without waiting for a second postMessage', () => {
+    const runFirstFrameSrcdoc = (initialVariables: Record<string, unknown>) => {
+      const srcdoc = buildSandboxSrcdoc({
+        segments: [
+          {
+            kind: 'frontend_block',
+            index: 0,
+            html: [
+              '<!DOCTYPE html><html><head></head><body>',
+              '<div id="val"></div>',
+              '<script>',
+              'window.__firstFrameRead = {',
+              '  fromMvu: window.Mvu.getMvuData().stat_data.好感度,',
+              '  fromGetVars: window.getVariables().stat_data.好感度,',
+              '  fromDisplay: window.getAllVariables().display_data.好感度,',
+              '};',
+              '</script>',
+              '</body></html>',
+            ].join('\n'),
+          },
+        ],
+        initialVariables,
+        sessionToken: 'tok_frame1_test',
+        allowExternalCdn: false,
+      });
+
+      const doc = new DOMParser().parseFromString(srcdoc, 'text/html');
+      const scripts = Array.from(doc.querySelectorAll('script')).map((s) => s.textContent ?? '');
+      expect(scripts.length).toBeGreaterThanOrEqual(2);
+
+      const sandboxWin: Record<string, unknown> = {
+        parent: { postMessage: vi.fn() },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        document: doc,
+      };
+      sandboxWin.window = sandboxWin;
+      sandboxWin.self = sandboxWin;
+
+      // Execute injected runtime stub followed synchronously by inline frontend script (no postMessage!)
+      for (const code of scripts) {
+        const fn = new Function('window', 'document', 'self', code);
+        fn(sandboxWin, doc, sandboxWin);
+      }
+
+      return sandboxWin.__firstFrameRead as {
+        fromMvu: unknown;
+        fromGetVars: unknown;
+        fromDisplay: unknown;
+      };
+    };
+
+    // Case 1: Wrapped `{ stat_data: { 好感度: 40 } }` (how SandboxPreviewPane calls buildSandboxSrcdoc)
+    const wrappedRes = runFirstFrameSrcdoc({ stat_data: { 好感度: 40 } });
+    expect(wrappedRes.fromMvu).toBe(40);
+    expect(wrappedRes.fromGetVars).toBe(40);
+    expect(wrappedRes.fromDisplay).toBe(40);
+
+    // Case 2: Bare `{ 好感度: 40 }` normalized defensively inside runtime stub on frame 1
+    const bareRes = runFirstFrameSrcdoc({ 好感度: 40 });
+    expect(bareRes.fromMvu).toBe(40);
+    expect(bareRes.fromGetVars).toBe(40);
+    expect(bareRes.fromDisplay).toBe(40);
+  });
+
+  it('injects strict offline CSP at the top of <head> when allowExternalCdn is false and opens https: when true in both frontend and inline/mixed modes', () => {
+    const frontendSegments = [
+      {
+        kind: 'frontend_block' as const,
+        index: 0,
+        html: '<!DOCTYPE html><html><head><title>HUD</title><link rel="stylesheet" href="https://example.invalid/a.css"></head><body><div>OK</div></body></html>',
+      },
+    ];
+    const mixedSegments = [
+      { kind: 'inline_html' as const, html: '<p>正文</p>' },
+      {
+        kind: 'frontend_block' as const,
+        index: 0,
+        html: '<!DOCTYPE html><html><body><img src="https://example.invalid/pic.png" /></body></html>',
+      },
+    ];
+
+    for (const segments of [frontendSegments, mixedSegments]) {
+      const offlineDoc = buildSandboxSrcdoc({
+        segments,
+        initialVariables: { stat_data: { 好感度: 40 } },
+        sessionToken: 'tok_csp_off',
+        allowExternalCdn: false,
+      });
+
+      const headMatchOff = offlineDoc.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
+      expect(headMatchOff).not.toBeNull();
+      const headInnerOff = headMatchOff![1].trimStart();
+      // CSP meta MUST be the very first element inside <head>
+      expect(headInnerOff.startsWith('<meta http-equiv="Content-Security-Policy"')).toBe(true);
+      const cspMetaOff = headInnerOff.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/i);
+      expect(cspMetaOff).not.toBeNull();
+      expect(cspMetaOff![1]).toContain("default-src 'none'");
+      expect(cspMetaOff![1]).toContain("connect-src 'none'");
+      expect(cspMetaOff![1]).toContain("frame-src 'none'");
+      expect(cspMetaOff![1]).toContain("form-action 'none'");
+      expect(cspMetaOff![1]).not.toContain('https:');
+
+      const cdnDoc = buildSandboxSrcdoc({
+        segments,
+        initialVariables: { stat_data: { 好感度: 40 } },
+        sessionToken: 'tok_csp_on',
+        allowExternalCdn: true,
+        cdnHost: 'testingcf.jsdelivr.net',
+      });
+      const headMatchOn = cdnDoc.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
+      expect(headMatchOn).not.toBeNull();
+      const headInnerOn = headMatchOn![1].trimStart();
+      expect(headInnerOn.startsWith('<meta http-equiv="Content-Security-Policy"')).toBe(true);
+      const cspMetaOn = headInnerOn.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/i);
+      expect(cspMetaOn).not.toBeNull();
+      expect(cspMetaOn![1]).toContain('https:');
+      expect(cspMetaOn![1]).toContain("frame-src 'none'");
+      expect(cspMetaOn![1]).toContain("form-action 'none'");
+    }
+  });
+
+  it('blocks stale WB_A pending Diff and unsaved WB_A worldbook drafts from overlaying onto rebound WB_B in composeVirtualPreviewAsset', () => {
+    const wbBCard = makeAliceCard();
+    wbBCard.data!.extensions!.world = 'WB_B';
+    const wbBAsset: BoundAssetState = {
+      avatar: 'Alice.png',
+      primaryWorldbookName: 'WB_B',
+      primaryWorldbookStatus: 'loaded',
+      cardFingerprint: 'fp_c',
+      worldbookFingerprint: 'fp_wb_b',
+      loadedAt: 2000,
+      externalModified: false,
+      card: wbBCard,
+      worldbook: {
+        entries: {
+          '0': {
+            uid: 0,
+            key: ['wb_b'],
+            keysecondary: [],
+            comment: 'WB_B Original Entry',
+            content: 'WB_B clean content',
+            constant: true,
+            selective: false,
+            selectiveLogic: 0,
+            order: 100,
+            position: 0,
+            disable: false,
+            excludeRecursion: false,
+            preventRecursion: false,
+            delayUntilRecursion: 0,
+            depth: 4,
+            role: 0,
+            scanDepth: null,
+          },
+        },
+      },
+    };
+
+    const now = Date.now();
+    const staleWbADiff: StagingDiffItem = {
+      id: 'diff_stale_wb_a',
+      targetAvatar: 'Alice.png',
+      op: {
+        kind: 'worldbook_add',
+        worldbookName: 'WB_A',
+        fields: {
+          comment: 'Leaked WB_A Diff Entry',
+          content: 'Should never appear in WB_B',
+        },
+      },
+      summary: '向 WB_A 新增条目',
+      selected: true,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const baseDraftForm = {
+      comment: 'Leaked WB_A Draft Entry',
+      content: 'Unsaved WB_A content',
+      constant: true,
+      disable: false,
+      keyText: '',
+      keysecondaryText: '',
+      selective: false,
+      selectiveLogic: 0,
+      position: 0,
+      depth: 4,
+      role: 0,
+      order: 100,
+      scanDepthText: '',
+      excludeRecursion: false,
+      preventRecursion: false,
+      delayUntilRecursionText: '0',
+    };
+
+    // Case 1: Stale WB_A pending Diff + unsaved `'new'` WB_A draft
+    const resNewDraft = composeVirtualPreviewAsset(wbBAsset, {
+      overlayStagedDiff: true,
+      stagedDiffItems: [staleWbADiff],
+      overlayUnsavedDraft: true,
+      unsavedDraft: {
+        wbOwnerName: 'WB_A',
+        editingWbUid: 'new',
+        wbDraftForm: baseDraftForm,
+      },
+    });
+
+    const entries1 = Object.values(resNewDraft.virtualAsset.worldbook!.entries);
+    expect(entries1).toHaveLength(1);
+    expect(entries1[0].comment).toBe('WB_B Original Entry');
+    expect(entries1[0].content).toBe('WB_B clean content');
+    expect(resNewDraft.overlaidDiffCount).toBe(0);
+    expect(resNewDraft.overlaidDraftCount).toBe(0);
+    expect(resNewDraft.overlayWarnings.some((w) => w.includes('WB_A') && w.includes('WB_B'))).toBe(true);
+    expect(resNewDraft.overlayWarnings.length).toBeGreaterThanOrEqual(2);
+
+    // Case 2: Unsaved numeric uid=0 edit draft belonging to WB_A must not overwrite WB_B uid=0
+    const resEditDraft = composeVirtualPreviewAsset(wbBAsset, {
+      overlayStagedDiff: false,
+      overlayUnsavedDraft: true,
+      unsavedDraft: {
+        wbOwnerName: 'WB_A',
+        editingWbUid: 0,
+        wbBaselineEntry: deepClone(wbBAsset.worldbook!.entries['0']),
+        wbInitialForm: { ...baseDraftForm, comment: 'WB_A Old Title', content: 'WB_A Old Body' },
+        wbDraftForm: { ...baseDraftForm, comment: 'WB_A Edited Title', content: 'WB_A Edited Body' },
+      },
+    });
+
+    const entries2 = Object.values(resEditDraft.virtualAsset.worldbook!.entries);
+    expect(entries2).toHaveLength(1);
+    expect(entries2[0].comment).toBe('WB_B Original Entry');
+    expect(entries2[0].content).toBe('WB_B clean content');
+    expect(resEditDraft.overlaidDraftCount).toBe(0);
+    expect(resEditDraft.overlayWarnings.some((w) => w.includes('WB_A') && w.includes('WB_B'))).toBe(true);
+  });
 });

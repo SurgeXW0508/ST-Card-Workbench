@@ -239,11 +239,22 @@ function recomputeVirtualAsset(resetMockIfNewCard = false): void {
     return;
   }
 
+  const unlockedScriptIds = new Set<string>();
+  for (const item of props.store.stagingDiffItems.value) {
+    if (
+      (item.op.kind === 'card_script_update' || item.op.kind === 'card_script_delete') &&
+      props.store.isCardScriptUnlocked(baseAsset.avatar, item.op.id)
+    ) {
+      unlockedScriptIds.add(item.op.id);
+    }
+  }
+
   const nextVirtual = composeVirtualPreviewAsset(baseAsset, {
     overlayStagedDiff: overlayStagedDiff.value,
     stagedDiffItems: props.store.stagingDiffItems.value,
     overlayUnsavedDraft: overlayUnsavedDraft.value,
     unsavedDraft: props.store.assetEditorDraft,
+    unlockedScriptIds,
   });
   virtualResult.value = nextVirtual;
 
@@ -281,7 +292,7 @@ function rebuildPreviewScene(options: { reloadIframe?: boolean } = {}): void {
 
     sandboxSrcdoc.value = buildSandboxSrcdoc({
       segments: scene.segments,
-      initialVariables: deepClone(mockStatData.value),
+      initialVariables: { stat_data: deepClone(mockStatData.value) },
       sessionToken: nextToken,
       allowExternalCdn: allowSandboxCdn.value,
       cdnHost: props.store.mvuCdnPreference.value.cdnHost,

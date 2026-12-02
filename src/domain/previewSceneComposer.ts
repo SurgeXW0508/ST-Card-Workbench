@@ -20,6 +20,7 @@ import {
   buildIncrementalRegexUpdateOp,
   buildIncrementalWorldbookUpdateOp,
   deepClone,
+  evaluateSingleOpAgainstFresh,
   findWorldbookEntryKey,
   parseWorldbookDelayValue,
   type CardScriptFormState,
@@ -91,6 +92,7 @@ export interface VirtualPreviewAssetOptions {
   stagedDiffItems?: readonly StagingDiffItem[];
   overlayUnsavedDraft?: boolean;
   unsavedDraft?: PreviewUnsavedDraftInput | null;
+  unlockedScriptIds?: ReadonlySet<string>;
 }
 
 export interface VirtualPreviewAssetResult {
@@ -187,17 +189,26 @@ export function composeVirtualPreviewAsset(
   let overlaidDiffCount = 0;
   let overlaidDraftCount = 0;
 
-  // 1. Overlay checked pending Staging Diff items
+  // 1. Overlay checked pending Staging Diff items (reusing save-time conflict checks)
   if (options.overlayStagedDiff && Array.isArray(options.stagedDiffItems)) {
     const eligible = options.stagedDiffItems.filter(
-      (item) =>
-        item.selected &&
-        item.status !== 'applied' &&
-        (!item.targetAvatar || item.targetAvatar === baseAsset.avatar),
+      (item) => item.selected && item.status !== 'applied',
     );
     if (eligible.length > 0) {
-      // Apply item-by-item so one stale op doesn't block previewing all other valid ops
+      // Validate and apply item-by-item so one stale or cross-target op doesn't block other valid ops
       for (const item of eligible) {
+        const conflict = evaluateSingleOpAgainstFresh(
+          item,
+          workingCard,
+          workingWb,
+          baseAsset.primaryWorldbookName,
+          baseAsset.avatar,
+          options.unlockedScriptIds,
+        );
+        if (conflict) {
+          overlayWarnings.push(`待审提案「${item.summary}」已跳过预览叠加：${conflict.reason}`);
+          continue;
+        }
         const applied = applyOpsToFresh(baseAsset.avatar, [item], workingCard, workingWb);
         if (applied.ok) {
           workingCard = applied.nextCard;
@@ -230,27 +241,37 @@ export function composeVirtualPreviewAsset(
       }
     }
 
-    // 2b. Unsaved worldbook entry draft
-    if (workingWb && draft.editingWbUid !== null && draft.editingWbUid !== undefined && draft.wbDraftForm) {
+    // 2b. Unsaved worldbook entry draft (guarded by wbOwnerName against cross-worldbook leaks)
+    if (draft.editingWbUid !== null && draft.editingWbUid !== undefined && draft.wbDraftForm) {
+      const draftWbOwner = (draft.wbOwnerName ?? '').trim();
+      const currentWbName = (baseAsset.primaryWorldbookName ?? '').trim();
+      const isCrossWorldbookDraft = Boolean(draftWbOwner && draftWbOwner !== currentWbName);
+
       if (draft.editingWbUid === 'new') {
-        const uid = allocateNextWorldbookUid(workingWb);
-        const cur = draft.wbDraftForm;
-        workingWb.entries[String(uid)] = createDefaultWorldbookEntry(uid, {
-          comment: cur.comment,
-          content: cur.content,
-          constant: cur.constant,
-          disable: cur.disable,
-          key: splitWorldbookKeywords(cur.keyText),
-          keysecondary: splitWorldbookKeywords(cur.keysecondaryText),
-          selective: cur.selective,
-          selectiveLogic: cur.selectiveLogic,
-          position: cur.position,
-          depth: cur.depth,
-          role: cur.role,
-          order: cur.order,
-          delayUntilRecursion: parseWorldbookDelayValue(cur.delayUntilRecursionText),
-        });
-        overlaidDraftCount++;
+        if (isCrossWorldbookDraft) {
+          overlayWarnings.push(
+            `未保存世界书新建草稿归属「${draftWbOwner}」，与当前主世界书「${currentWbName || '未绑定'}」不一致，已跳过跨世界书预览叠加。`,
+          );
+        } else if (workingWb) {
+          const uid = allocateNextWorldbookUid(workingWb);
+          const cur = draft.wbDraftForm;
+          workingWb.entries[String(uid)] = createDefaultWorldbookEntry(uid, {
+            comment: cur.comment,
+            content: cur.content,
+            constant: cur.constant,
+            disable: cur.disable,
+            key: splitWorldbookKeywords(cur.keyText),
+            keysecondary: splitWorldbookKeywords(cur.keysecondaryText),
+            selective: cur.selective,
+            selectiveLogic: cur.selectiveLogic,
+            position: cur.position,
+            depth: cur.depth,
+            role: cur.role,
+            order: cur.order,
+            delayUntilRecursion: parseWorldbookDelayValue(cur.delayUntilRecursionText),
+          });
+          overlaidDraftCount++;
+        }
       } else if (
         typeof draft.editingWbUid === 'number' &&
         draft.wbBaselineEntry &&
@@ -260,13 +281,19 @@ export function composeVirtualPreviewAsset(
           draft.wbBaselineEntry,
           draft.wbInitialForm,
           draft.wbDraftForm,
-          draft.wbOwnerName ?? baseAsset.primaryWorldbookName,
+          draftWbOwner || currentWbName,
         );
         if (op) {
-          const key = findWorldbookEntryKey(workingWb, op.uid);
-          if (key) {
-            workingWb.entries[key] = { ...workingWb.entries[key], ...deepClone(op.fields) };
-            overlaidDraftCount++;
+          if (isCrossWorldbookDraft) {
+            overlayWarnings.push(
+              `未保存世界书条目草稿 (uid=${draft.editingWbUid}) 归属「${draftWbOwner}」，与当前主世界书「${currentWbName || '未绑定'}」不一致，已跳过跨世界书预览叠加。`,
+            );
+          } else if (workingWb) {
+            const key = findWorldbookEntryKey(workingWb, op.uid);
+            if (key) {
+              workingWb.entries[key] = { ...workingWb.entries[key], ...deepClone(op.fields) };
+              overlaidDraftCount++;
+            }
           }
         }
       }

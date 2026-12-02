@@ -44,6 +44,10 @@ export interface ZodFieldNode {
   itemNode?: ZodFieldNode;
   /** For `raw_expr`: exact preserved source text for unrecognized complex chains */
   rawExpr?: string;
+  /** Original parsed source expression used for verbatim emission when subtree is untouched */
+  sourceExpr?: string;
+  /** Deterministic parse-time signature of own attributes & direct child identity/order */
+  parsedSignature?: string;
 }
 
 export interface ParsedMvuZodScript {
@@ -410,13 +414,88 @@ function tryParseClampTransform(argsRaw: string): { min: number; max: number } |
   return { min, max };
 }
 
+function computeZodNodeSelfSignature(node: ZodFieldNode): string {
+  return JSON.stringify({
+    kind: node.kind,
+    loose: Boolean(node.loose),
+    coerce: Boolean(node.coerce),
+    isInt: Boolean(node.isInt),
+    min: node.min ?? null,
+    max: node.max ?? null,
+    clamp: Boolean(node.clamp),
+    enumValues: node.enumValues ?? null,
+    orLiterals: node.orLiterals ?? null,
+    defaultMode: node.defaultMode ?? 'none',
+    defaultValue: node.defaultValue === undefined ? '__UNDEF__' : node.defaultValue,
+    optional: Boolean(node.optional),
+    description: node.description ?? '',
+    recordPartial: Boolean(node.recordPartial),
+    recordKeyExpr: node.recordKeyExpr ?? '',
+    rawExpr: node.rawExpr ?? '',
+    children: node.kind === 'object' ? (node.children ?? []).map((c) => [c.id, c.key]) : null,
+    valueNodeId: node.kind === 'record' ? (node.valueNode?.id ?? null) : null,
+    itemNodeId: node.kind === 'array' ? (node.itemNode?.id ?? null) : null,
+  });
+}
+
+function attachParsedSnapshot(node: ZodFieldNode, sourceExpr: string): ZodFieldNode {
+  node.sourceExpr = sourceExpr;
+  node.parsedSignature = computeZodNodeSelfSignature(node);
+  return node;
+}
+
+function isZodSubtreeUnchanged(node: ZodFieldNode): boolean {
+  if (typeof node.sourceExpr !== 'string' || typeof node.parsedSignature !== 'string') {
+    return false;
+  }
+  if (computeZodNodeSelfSignature(node) !== node.parsedSignature) {
+    return false;
+  }
+  if (node.kind === 'object') {
+    return (node.children ?? []).every((child) => isZodSubtreeUnchanged(child));
+  }
+  if (node.kind === 'record') {
+    return node.valueNode ? isZodSubtreeUnchanged(node.valueNode) : true;
+  }
+  if (node.kind === 'array') {
+    return node.itemNode ? isZodSubtreeUnchanged(node.itemNode) : true;
+  }
+  return true;
+}
+
+function reindentMultilineExpr(sourceExpr: string, indentLevel: number): string {
+  const trimmed = sourceExpr.trim();
+  if (!trimmed.includes('\n')) return trimmed;
+  const lines = trimmed.split('\n');
+  let minIndent = Infinity;
+  for (let i = 1; i < lines.length; i++) {
+    if (!lines[i].trim()) continue;
+    const match = lines[i].match(/^[ \t]*/);
+    const len = match ? match[0].length : 0;
+    if (len < minIndent) minIndent = len;
+  }
+  if (!Number.isFinite(minIndent)) minIndent = 0;
+  const targetIndent = '  '.repeat(indentLevel);
+  const out: string[] = [lines[0]];
+  for (let i = 1; i < lines.length; i++) {
+    if (!lines[i].trim()) {
+      out.push('');
+    } else {
+      out.push(`${targetIndent}${lines[i].slice(minIndent)}`);
+    }
+  }
+  return out.join('\n');
+}
+
 function makeRawExprNode(key: string, originalExpr: string): ZodFieldNode {
-  return {
+  const cleaned = stripLeadingTrailingComments(originalExpr);
+  const node: ZodFieldNode = {
     id: generateSafeId('zn'),
     key,
     kind: 'raw_expr',
-    rawExpr: stripLeadingTrailingComments(originalExpr),
+    rawExpr: cleaned,
   };
+  return attachParsedSnapshot(node, cleaned);
 }
 
 /**
@@ -502,6 +581,10 @@ export function parseZodFieldExpression(key: string, rawExpr: string): ZodFieldN
   }
 
   // 2. Parse chain modifiers; any unrecognized modifier degrades ONLY this node to `raw_expr`
+  let explicitMin: number | undefined;
+  let explicitMax: number | undefined;
+  let clampRange: { min: number; max: number } | null = null;
+
   for (const call of chain.calls) {
     if (call.method === 'describe') {
       const parsed = parseJsStringLiteral(call.argsRaw);
@@ -532,19 +615,37 @@ export function parseZodFieldExpression(key: string, rawExpr: string): ZodFieldN
 
     if ((call.method === 'min' || call.method === 'max') && node.kind === 'number') {
       const args = splitTopLevelByComma(call.argsRaw);
-      if (args.length < 1) return makeRawExprNode(key, cleaned);
+      // Guard (§2.2 item 2): `.min(n, "custom msg")` (>1 arg) degrades safely to `raw_expr`
+      if (args.length !== 1) return makeRawExprNode(key, cleaned);
       const parsed = parseSafeLiteralValue(args[0]);
       if (!parsed.ok || typeof parsed.value !== 'number') return makeRawExprNode(key, cleaned);
-      if (call.method === 'min') node.min = parsed.value;
-      else node.max = parsed.value;
+      if (call.method === 'min') {
+        if (explicitMin !== undefined) return makeRawExprNode(key, cleaned);
+        if (clampRange && clampRange.min !== parsed.value) return makeRawExprNode(key, cleaned);
+        explicitMin = parsed.value;
+        node.min = parsed.value;
+      } else {
+        if (explicitMax !== undefined) return makeRawExprNode(key, cleaned);
+        if (clampRange && clampRange.max !== parsed.value) return makeRawExprNode(key, cleaned);
+        explicitMax = parsed.value;
+        node.max = parsed.value;
+      }
       continue;
     }
 
     if (call.method === 'transform' && node.kind === 'number') {
       const clamp = tryParseClampTransform(call.argsRaw);
-      if (!clamp) {
+      if (!clamp || clampRange !== null) {
         return makeRawExprNode(key, cleaned);
       }
+      // Guard (§2.2 item 2): never allow `_.clamp` to silently override discordant `.min`/`.max`
+      if (
+        (explicitMin !== undefined && explicitMin !== clamp.min) ||
+        (explicitMax !== undefined && explicitMax !== clamp.max)
+      ) {
+        return makeRawExprNode(key, cleaned);
+      }
+      clampRange = clamp;
       node.min = clamp.min;
       node.max = clamp.max;
       node.clamp = true;
@@ -579,7 +680,7 @@ export function parseZodFieldExpression(key: string, rawExpr: string): ZodFieldN
     return makeRawExprNode(key, cleaned);
   }
 
-  return node;
+  return attachParsedSnapshot(node, cleaned);
 }
 
 /**
@@ -699,6 +800,11 @@ function formatLiteralJs(value: unknown): string {
 }
 
 export function emitZodFieldExpression(node: ZodFieldNode, indentLevel = 0): string {
+  // §2.2 item 1: Unchanged nodes & subtrees emit their exact original parsed `sourceExpr`
+  if (isZodSubtreeUnchanged(node) && typeof node.sourceExpr === 'string') {
+    return reindentMultilineExpr(node.sourceExpr, indentLevel);
+  }
+
   const indent = '  '.repeat(indentLevel);
   const childIndent = '  '.repeat(indentLevel + 1);
 
@@ -761,7 +867,8 @@ export function emitZodFieldExpression(node: ZodFieldNode, indentLevel = 0): str
     }
 
     case 'enum': {
-      const vals = (node.enumValues ?? []).filter((v) => v.length > 0);
+      // §2.2 item 2: Preserve legal empty string `""` enum options (only fallback if array is empty)
+      const vals = (node.enumValues ?? []).filter((v) => typeof v === 'string');
       const list = vals.length > 0 ? vals : ['默认'];
       expr = `z.enum([${list.map((v) => JSON.stringify(v)).join(', ')}])`;
       break;

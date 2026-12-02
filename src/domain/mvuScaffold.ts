@@ -90,6 +90,30 @@ export interface MvuScaffoldOptions extends MvuRemoteUrlOptions {
   includeRegexes?: boolean;
   /** Include primary worldbook [InitVar] and D1 update-rule entries (defaults to true when primary WB is loaded) */
   includeWorldbookEntries?: boolean;
+  /**
+   * Explicitly converts a legacy JSON `[InitVar]` entry into clean YAML (used ONLY by
+   * `buildLegacyInitVarMigrationOps` on `legacy_json` cards without a modern Schema script).
+   * Regular scaffold runs NEVER overwrite existing `[InitVar]`, `D1`, or card regexes.
+   */
+  migrateLegacyInitVar?: boolean;
+  /** Initial variable data preserved verbatim during explicit legacy `[InitVar]` migration */
+  legacyInitVarData?: Record<string, unknown>;
+}
+
+const MVU_BUNDLE_URL_RE =
+  /https?:\/\/[^'"`\s()]+?\/(?:MagicalAstrogy\/)?MagVarUpdate(?:@[A-Za-z0-9._-]+)?\/artifact\/bundle\.js/gi;
+const MVU_ZOD_UTIL_URL_RE =
+  /https?:\/\/[^'"`\s()]+?\/(?:StageDog\/)?tavern_resource(?:@[A-Za-z0-9._-]+)?\/dist\/util\/mvu_zod\.js/gi;
+
+/**
+ * Performs surgical in-place replacement of official `MagVarUpdate` / `mvu_zod.js` remote
+ * ESM import URLs while keeping 100% of custom Schema expressions, helpers, comments,
+ * and `$(() => { ... })` initialization logic untouched (§2.1 item 1).
+ */
+export function replaceMvuRemoteImportUrls(content: string, urls: MvuRemoteUrls): string {
+  return content
+    .replace(MVU_BUNDLE_URL_RE, urls.mvuBundleUrl)
+    .replace(MVU_ZOD_UTIL_URL_RE, urls.mvuZodUtilUrl);
 }
 
 function normalizeCdnHost(cdnHost?: string): string {
@@ -519,7 +543,8 @@ export function resolveCardMvuState(
  * 4. Primary worldbook `D1` `<UpdateVariable>` rule entry (`constant: true`, `@D1`)
  * 5. Card-scoped regexes: prompt-only strip, display hide `<UpdateVariable>`, `[界面] 状态栏显示`
  *
- * Existing components are updated in place by responsibility rather than duplicated!
+ * Existing MVU loader/Schema scripts receive surgical URL-only updates (preserving all custom code);
+ * existing `[InitVar]` (unless explicit legacy JSON migration), `D1`, and card regexes are preserved untouched.
  */
 export function buildMvuZodScaffoldOps(
   asset: BoundAssetState,
@@ -543,25 +568,31 @@ export function buildMvuZodScaffoldOps(
     });
   };
 
-  // 1. MVU Loader Script
-  const loaderContent = generateMvuLoaderScriptContent(urls);
+  // 1. MVU Loader Script: surgical URL-only replacement when existing; create when missing
   const existingLoader = findMvuLoaderScript(asset.card);
   if (existingLoader) {
-    if (existingLoader.content !== loaderContent || !existingLoader.enabled) {
+    const nextLoaderContent = replaceMvuRemoteImportUrls(existingLoader.content, urls);
+    const contentChanged = nextLoaderContent !== existingLoader.content;
+    const needsEnable = !existingLoader.enabled;
+    if (contentChanged || needsEnable) {
+      const patch: { enabled?: boolean; content?: string } = {};
+      const expectedBefore: { enabled?: boolean; content?: string } = {};
+      if (needsEnable) {
+        patch.enabled = true;
+        expectedBefore.enabled = existingLoader.enabled;
+      }
+      if (contentChanged) {
+        patch.content = nextLoaderContent;
+        expectedBefore.content = existingLoader.content;
+      }
       pushItem(
         {
           kind: 'card_script_update',
           id: existingLoader.id,
-          patch: {
-            enabled: true,
-            content: loaderContent,
-          },
-          expectedBefore: {
-            enabled: existingLoader.enabled,
-            content: existingLoader.content,
-          },
+          patch,
+          expectedBefore,
         },
-        `更新 MVU 远端加载脚本「${existingLoader.name}」${urls.pinned ? '（SHA 锁定）' : '（浮动最新）'}`,
+        `更新 MVU 远端加载脚本导入地址「${existingLoader.name}」${urls.pinned ? '（SHA 锁定）' : '（浮动最新）'}`,
       );
     }
   } else {
@@ -572,33 +603,41 @@ export function buildMvuZodScaffoldOps(
           name: 'MVU',
           enabled: true,
           info: 'Official MagVarUpdate remote ESM loader (MVU_ZOD)',
-          content: loaderContent,
+          content: generateMvuLoaderScriptContent(urls),
         },
       },
       `新增 MVU 远端加载脚本${urls.pinned ? '（SHA 锁定）' : '（浮动最新）'}`,
     );
   }
 
-  // 2. Zod Schema Registration Script
-  const schemaContent = generateMvuSchemaScriptContent(root, urls);
+  // 2. Zod Schema Registration Script: surgical URL-only replacement when existing; create when missing
   const existingSchema = findMvuSchemaScript(asset.card);
   if (existingSchema) {
-    if (existingSchema.content !== schemaContent || !existingSchema.enabled) {
-      pushItem(
-        {
-          kind: 'card_script_update',
-          id: existingSchema.id,
-          patch: {
-            enabled: true,
-            content: schemaContent,
+    if (existingSchema.id !== existingLoader?.id) {
+      const nextSchemaContent = replaceMvuRemoteImportUrls(existingSchema.content, urls);
+      const contentChanged = nextSchemaContent !== existingSchema.content;
+      const needsEnable = !existingSchema.enabled;
+      if (contentChanged || needsEnable) {
+        const patch: { enabled?: boolean; content?: string } = {};
+        const expectedBefore: { enabled?: boolean; content?: string } = {};
+        if (needsEnable) {
+          patch.enabled = true;
+          expectedBefore.enabled = existingSchema.enabled;
+        }
+        if (contentChanged) {
+          patch.content = nextSchemaContent;
+          expectedBefore.content = existingSchema.content;
+        }
+        pushItem(
+          {
+            kind: 'card_script_update',
+            id: existingSchema.id,
+            patch,
+            expectedBefore,
           },
-          expectedBefore: {
-            enabled: existingSchema.enabled,
-            content: existingSchema.content,
-          },
-        },
-        `更新 MVU_ZOD 变量结构脚本「${existingSchema.name}」`,
-      );
+          `更新 MVU_ZOD 变量结构脚本导入地址「${existingSchema.name}」`,
+        );
+      }
     }
   } else {
     pushItem(
@@ -608,45 +647,50 @@ export function buildMvuZodScaffoldOps(
           name: '变量结构 (MVU_ZOD)',
           enabled: true,
           info: 'MVU_ZOD Schema single source of truth',
-          content: schemaContent,
+          content: generateMvuSchemaScriptContent(root, urls),
         },
       },
       '新增 MVU_ZOD 变量结构脚本 (registerMvuSchema)',
     );
   }
 
-  // 3 & 4. Primary Worldbook Entries ([InitVar] + D1 Update Rules)
+  // 3 & 4. Primary Worldbook Entries ([InitVar] + D1 Update Rules):
+  // Existing entries are protected untouched (except explicit legacy JSON [InitVar] migration)
   if (
     options.includeWorldbookEntries !== false &&
     asset.primaryWorldbookStatus === 'loaded' &&
     asset.worldbook
   ) {
-    const defaultData = deriveDefaultDataFromZodTree(root) as Record<string, unknown>;
-    const initYaml = serializeInitVarYaml(defaultData);
     const existingInit = findInitVarWorldbookEntry(asset);
-
     if (existingInit) {
-      if (existingInit.content !== initYaml || !existingInit.disable) {
-        pushItem(
-          {
-            kind: 'worldbook_update',
-            worldbookName: asset.primaryWorldbookName,
-            uid: existingInit.uid,
-            fields: {
-              disable: true,
-              constant: false,
-              content: initYaml,
+      if (options.migrateLegacyInitVar) {
+        const initData =
+          options.legacyInitVarData ?? (deriveDefaultDataFromZodTree(root) as Record<string, unknown>);
+        const initYaml = serializeInitVarYaml(initData);
+        if (existingInit.content !== initYaml || !existingInit.disable) {
+          pushItem(
+            {
+              kind: 'worldbook_update',
+              worldbookName: asset.primaryWorldbookName,
+              uid: existingInit.uid,
+              fields: {
+                disable: true,
+                constant: false,
+                content: initYaml,
+              },
+              expectedBefore: {
+                disable: existingInit.disable,
+                constant: existingInit.constant,
+                content: existingInit.content,
+              },
             },
-            expectedBefore: {
-              disable: existingInit.disable,
-              constant: existingInit.constant,
-              content: existingInit.content,
-            },
-          },
-          `同步更新主世界书 [InitVar] 条目 (uid=${existingInit.uid})`,
-        );
+            `迁移旧版 [InitVar] 条目为现代 YAML (uid=${existingInit.uid})`,
+          );
+        }
       }
     } else {
+      const defaultData = deriveDefaultDataFromZodTree(root) as Record<string, unknown>;
+      const initYaml = serializeInitVarYaml(defaultData);
       pushItem(
         {
           kind: 'worldbook_add',
@@ -665,36 +709,9 @@ export function buildMvuZodScaffoldOps(
       );
     }
 
-    const d1Content = generateD1UpdateRuleContent(root);
     const existingD1 = findD1UpdateRuleEntry(asset);
-    if (existingD1) {
-      if (existingD1.content !== d1Content) {
-        pushItem(
-          {
-            kind: 'worldbook_update',
-            worldbookName: asset.primaryWorldbookName,
-            uid: existingD1.uid,
-            fields: {
-              constant: true,
-              disable: false,
-              position: WORLDBOOK_POSITION.AT_DEPTH,
-              depth: 1,
-              role: WORLDBOOK_ROLE.SYSTEM,
-              content: d1Content,
-            },
-            expectedBefore: {
-              constant: existingD1.constant,
-              disable: existingD1.disable,
-              position: existingD1.position,
-              depth: existingD1.depth,
-              role: existingD1.role,
-              content: existingD1.content,
-            },
-          },
-          `更新 D1 变量更新规则条目 (uid=${existingD1.uid})`,
-        );
-      }
-    } else {
+    if (!existingD1) {
+      const d1Content = generateD1UpdateRuleContent(root);
       pushItem(
         {
           kind: 'worldbook_add',
@@ -716,124 +733,69 @@ export function buildMvuZodScaffoldOps(
     }
   }
 
-  // 5. Card-Scoped Regexes
+  // 5. Card-Scoped Regexes: create missing responsibilities only; never overwrite existing user regexes
   if (options.includeRegexes !== false) {
     const regexes = getCardScopedRegexes(asset.card);
 
     // 5a. Prompt-only strip <UpdateVariable> and <StatusPlaceHolderImpl/>
-    const stripRegexDef = {
-      scriptName: '[MVU] 去除变量更新标签与占位符 (不发给AI)',
-      findRegex: '/<(?:UpdateVariable|StatusPlaceHolderImpl)[\\s\\S]*?(?:<\\/UpdateVariable>|\\/>)/gi',
-      replaceString: '',
-      placement: [REGEX_PLACEMENT.AI_OUTPUT],
-      disabled: false,
-      markdownOnly: false,
-      promptOnly: true,
-      runOnEdit: true,
-    };
     const existingStrip = findExistingRegexByRole(regexes, 'strip_prompt');
-    if (existingStrip) {
-      if (
-        existingStrip.findRegex !== stripRegexDef.findRegex ||
-        existingStrip.replaceString !== stripRegexDef.replaceString ||
-        existingStrip.disabled
-      ) {
-        pushItem(
-          {
-            kind: 'regex_update',
-            id: existingStrip.id,
-            patch: {
-              findRegex: stripRegexDef.findRegex,
-              replaceString: stripRegexDef.replaceString,
-              promptOnly: true,
-              markdownOnly: false,
-              disabled: false,
-            },
-            expectedBefore: {
-              findRegex: existingStrip.findRegex,
-              replaceString: existingStrip.replaceString,
-              promptOnly: existingStrip.promptOnly,
-              markdownOnly: existingStrip.markdownOnly,
-              disabled: existingStrip.disabled,
-            },
-          },
-          `更新提示词剥离正则「${existingStrip.scriptName}」`,
-        );
-      }
-    } else {
+    if (!existingStrip) {
       pushItem(
         {
           kind: 'regex_add',
-          script: stripRegexDef,
+          script: {
+            scriptName: '[MVU] 去除变量更新标签与占位符 (不发给AI)',
+            findRegex: '/<(?:UpdateVariable|StatusPlaceHolderImpl)[\\s\\S]*?(?:<\\/UpdateVariable>|\\/>)/gi',
+            replaceString: '',
+            placement: [REGEX_PLACEMENT.AI_OUTPUT],
+            disabled: false,
+            markdownOnly: false,
+            promptOnly: true,
+            runOnEdit: true,
+          },
         },
         '新增卡级正则：剥离 <UpdateVariable> 与占位符（仅提示词）',
       );
     }
 
     // 5b. Display-only hide <UpdateVariable>
-    const hideDisplayDef = {
-      scriptName: '[MVU] 隐藏变量更新块 (显示层)',
-      findRegex: '/<UpdateVariable>[\\s\\S]*?<\\/UpdateVariable>/gi',
-      replaceString: '',
-      placement: [REGEX_PLACEMENT.AI_OUTPUT],
-      disabled: false,
-      markdownOnly: true,
-      promptOnly: false,
-      runOnEdit: true,
-    };
     const existingHide = findExistingRegexByRole(regexes, 'hide_update_display');
-    if (existingHide) {
-      if (existingHide.findRegex !== hideDisplayDef.findRegex || existingHide.disabled) {
-        pushItem(
-          {
-            kind: 'regex_update',
-            id: existingHide.id,
-            patch: {
-              findRegex: hideDisplayDef.findRegex,
-              replaceString: '',
-              markdownOnly: true,
-              promptOnly: false,
-              disabled: false,
-            },
-            expectedBefore: {
-              findRegex: existingHide.findRegex,
-              replaceString: existingHide.replaceString,
-              markdownOnly: existingHide.markdownOnly,
-              promptOnly: existingHide.promptOnly,
-              disabled: existingHide.disabled,
-            },
-          },
-          `更新显示层隐藏正则「${existingHide.scriptName}」`,
-        );
-      }
-    } else {
+    if (!existingHide) {
       pushItem(
         {
           kind: 'regex_add',
-          script: hideDisplayDef,
+          script: {
+            scriptName: '[MVU] 隐藏变量更新块 (显示层)',
+            findRegex: '/<UpdateVariable>[\\s\\S]*?<\\/UpdateVariable>/gi',
+            replaceString: '',
+            placement: [REGEX_PLACEMENT.AI_OUTPUT],
+            disabled: false,
+            markdownOnly: true,
+            promptOnly: false,
+            runOnEdit: true,
+          },
         },
         '新增卡级正则：隐藏 <UpdateVariable>（仅显示层）',
       );
     }
 
     // 5c. Display-only Status Bar replacement
-    const statusReplace = generateStatusBarRegexReplace(root);
-    const statusBarDef = {
-      scriptName: '[界面] 状态栏显示',
-      findRegex: '/<StatusPlaceHolderImpl\\s*\\/>/gi',
-      replaceString: statusReplace,
-      placement: [REGEX_PLACEMENT.AI_OUTPUT],
-      disabled: false,
-      markdownOnly: true,
-      promptOnly: false,
-      runOnEdit: true,
-    };
     const existingStatusBar = findExistingRegexByRole(regexes, 'status_bar');
     if (!existingStatusBar) {
+      const statusReplace = generateStatusBarRegexReplace(root);
       pushItem(
         {
           kind: 'regex_add',
-          script: statusBarDef,
+          script: {
+            scriptName: '[界面] 状态栏显示',
+            findRegex: '/<StatusPlaceHolderImpl\\s*\\/>/gi',
+            replaceString: statusReplace,
+            placement: [REGEX_PLACEMENT.AI_OUTPUT],
+            disabled: false,
+            markdownOnly: true,
+            promptOnly: false,
+            runOnEdit: true,
+          },
         },
         '新增卡级正则：[界面] 状态栏显示 (<StatusPlaceHolderImpl/>)',
       );
@@ -861,6 +823,9 @@ export function buildLegacyInitVarMigrationOps(
     };
   }
 
+  const hasModernSchema = findMvuSchemaScript(asset.card) !== null;
+  const shouldConvertLegacyInitVar = initVar.format === 'legacy_json' && !hasModernSchema;
+
   const paths = collectSchemaPathIndex(initVar.inferredTree);
   const items = buildMvuZodScaffoldOps(asset, {
     cdnHost: cdnPref?.cdnHost,
@@ -870,6 +835,8 @@ export function buildLegacyInitVarMigrationOps(
     schemaRoot: deepClone(initVar.inferredTree),
     includeRegexes: true,
     includeWorldbookEntries: true,
+    migrateLegacyInitVar: shouldConvertLegacyInitVar,
+    legacyInitVarData: shouldConvertLegacyInitVar ? deepClone(initVar.data) : undefined,
   });
 
   return {

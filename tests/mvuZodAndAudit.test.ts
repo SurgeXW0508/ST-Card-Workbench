@@ -503,4 +503,245 @@ describe('Phase 3 MVU (Zod) Scaffold, Arbitrary-Depth Tree, Legacy Migration, Pa
     );
     expect(mergedFallback.config.mvuCdnPreference?.cdnHost).toBe('gcore.jsdelivr.net');
   });
+
+  it('switches CDN mirror and SHA pin on an existing MVU card by updating only remote import URLs without overwriting custom Schema code, [InitVar] tuned values, D1 rules, or status bar regexes', () => {
+    const asset = makeEmptyAliceAsset();
+    const customLoaderContent = [
+      '// Custom loader note to keep',
+      "import 'https://testingcf.jsdelivr.net/gh/MagicalAstrogy/MagVarUpdate/artifact/bundle.js';",
+    ].join('\n');
+    const customSchemaContent = [
+      "import { registerMvuSchema } from 'https://testingcf.jsdelivr.net/gh/StageDog/tavern_resource/dist/util/mvu_zod.js';",
+      "const CUSTOM_TAG = 'alchemist_v2';",
+      'export const Schema = z.object({',
+      '  角色: z.object({',
+      '    好感度: z.coerce.number().min(0).max(100).default(0),',
+      '  }).prefault({}),',
+      '});',
+      '$(() => {',
+      '  console.info(CUSTOM_TAG);',
+      '  registerMvuSchema(Schema);',
+      '});',
+    ].join('\n');
+
+    asset.card.data!.extensions!.tavern_helper = {
+      scripts: [
+        { type: 'script', id: 'sc_loader_custom', name: 'MVU', enabled: false, content: customLoaderContent },
+        { type: 'script', id: 'sc_schema_custom', name: '自定义变量结构', enabled: true, content: customSchemaContent },
+      ],
+      variables: {},
+    };
+
+    const customInitVarYaml = '# Author hand-tuned InitVar\n角色:\n  好感度: 65\n';
+    const customD1Content = '<status_current_variables>\n{{format_message_variable::stat_data}}\n</status_current_variables>\n<UpdateVariable>\nCUSTOM_D1_RULE_KEEP_ME\n</UpdateVariable>';
+    asset.worldbook = {
+      entries: {
+        '0': {
+          uid: 0,
+          key: [],
+          keysecondary: [],
+          comment: '[InitVar]',
+          content: customInitVarYaml,
+          constant: false,
+          selective: false,
+          selectiveLogic: 0,
+          order: 1,
+          position: 0,
+          disable: true,
+          excludeRecursion: true,
+          preventRecursion: true,
+          delayUntilRecursion: 0,
+          depth: 4,
+          role: 0,
+          scanDepth: null,
+        },
+        '1': {
+          uid: 1,
+          key: [],
+          keysecondary: [],
+          comment: '[MVU] D1 变量更新规则',
+          content: customD1Content,
+          constant: true,
+          selective: false,
+          selectiveLogic: 0,
+          order: 100,
+          position: 4,
+          disable: false,
+          excludeRecursion: false,
+          preventRecursion: false,
+          delayUntilRecursion: 0,
+          depth: 1,
+          role: 0,
+          scanDepth: null,
+        },
+      },
+    };
+    asset.card.data!.extensions!.regex_scripts = [
+      {
+        id: 'rx_strip_existing',
+        scriptName: '[MVU] 去除变量更新标签',
+        findRegex: '/<(?:UpdateVariable|StatusPlaceHolderImpl)[\\s\\S]*?(?:<\\/UpdateVariable>|\\/>)/gi',
+        replaceString: '',
+        trimStrings: [],
+        placement: [2],
+        disabled: false,
+        markdownOnly: false,
+        promptOnly: true,
+        runOnEdit: true,
+        substituteRegex: 0,
+        minDepth: null,
+        maxDepth: null,
+      },
+      {
+        id: 'rx_hide_existing',
+        scriptName: '[MVU] 隐藏变量更新块',
+        findRegex: '/<UpdateVariable>[\\s\\S]*?<\\/UpdateVariable>/gi',
+        replaceString: '',
+        trimStrings: [],
+        placement: [2],
+        disabled: false,
+        markdownOnly: true,
+        promptOnly: false,
+        runOnEdit: true,
+        substituteRegex: 0,
+        minDepth: null,
+        maxDepth: null,
+      },
+      {
+        id: 'rx_status_existing',
+        scriptName: '[界面] 状态栏显示',
+        findRegex: '/<StatusPlaceHolderImpl\\s*\\/>/gi',
+        replaceString: '<div class="custom-hud">CUSTOM_STATUS_BAR_KEEP_ME</div>',
+        trimStrings: [],
+        placement: [2],
+        disabled: false,
+        markdownOnly: true,
+        promptOnly: false,
+        runOnEdit: true,
+        substituteRegex: 0,
+        minDepth: null,
+        maxDepth: null,
+      },
+    ];
+
+    const ops = buildMvuZodScaffoldOps(asset, {
+      cdnHost: 'gcore.jsdelivr.net',
+      mvuCommitSha: 'abcdef1234567',
+      zodCommitSha: '9876543210fed',
+    });
+
+    // ONLY the two existing MVU scripts are updated (no worldbook/regex overwrites or duplicates!)
+    expect(ops).toHaveLength(2);
+    expect(ops.every((o) => o.op.kind === 'card_script_update')).toBe(true);
+
+    const applied = applyOpsToFresh('Alice.png', ops, asset.card, asset.worldbook);
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+
+    const updatedAsset: BoundAssetState = {
+      ...asset,
+      card: applied.nextCard,
+      worldbook: applied.nextWorldbook,
+    };
+    const resolved = resolveCardMvuState(updatedAsset);
+
+    // 1. Loader script: enabled + URL updated + custom comment intact
+    expect(resolved.loaderScript?.enabled).toBe(true);
+    expect(resolved.loaderScript?.content).toContain(
+      'https://gcore.jsdelivr.net/gh/MagicalAstrogy/MagVarUpdate@abcdef1234567/artifact/bundle.js',
+    );
+    expect(resolved.loaderScript?.content).toContain('// Custom loader note to keep');
+
+    // 2. Schema script: URL updated + custom helper & init logic 100% intact
+    expect(resolved.schemaScript?.content).toContain(
+      'https://gcore.jsdelivr.net/gh/StageDog/tavern_resource@9876543210fed/dist/util/mvu_zod.js',
+    );
+    expect(resolved.schemaScript?.content).toContain("const CUSTOM_TAG = 'alchemist_v2';");
+    expect(resolved.schemaScript?.content).toContain('console.info(CUSTOM_TAG);');
+    expect(resolved.schemaScript?.content).toContain('registerMvuSchema(Schema);');
+
+    // 3. [InitVar] keeps hand-tuned value 65 & comment (NOT reset to Schema default 0)
+    expect(updatedAsset.worldbook?.entries['0'].content).toBe(customInitVarYaml);
+    expect((resolved.initVar.data.角色 as Record<string, unknown>).好感度).toBe(65);
+
+    // 4. D1 rule & existing status bar regex are 100% untouched
+    expect(updatedAsset.worldbook?.entries['1'].content).toBe(customD1Content);
+    const statusRx = updatedAsset.card.data!.extensions!.regex_scripts!.find(
+      (r) => r.id === 'rx_status_existing',
+    );
+    expect(statusRx?.replaceString).toBe('<div class="custom-hud">CUSTOM_STATUS_BAR_KEEP_ME</div>');
+  });
+
+  it('preserves untouched Zod sibling expressions verbatim on local edit, guards discordant clamp/.min chains, and round-trips legal empty-string enum options', () => {
+    const schemaSource = [
+      "import { registerMvuSchema } from 'https://testingcf.jsdelivr.net/gh/StageDog/tavern_resource/dist/util/mvu_zod.js';",
+      'export const Schema = z.object({',
+      '  角色: z.object({',
+      '    体力: z.coerce.number().min(10),',
+      '    魔力: z.coerce.number().min(10).transform(v => _.clamp(v, 0, 100)).default(25),',
+      '    意志: z.coerce.number().min(5, "至少5点").default(10),',
+      '    称号: z.enum(["", "Workshop", "Library"]).default(""),',
+      '    地点: z.string().default("Workshop"),',
+      '  }).prefault({}),',
+      '  属性: z.object({',
+      '    等级: z.coerce.number().min(1),',
+      '  }).prefault({}),',
+      '});',
+      '$(() => {',
+      '  registerMvuSchema(Schema);',
+      '});',
+    ].join('\n');
+
+    const parsed = parseMvuZodScript(schemaSource);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const charNode = parsed.root.children!.find((c) => c.key === '角色')!;
+    const staminaNode = charNode.children!.find((c) => c.key === '体力')!;
+    const manaNode = charNode.children!.find((c) => c.key === '魔力')!;
+    const willNode = charNode.children!.find((c) => c.key === '意志')!;
+    const titleNode = charNode.children!.find((c) => c.key === '称号')!;
+    const placeNode = charNode.children!.find((c) => c.key === '地点')!;
+
+    // Discordant `.min(10)` + `_.clamp(v, 0, 100)` and multi-arg `.min(5, "至少5点")` safely degrade to raw_expr
+    expect(staminaNode.kind).toBe('number');
+    expect(staminaNode.min).toBe(10);
+    expect(manaNode.kind).toBe('raw_expr');
+    expect(manaNode.rawExpr).toBe('z.coerce.number().min(10).transform(v => _.clamp(v, 0, 100)).default(25)');
+    expect(willNode.kind).toBe('raw_expr');
+    expect(willNode.rawExpr).toBe('z.coerce.number().min(5, "至少5点").default(10)');
+    expect(titleNode.kind).toBe('enum');
+    expect(titleNode.enumValues).toEqual(['', 'Workshop', 'Library']);
+    expect(titleNode.defaultValue).toBe('');
+
+    // Edit ONLY 地点.defaultValue from "Workshop" -> "Library"
+    placeNode.defaultValue = 'Library';
+    const emittedAfterLocalEdit = emitMvuZodScript(parsed, parsed.root);
+
+    // Every untouched sibling node & subtree keeps its exact verbatim sourceExpr!
+    expect(emittedAfterLocalEdit).toContain('体力: z.coerce.number().min(10),');
+    expect(emittedAfterLocalEdit).toContain(
+      '魔力: z.coerce.number().min(10).transform(v => _.clamp(v, 0, 100)).default(25),',
+    );
+    expect(emittedAfterLocalEdit).toContain('意志: z.coerce.number().min(5, "至少5点").default(10),');
+    expect(emittedAfterLocalEdit).toContain('称号: z.enum(["", "Workshop", "Library"]).default(""),');
+    expect(emittedAfterLocalEdit).toContain('地点: z.string().default("Library"),');
+    expect(emittedAfterLocalEdit).toContain('等级: z.coerce.number().min(1),');
+
+    // Now directly edit the enum node itself while retaining legal empty string `""`
+    titleNode.enumValues = ['', 'Workshop', 'Library', 'Tower'];
+    titleNode.defaultValue = '';
+    const emittedAfterEnumEdit = emitMvuZodScript(parsed, parsed.root);
+    expect(emittedAfterEnumEdit).toContain('称号: z.enum(["", "Workshop", "Library", "Tower"]).default(""),');
+
+    const reparsed = parseMvuZodScript(emittedAfterEnumEdit);
+    expect(reparsed.ok).toBe(true);
+    if (!reparsed.ok) return;
+    const reparsedTitle = reparsed.root.children!
+      .find((c) => c.key === '角色')!
+      .children!.find((c) => c.key === '称号')!;
+    expect(reparsedTitle.kind).toBe('enum');
+    expect(reparsedTitle.enumValues).toEqual(['', 'Workshop', 'Library', 'Tower']);
+    expect(reparsedTitle.defaultValue).toBe('');
+  });
 });

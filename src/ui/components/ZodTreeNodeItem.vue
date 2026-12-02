@@ -61,6 +61,8 @@ function handleKindChange(nextKind: ZodNodeKind): void {
   props.node.valueNode = fresh.valueNode;
   props.node.itemNode = fresh.itemNode;
   props.node.rawExpr = fresh.rawExpr;
+  props.node.sourceExpr = undefined;
+  props.node.parsedSignature = undefined;
   props.node.description = keepDesc;
   props.node.optional = keepOptional;
   expanded.value = true;
@@ -128,13 +130,38 @@ function handleDefaultNumberInput(ev: Event): void {
   emit('change');
 }
 
+function formatEnumValuesForInput(values: readonly string[] | undefined): string {
+  return (values ?? []).map((v) => (v === '' ? '""' : v)).join(', ');
+}
+
+function parseEnumValuesFromInput(raw: string): string[] {
+  if (!raw.trim()) return ['默认'];
+  const parts = raw.split(/[,，\n]/);
+  const result: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const t = parts[i].trim();
+    if (t === '""' || t === "''") {
+      result.push('');
+    } else if (t === '') {
+      // Preserve explicit empty slots (e.g. `, Workshop` or `A, , B`)
+      if (parts.length > 1 && i < parts.length - 1) {
+        result.push('');
+      }
+    } else if (
+      (t.startsWith('"') && t.endsWith('"') && t.length >= 2) ||
+      (t.startsWith("'") && t.endsWith("'") && t.length >= 2)
+    ) {
+      result.push(t.slice(1, -1));
+    } else {
+      result.push(t);
+    }
+  }
+  return result.length > 0 ? result : ['默认'];
+}
+
 function handleEnumValuesInput(ev: Event): void {
   const raw = (ev.target as HTMLInputElement).value;
-  const list = raw
-    .split(/[,，\n]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  props.node.enumValues = list.length > 0 ? list : ['默认'];
+  props.node.enumValues = parseEnumValuesFromInput(raw);
   if (
     props.node.defaultMode !== 'none' &&
     (typeof props.node.defaultValue !== 'string' || !props.node.enumValues.includes(props.node.defaultValue))
@@ -367,13 +394,13 @@ function ensureArrayItemNode(): void {
         <!-- Enum specific -->
         <template v-else-if="node.kind === 'enum'">
           <div class="st-cw-field">
-            <label>枚举项（逗号分隔）</label>
+            <label>枚举项（逗号分隔，空串可用 ""）</label>
             <input
               class="st-cw-input"
               type="text"
-              :value="(node.enumValues ?? []).join(', ')"
+              :value="formatEnumValuesForInput(node.enumValues)"
               :disabled="readonly"
-              @input="handleEnumValuesInput"
+              @change="handleEnumValuesInput"
             />
           </div>
           <div class="st-cw-field">
@@ -384,8 +411,8 @@ function ensureArrayItemNode(): void {
               :disabled="readonly"
               @change="node.defaultValue = ($event.target as HTMLSelectElement).value; emit('change')"
             >
-              <option v-for="opt in node.enumValues ?? []" :key="opt" :value="opt">
-                {{ opt }}
+              <option v-for="(opt, idx) in node.enumValues ?? []" :key="`${idx}_${opt}`" :value="opt">
+                {{ opt === '' ? '""（空字符串）' : opt }}
               </option>
             </select>
           </div>

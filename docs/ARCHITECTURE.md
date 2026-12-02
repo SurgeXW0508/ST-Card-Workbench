@@ -11,7 +11,7 @@
 | **Phase 0** | Repository bootstrap, hygiene check script, and master architecture anchors | **Completed** | `AGENTS.md`, `.gitignore`, `scripts/check-privacy.mjs`, and this ledger established |
 | **Phase 1** | Extension shell (`#extensionsMenu`), thin lazy-load launcher, responsive container, storage abstraction, isolated `ChatCompletionService` streaming chat, Preset Lens, Prompt Packs, and v2 pre-merge hardening | **Completed** | Implemented & hardened on `feat/phase1-foundation` (`vue-tsc`, Vitest, deterministic split `dist/`, bundle gate, privacy check passing) |
 | **Phase 2** | One-Thread-One-Card binding, native lossless Card/Primary Worldbook/Card-Scoped Regex IO, read-only card scripts, resident catalog & dual-mode `<cw_read>`/`<cw_patch>` protocol, Staging Diff with op-level / `targetAvatar` / worldbook-identity conflict guard, bounded full-fidelity snapshots/rollback, Save as Copy, Data Maid self-healing, and pre-merge asset-safety hardening | **Completed** | Implemented & hardened on `feat/phase2-card-assets-and-diff` (`vue-tsc`, 14 Vitest suites / 89 tests, deterministic split `dist/` with async asset/diff chunks, bundle gate, privacy check passing) |
-| **Phase 3** | Modern MVU (Zod Schema) single-source generation and live sandbox preview for status bars & micro-UI widgets | **Planned** | — |
+| **Phase 3** | Official remote-ESM `MVU_ZOD` scaffolding, lossless card script IO, arbitrary-depth Zod tree/code dual view, cross-asset path check, and staged-diff-overlay sandbox preview | **Ready for Coding** | Spec locked in [ACTIVE_PHASE_SPEC.md](ACTIVE_PHASE_SPEC.md) |
 | **Phase 4** | Side-docked `[Workbench_Test]` live chat audition, World Info dry-run inspection, and one-click error feedback | **Planned** | — |
 
 ---
@@ -68,7 +68,7 @@
 ### Anchor 1 — Host Form, Entry Point & Zero-Intrusion Boundary
 - Implemented as a standalone SillyTavern third-party frontend extension (`public/scripts/extensions/third-party/ST-Card-Workbench`) built with Vue 3, TypeScript, and Vite (`dist/index.js` thin launcher shell + on-demand `dist/workbenchMount.chunk.js` and async feature chunks with mount-scoped style injection).
 - **Launcher Entry**: Injects a clean launcher item inside SillyTavern's magic-wand extensions menu (`#extensionsMenu`) plus a standard enable/open control in `#extensions_settings2`, avoiding top-navbar clutter on both desktop and mobile.
-- **Host Capability Separation**: Dispatches isolated authoring LLM requests exclusively through SillyTavern's public `getContext().ChatCompletionService` (zero World Info scan, zero RP lifecycle events); performs card, worldbook, and card-scoped regex IO through SillyTavern's native context functions and `/api/characters/*` / `/api/worldinfo/*` endpoints with lossless field-level merges (fresh server reads, `merge-attributes`, raw worldbook structures); uses `window.TavernHelper` only for read-only preset prompt projection and, from Phase 3, script/variable runtime integration—never as a lossy card or worldbook write path.
+- **Host Capability Separation**: Dispatches isolated authoring LLM requests exclusively through SillyTavern's public `getContext().ChatCompletionService` (zero World Info scan, zero RP lifecycle events); performs card, worldbook, card-scoped regex, and card-scoped `tavern_helper` script IO through SillyTavern's native context functions and `/api/characters/*` / `/api/worldinfo/*` endpoints with lossless field-level merges (fresh server reads, `merge-attributes`, raw worldbook structures); uses `window.TavernHelper` only for read-only preset prompt projection and Phase 4 live-audition runtime inspection—never as a lossy card, script, or worldbook write path.
 - **Idle Zero-Footprint & Zero Startup Body Load**: At SillyTavern startup, only the thin launcher shell executes—zero UI framework, workbench body, stores, or styles are downloaded or parsed until the user clicks open. When closed or disabled, zero Vue instances, DOM/style nodes, background timers, `fetch` wrappers, global `MutationObserver`s, or global tool registrations remain active.
 
 ### Anchor 2 — Pluggable Storage Provider (`WorkbenchStorageProvider`)
@@ -111,8 +111,8 @@
 ## 4. Planned Roadmap Summary
 
 1. **Phase 3 — Modern MVU (Zod) Sync & Live Widget/Status Preview**:
-   - One-click MVU base injector, `propose_mvu_patch`, Zod variable-path tree inspector + code editor, and cross-artifact path consistency checks.
-   - Isolated HTML/CSS/regex sandbox preview with sample inputs and schema-driven mock variable controls; optional EJS dynamic entry helper.
+   - Lossless card script IO (`<cw_patch>` `card_scripts` + oversized-bundle guard), official remote-ESM `MVU_ZOD` kit injector, arbitrary-depth Zod variable-tree ↔ code dual view, legacy `[InitVar]` reader/migration slot, and cross-asset path consistency checks.
+   - Isolated `<iframe sandbox="allow-scripts">` preview with staged-diff overlay, custom `W×H px` viewports, schema-driven mock variable controls, lightweight EJS helper, and one-click preview-to-chat feedback.
 2. **Phase 4 — Side-Docked `[Workbench_Test]` Audition & Diagnostics**:
    - Automated `[Workbench_Test]` chat lifecycle (create/enter/reset) paired with side-docked UI mode.
    - `getWorldInfoPrompt` dry-run activation inspector, live floor MVU variable diff/error reader, and one-click diagnostic forwarding back to the authoring chat.

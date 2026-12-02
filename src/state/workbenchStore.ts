@@ -264,6 +264,67 @@ function writeDockedWidthPreference(preset: DockedWidthPreset): void {
   }
 }
 
+const AUDITION_BOOKMARK_STORAGE_KEY = 'st_cw_audition_bookmark_v1';
+
+function parseStoredAuditionBookmark(raw: string | null): AuditionReturnBookmark | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    const kind = obj.kind;
+    if (kind !== 'home' && kind !== 'character' && kind !== 'group') return null;
+    if (typeof obj.targetAvatar !== 'string' || !obj.targetAvatar.trim()) return null;
+
+    const bookmark: AuditionReturnBookmark = {
+      kind,
+      targetAvatar: obj.targetAvatar,
+    };
+    if (typeof obj.originAvatar === 'string' && obj.originAvatar) {
+      bookmark.originAvatar = obj.originAvatar;
+    }
+    if (typeof obj.originChatId === 'string' && obj.originChatId) {
+      bookmark.originChatId = obj.originChatId;
+    }
+    if (typeof obj.originGroupId === 'string' && obj.originGroupId) {
+      bookmark.originGroupId = obj.originGroupId;
+    }
+    if (typeof obj.originGroupChatId === 'string' && obj.originGroupChatId) {
+      bookmark.originGroupChatId = obj.originGroupChatId;
+    }
+    if (typeof obj.targetPreviousChatId === 'string' && obj.targetPreviousChatId) {
+      bookmark.targetPreviousChatId = obj.targetPreviousChatId;
+    }
+    return bookmark;
+  } catch {
+    return null;
+  }
+}
+
+function readStoredAuditionBookmark(): AuditionReturnBookmark | null {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return parseStoredAuditionBookmark(localStorage.getItem(AUDITION_BOOKMARK_STORAGE_KEY));
+    }
+  } catch {
+    // Ignore restricted storage environments
+  }
+  return null;
+}
+
+function writeStoredAuditionBookmark(bookmark: AuditionReturnBookmark | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (!bookmark) {
+      localStorage.removeItem(AUDITION_BOOKMARK_STORAGE_KEY);
+    } else {
+      localStorage.setItem(AUDITION_BOOKMARK_STORAGE_KEY, JSON.stringify(bookmark));
+    }
+  } catch {
+    // Ignore restricted storage environments
+  }
+}
+
 function createId(prefix: string): string {
   return generateSafeId(prefix);
 }
@@ -372,11 +433,16 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   const unlockedProtectedScriptKeys = reactive(new Set<string>());
   // --- Phase 4 Live Audition & Host Chat Telemetry State ---
   const isAuditionBusy = ref(false);
-  const auditionReturnBookmark = ref<AuditionReturnBookmark | null>(null);
+  const auditionReturnBookmark = ref<AuditionReturnBookmark | null>(readStoredAuditionBookmark());
   const auditionError = ref<string | null>(null);
   const auditionNotice = ref<string | null>(null);
   const hostLiveChat = ref<HostLiveChatSummary>(hostAuditionBridge.getLiveChatSummary());
   const hostChatRevision = ref(0);
+
+  function setAuditionReturnBookmark(next: AuditionReturnBookmark | null): void {
+    auditionReturnBookmark.value = next ? { ...next } : null;
+    writeStoredAuditionBookmark(auditionReturnBookmark.value);
+  }
 
   let disposed = false;
   let disposePromise: Promise<void> | null = null;
@@ -707,6 +773,21 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       ...fresh,
       alternate_greetings: [...fresh.alternate_greetings],
     };
+    recomputeHasUnsavedAssetDrafts();
+  }
+
+  /**
+   * Resets ONLY the Worldbook sub-editor (`editingWbUid` / `wbBaselineEntry` / `wbInitialForm` /
+   * `wbDraftForm`) and recomputes global dirty state without touching Card, Regex, Script, or MVU
+   * Schema unsaved drafts (§2.1 item 1).
+   */
+  function resetWorldbookSubEditorDraft(): void {
+    const freshForm = createWorldbookEntryFormState();
+    assetEditorDraft.editingWbUid = null;
+    assetEditorDraft.wbBaselineEntry = null;
+    assetEditorDraft.wbInitialForm = deepClone(freshForm);
+    assetEditorDraft.wbDraftForm = freshForm;
+    assetEditorDraft.wbOwnerName = boundAsset.value?.primaryWorldbookName ?? '';
     recomputeHasUnsavedAssetDrafts();
   }
 
@@ -1403,11 +1484,18 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       onCharacterRenamed: (oldAvatar, newAvatar) => {
         if (disposed) return;
         if (auditionReturnBookmark.value) {
-          if (auditionReturnBookmark.value.targetAvatar === oldAvatar) {
-            auditionReturnBookmark.value.targetAvatar = newAvatar;
+          let bookmarkChanged = false;
+          const updated = { ...auditionReturnBookmark.value };
+          if (updated.targetAvatar === oldAvatar) {
+            updated.targetAvatar = newAvatar;
+            bookmarkChanged = true;
           }
-          if (auditionReturnBookmark.value.originAvatar === oldAvatar) {
-            auditionReturnBookmark.value.originAvatar = newAvatar;
+          if (updated.originAvatar === oldAvatar) {
+            updated.originAvatar = newAvatar;
+            bookmarkChanged = true;
+          }
+          if (bookmarkChanged) {
+            setAuditionReturnBookmark(updated);
           }
         }
         void handleHostCharacterRenamed(oldAvatar, newAvatar);
@@ -1632,6 +1720,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return initPromise;
     }
 
+    auditionReturnBookmark.value = readStoredAuditionBookmark();
+
     initPromise = loadFromCurrentStorage().finally(() => {
       initPromise = null;
     });
@@ -1681,6 +1771,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     return hostAssetBridge.getLiveContext();
   }
 
+  function getCachedHostWorldInfoSettings() {
+    return hostAssetBridge.getCachedWorldInfoSettings();
+  }
+
   const isBoundCardActiveInHost = computed(() => {
     const avatar = boundAsset.value?.avatar;
     if (!avatar) return false;
@@ -1721,13 +1815,17 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     try {
       const res = await operation(avatar);
+      if (res.ok && res.bookmark !== undefined) {
+        if (disposed) {
+          writeStoredAuditionBookmark(res.bookmark);
+        } else {
+          setAuditionReturnBookmark(res.bookmark);
+        }
+      }
       if (disposed) return res;
       refreshHostLiveChatSummary();
       hostChatRevision.value += 1;
       if (res.ok) {
-        if (res.bookmark !== undefined) {
-          auditionReturnBookmark.value = res.bookmark;
-        }
         if (res.message) {
           auditionNotice.value = res.message;
         }
@@ -3858,8 +3956,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     dismissPendingRegexAuth,
     setHasUnsavedAssetDrafts,
     recomputeHasUnsavedAssetDrafts,
+    isWorldbookDraftDirty,
     syncAssetEditorDraftWithBoundAsset,
     resetCardSubEditorDraft,
+    resetWorldbookSubEditorDraft,
     resetAssetEditorDraft,
     clearLastWriteOutcome,
     requestQuickFill,
@@ -3873,6 +3973,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     // Phase 4 Live Audition Actions
     getHostLiveContext,
+    getCachedHostWorldInfoSettings,
     refreshHostLiveChatSummary,
     dismissAuditionFeedback,
     enterLiveAudition,

@@ -27,6 +27,7 @@ export interface TavernHelperGlobal {
   getPresetNames?: () => string[];
   getLoadedPresetName?: () => string;
   getPreset?: (target: string) => { prompts?: PresetPrompt[]; [key: string]: unknown } | null | undefined;
+  getGlobalWorldbookNames?: () => string[];
 }
 
 export interface ChatCompletionSettings {
@@ -163,12 +164,32 @@ export interface WIPromptResult {
   worldInfoBefore?: string;
   worldInfoAfter?: string;
   worldInfoExamples?: Array<{ position?: number; content?: string }>;
+  EMEntries?: Array<{ position?: number; content?: string }>;
   worldInfoDepth?: Array<{ depth?: number; role?: number; entries?: string[] }>;
+  WIDepthEntries?: Array<{ depth?: number; role?: number; entries?: string[] }>;
   anBefore?: string[];
+  ANBeforeEntries?: string[];
   anAfter?: string[];
+  ANAfterEntries?: string[];
   outletEntries?: Record<string, string[]>;
   allActivatedEntries?: Set<WIActivatedEntryLike> | WIActivatedEntryLike[];
   promptEntrySources?: WIPromptEntrySources;
+}
+
+export interface HostWorldInfoSettingsSnapshot {
+  globalSelect: string[];
+  includeNames?: boolean;
+  depth?: number;
+}
+
+export interface HostExtensionPromptEntry {
+  value?: string;
+  position?: number;
+  depth?: number;
+  scan?: boolean;
+  role?: number;
+  filter?: (...args: unknown[]) => unknown;
+  [key: string]: unknown;
 }
 
 export interface SillyTavernExtensionSettings {
@@ -206,6 +227,16 @@ export interface SillyTavernContext {
   chatId?: string;
   getCurrentChatId?: () => string | undefined;
   chatMetadata?: Record<string, unknown>;
+  extensionPrompts?: Record<string, HostExtensionPromptEntry | undefined>;
+  worldInfoSettings?: {
+    world_info?: { globalSelect?: string[]; [key: string]: unknown };
+    world_info_include_names?: boolean;
+    world_info_depth?: number;
+    globalSelect?: string[];
+    includeNames?: boolean;
+    depth?: number;
+    [key: string]: unknown;
+  };
   name1?: string;
   name2?: string;
   maxContext?: number;
@@ -224,7 +255,7 @@ export interface SillyTavernContext {
   getOneCharacter?: (avatar: string) => Promise<void>;
   selectCharacterById?: (id: number | string, options?: { switchMenu?: boolean }) => Promise<void>;
   reloadCurrentChat?: () => Promise<void>;
-  saveChat?: () => Promise<void>;
+  saveChat?: () => Promise<boolean | void>;
   openGroupChat?: (groupId: string, chatId: string) => Promise<void>;
   executeSlashCommandsWithOptions?: (
     command: string,

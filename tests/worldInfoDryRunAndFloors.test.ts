@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { createApp, nextTick } from 'vue';
+import { createApp, h, nextTick, ref } from 'vue';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   BoundAssetState,
@@ -622,5 +622,358 @@ describe('Phase 4 World Info Dry-Run Inspector & Live Floor MVU Variable Diagnos
 
     app.unmount();
     await store.dispose();
+  });
+
+  it('isolates host dry-run side-effects via FIFO lock (Author Note & timedWorldInfo restore), guards host generation, and pauses background dry-runs when pane active=false', async () => {
+    const asset = makeAliceAssetWithWb();
+    const originalFilterFn = () => true;
+    const seenAnValuesBeforeMutation: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    // 1. Author's Note initially exists (with filter fn) and chatMetadata has NO timedWorldInfo
+    const context: SillyTavernContext = {
+      characters: [asset.card],
+      characterId: 0,
+      chatId: WORKBENCH_TEST_CHAT_NAME,
+      chat: [
+        { name: 'User', is_user: true, mes: '星光药剂怎么配？' },
+      ],
+      maxContext: 8192,
+      chatMetadata: { note_prompt: 'Initial note' },
+      extensionPrompts: {
+        '2_floating_prompt': {
+          value: 'Original Author Note',
+          position: 1,
+          depth: 4,
+          scan: true,
+          role: 0,
+          filter: originalFilterFn,
+        },
+      },
+      getWorldInfoPrompt: vi.fn(async (): Promise<WIPromptResult> => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        const curAn = context.extensionPrompts?.['2_floating_prompt']?.value ?? '';
+        seenAnValuesBeforeMutation.push(curAn);
+
+        // Simulate upstream SillyTavern side-effects during async dry-run:
+        // (a) Overwrites extensionPrompts['2_floating_prompt'] by appending ANTop text & dropping filter
+        context.extensionPrompts!['2_floating_prompt'] = {
+          value: `[ANTop Hit]\n${curAn}`,
+          position: 1,
+          depth: 4,
+          scan: true,
+          role: 0,
+        };
+        // (b) Initializes chatMetadata.timedWorldInfo on a clean chat
+        context.chatMetadata!.timedWorldInfo = { sticky: { 'Alice_WB::2': 3 }, cooldown: {} };
+
+        await new Promise((r) => setTimeout(r, 15));
+        inFlight -= 1;
+
+        return {
+          allActivatedEntries: new Set([
+            {
+              world: 'Alice_WB',
+              uid: 2,
+              comment: '星光药剂配方',
+              constant: false,
+              position: 2,
+              content: '星光药剂需要银月露与星尘草共同熬制。',
+            },
+          ]),
+          promptEntrySources: {
+            version: 1 as const,
+            before: [],
+            after: [],
+            anBefore: [
+              { world: 'Alice_WB', uid: 2, content: '星光药剂需要银月露与星尘草共同熬制。' },
+            ],
+            anAfter: [],
+            examples: [],
+            depth: [],
+            outlets: {},
+          },
+        };
+      }),
+    };
+
+    // Fire 3 concurrent dry-runs -> FIFO lock serializes them, zero accumulation across runs!
+    const concurrentReports = await Promise.all([
+      runWorldInfoDryRun({
+        asset,
+        context,
+        liveHostAvatar: 'Alice.png',
+        sourceMode: 'live_chat',
+      }),
+      runWorldInfoDryRun({
+        asset,
+        context,
+        liveHostAvatar: 'Alice.png',
+        sourceMode: 'live_chat',
+      }),
+      runWorldInfoDryRun({
+        asset,
+        context,
+        liveHostAvatar: 'Alice.png',
+        sourceMode: 'live_chat',
+      }),
+    ]);
+
+    expect(maxInFlight).toBe(1);
+    expect(seenAnValuesBeforeMutation).toEqual([
+      'Original Author Note',
+      'Original Author Note',
+      'Original Author Note',
+    ]);
+    expect(concurrentReports.every((r) => r.mode === 'host_live_dry_run')).toBe(true);
+    expect(context.extensionPrompts?.['2_floating_prompt']?.value).toBe('Original Author Note');
+    expect(context.extensionPrompts?.['2_floating_prompt']?.filter).toBe(originalFilterFn);
+    expect(Object.prototype.hasOwnProperty.call(context.chatMetadata!, 'timedWorldInfo')).toBe(false);
+
+    // 2. Existing timedWorldInfo & absent '2_floating_prompt' -> restored verbatim even if getWorldInfoPrompt throws!
+    context.extensionPrompts = {};
+    context.chatMetadata = {
+      timedWorldInfo: { sticky: { 'Alice_WB::1': 2 }, cooldown: { 'Alice_WB::3': 1 } },
+    };
+    const throwingSpy = vi.fn(async () => {
+      context.extensionPrompts!['2_floating_prompt'] = { value: 'Injected during error' };
+      context.chatMetadata!.timedWorldInfo = { sticky: {}, cooldown: {} };
+      throw new Error('simulated dry-run error');
+    });
+    context.getWorldInfoPrompt = throwingSpy;
+
+    await expect(
+      runWorldInfoDryRun({
+        asset,
+        context,
+        liveHostAvatar: 'Alice.png',
+        sourceMode: 'live_chat',
+      }),
+    ).rejects.toThrow('simulated dry-run error');
+
+    expect(Object.prototype.hasOwnProperty.call(context.extensionPrompts, '2_floating_prompt')).toBe(false);
+    expect(context.chatMetadata.timedWorldInfo).toEqual({
+      sticky: { 'Alice_WB::1': 2 },
+      cooldown: { 'Alice_WB::3': 1 },
+    });
+
+    // 3. When host streamingProcessor is active, dry-run skips host getWorldInfoPrompt and uses offline simulation
+    const activeGenSpy = vi.fn(async () => ({}));
+    context.getWorldInfoPrompt = activeGenSpy;
+    context.streamingProcessor = { isFinished: false, isStopped: false };
+    const genFallbackReport = await runWorldInfoDryRun({
+      asset,
+      context,
+      liveHostAvatar: 'Alice.png',
+      sourceMode: 'live_chat',
+    });
+    expect(genFallbackReport.mode).toBe('offline_primary_simulation');
+    expect(activeGenSpy).not.toHaveBeenCalled();
+
+    // 4. Visibility gate: LiveAuditionPane with active=false pauses background dry-runs until active=true
+    context.streamingProcessor = null;
+    const visibilitySpy = vi.fn(async (): Promise<WIPromptResult> => ({
+      allActivatedEntries: new Set(),
+      promptEntrySources: {
+        version: 1 as const,
+        before: [],
+        after: [],
+        anBefore: [],
+        anAfter: [],
+        examples: [],
+        depth: [],
+        outlets: {},
+      },
+    }));
+    context.getWorldInfoPrompt = visibilitySpy;
+    context.constants = { unset: DEFAULT_UNSET_SENTINEL };
+    context.getRequestHeaders = () => ({});
+    context.getWorldInfoNames = () => ['Alice_WB'];
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/characters/get')) {
+        return new Response(JSON.stringify(deepClone(asset.card)), { status: 200 });
+      }
+      if (url.includes('/api/worldinfo/get')) {
+        return new Response(JSON.stringify(deepClone(asset.worldbook!)), { status: 200 });
+      }
+      if (url.includes('/api/settings/get')) {
+        return new Response(JSON.stringify({ world_names: ['Alice_WB'] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const assetBridge = new HostAssetBridge({ getContext: () => context, fetchImpl });
+    const auditionBridge = new HostAuditionBridge({ hostAssetBridge: assetBridge, activityDebounceMs: 0 });
+    const store = createWorkbenchStore({
+      storageFactory: () => createMemoryStorage(),
+      hostAssetBridge: assetBridge,
+      hostAuditionBridge: auditionBridge,
+    });
+    await store.initialize();
+    await store.bindActiveThreadToExistingCard('Alice.png');
+
+    const activeFlag = ref(false);
+    const app = createApp({
+      setup() {
+        return () => h(LiveAuditionPane, { store, active: activeFlag.value });
+      },
+    });
+    app.mount(mountEl);
+    await flushUi();
+
+    // Background chat revisions while pane is hidden MUST NOT call getWorldInfoPrompt
+    store.hostChatRevision.value += 1;
+    await flushUi();
+    expect(visibilitySpy).toHaveBeenCalledTimes(0);
+
+    // Switching pane to active=true triggers exactly one catch-up dry-run
+    activeFlag.value = true;
+    await flushUi();
+    expect(visibilitySpy).toHaveBeenCalledTimes(1);
+
+    app.unmount();
+    await store.dispose();
+  });
+
+  it('reads global mounted worldbooks from /api/settings/get world_info_settings and live DOM #world_info select', async () => {
+    const asset = makeAliceAssetWithWb();
+
+    // 1. Verify HostAssetBridge piggyback-parses top-level world_info_settings from POST /api/settings/get
+    const fetchTopLevel = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/characters/get')) {
+        return new Response(JSON.stringify(deepClone(asset.card)), { status: 200 });
+      }
+      if (url.includes('/api/worldinfo/get')) {
+        return new Response(JSON.stringify(deepClone(asset.worldbook!)), { status: 200 });
+      }
+      if (url.includes('/api/settings/get')) {
+        return new Response(
+          JSON.stringify({
+            world_names: ['Alice_WB', 'GlobalServerA', 'GlobalServerB'],
+            world_info_settings: {
+              world_info: { globalSelect: ['GlobalServerA', 'GlobalServerB'] },
+              world_info_include_names: false,
+              world_info_depth: 6,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const bareContext: SillyTavernContext = {
+      characters: [asset.card],
+      characterId: undefined,
+      chat: [{ name: 'User', is_user: true, mes: '星光药剂' }],
+      constants: { unset: DEFAULT_UNSET_SENTINEL },
+      getRequestHeaders: () => ({}),
+    };
+
+    const bridge1 = new HostAssetBridge({ getContext: () => bareContext, fetchImpl: fetchTopLevel });
+    const names1 = await bridge1.listWorldbookNames({ refresh: true });
+    expect(names1).toEqual(['Alice_WB', 'GlobalServerA', 'GlobalServerB']);
+    expect(bridge1.getCachedWorldInfoSettings()).toEqual({
+      globalSelect: ['GlobalServerA', 'GlobalServerB'],
+      includeNames: false,
+      depth: 6,
+    });
+
+    // Also verify real SillyTavern JSON-string `settings` payload format is parsed cleanly
+    const fetchRealSt = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          world_names: ['Alice_WB', 'JsonStrGlobal'],
+          settings: JSON.stringify({
+            world_info_settings: {
+              world_info: { globalSelect: ['JsonStrGlobal'] },
+              world_info_include_names: true,
+              world_info_depth: 3,
+            },
+          }),
+        }),
+        { status: 200 },
+      ),
+    ) as unknown as typeof fetch;
+    const bridgeReal = new HostAssetBridge({ getContext: () => bareContext, fetchImpl: fetchRealSt });
+    await bridgeReal.listWorldbookNames({ refresh: true });
+    expect(bridgeReal.getCachedWorldInfoSettings()).toEqual({
+      globalSelect: ['JsonStrGlobal'],
+      includeNames: true,
+      depth: 3,
+    });
+
+    // Dry-run & mounted LiveAuditionPane top capsule reflect server-cached global worldbooks even when extensionSettings.world_info is absent!
+    const reportFromCache = await runWorldInfoDryRun({
+      asset,
+      context: bareContext,
+      liveHostAvatar: null,
+      sourceMode: 'live_chat',
+      cachedWorldInfoSettings: bridge1.getCachedWorldInfoSettings(),
+    });
+    expect(reportFromCache.mountedGlobalWorldbooks).toEqual(['GlobalServerA', 'GlobalServerB']);
+
+    const auditionBridge = new HostAuditionBridge({ hostAssetBridge: bridge1, activityDebounceMs: 0 });
+    const store = createWorkbenchStore({
+      storageFactory: () => createMemoryStorage(),
+      hostAssetBridge: bridge1,
+      hostAuditionBridge: auditionBridge,
+    });
+    await store.initialize();
+    await store.bindActiveThreadToExistingCard('Alice.png');
+
+    const app = createApp(LiveAuditionPane, { store });
+    app.mount(mountEl);
+    await flushUi();
+
+    const serverPill = mountEl.querySelector('.st-cw-wi-global-pill--mounted');
+    expect(serverPill).not.toBeNull();
+    expect(serverPill!.textContent).toContain('已挂载 2 本全局书');
+
+    // 2. Host DOM <select id="world_info" multiple> (numeric option values, worldbook name textContent) overrides server cache in real time
+    const hostSelect = document.createElement('select');
+    hostSelect.id = 'world_info';
+    hostSelect.multiple = true;
+    const opt0 = document.createElement('option');
+    opt0.value = '0';
+    opt0.textContent = 'DomGlobalAlpha';
+    opt0.selected = true;
+    const opt1 = document.createElement('option');
+    opt1.value = '1';
+    opt1.textContent = 'DomUnselected';
+    opt1.selected = false;
+    const opt2 = document.createElement('option');
+    opt2.value = '2';
+    opt2.textContent = 'DomGlobalBeta';
+    opt2.selected = true;
+    hostSelect.append(opt0, opt1, opt2);
+    document.body.appendChild(hostSelect);
+
+    const includeCheckbox = document.createElement('input');
+    includeCheckbox.id = 'world_info_include_names';
+    includeCheckbox.type = 'checkbox';
+    includeCheckbox.checked = false;
+    document.body.appendChild(includeCheckbox);
+
+    try {
+      const reportFromDom = await runWorldInfoDryRun({
+        asset,
+        context: bareContext,
+        liveHostAvatar: null,
+        sourceMode: 'live_chat',
+        cachedWorldInfoSettings: bridge1.getCachedWorldInfoSettings(),
+      });
+      expect(reportFromDom.mountedGlobalWorldbooks).toEqual(['DomGlobalAlpha', 'DomGlobalBeta']);
+    } finally {
+      hostSelect.remove();
+      includeCheckbox.remove();
+      app.unmount();
+      await store.dispose();
+    }
   });
 });

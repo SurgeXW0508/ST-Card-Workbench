@@ -103,6 +103,8 @@ function createMockHostRig(initial: {
   chatId?: string;
   aliceChat?: string;
   bobChat?: string;
+  aliceWorldbook?: RawWorldbookData;
+  saveChatReturn?: boolean | (() => boolean | Promise<boolean>);
   aliceFormalChatsOnDisk?: Array<{ file_id: string; file_name: string; last_mes: number }>;
 } = {}): MockHostRig {
   const alice = makeCard('Alice.png', 'Alice', initial.aliceChat ?? 'Alice_Formal_Chat', 'Alice_WB');
@@ -112,7 +114,7 @@ function createMockHostRig(initial: {
     ['Bob.png', deepClone(bob)],
   ]);
   const diskWbs = new Map<string, RawWorldbookData>([
-    ['Alice_WB', { entries: {} }],
+    ['Alice_WB', deepClone(initial.aliceWorldbook ?? { entries: {} })],
     ['Bob_WB', { entries: {} }],
   ]);
 
@@ -204,6 +206,13 @@ function createMockHostRig(initial: {
     saveChat: vi.fn(async () => {
       calls.saveChatCalls += 1;
       calls.sequence.push('saveChat');
+      if (typeof initial.saveChatReturn === 'function') {
+        return await initial.saveChatReturn();
+      }
+      if (typeof initial.saveChatReturn === 'boolean') {
+        return initial.saveChatReturn;
+      }
+      return true;
     }),
     selectCharacterById: vi.fn(async (id: number | string, opts?: { switchMenu?: boolean }) => {
       calls.selectCharacterCalls.push({ id, switchMenu: opts?.switchMenu });
@@ -474,7 +483,8 @@ describe('Phase 4 [Workbench_Test] Live Audition Lifecycle, Script Hot-Reload, E
     expect(rig.calls.openCharacterChatCalls).toBe(0);
     expect(rig.calls.forbiddenEditCalls).toBe(0);
 
-    // 3. Reset test chat: deletes ONLY [Workbench_Test].jsonl and recreates floor 0 via selectCharacterById
+    // 3. Reset test chat while ALREADY inside [Workbench_Test]: skips redundant saveChat for the
+    //    test file being destroyed, deletes ONLY [Workbench_Test].jsonl, and recreates floor 0 via selectCharacterById
     rig.calls.sequence.length = 0;
     const resetRes = await store.resetAuditionTestChat();
     expect(resetRes.ok).toBe(true);
@@ -482,7 +492,6 @@ describe('Phase 4 [Workbench_Test] Live Audition Lifecycle, Script Hot-Reload, E
       { avatar_url: 'Alice.png', chatfile: WORKBENCH_TEST_CHAT_FILE },
     ]);
     expect(rig.calls.sequence).toEqual([
-      'saveChat',
       'slash:/closechat',
       `deleteChat:${WORKBENCH_TEST_CHAT_FILE}`,
       'getOneCharacter:Alice.png',
@@ -543,7 +552,8 @@ describe('Phase 4 [Workbench_Test] Live Audition Lifecycle, Script Hot-Reload, E
     app.mount(mountEl);
     await flushUi();
 
-    // 0. Unsaved asset draft interception: open 试演 tab, wait for async LiveAuditionPane chunk, mark dirty draft, click enter -> blocked by guard banner!
+    // 0. Unsaved asset draft interception: open 试演 tab, wait for async LiveAuditionPane chunk,
+    //    mutate real cardDraft.description + recomputeHasUnsavedAssetDrafts (deterministic even if AssetsWorkspacePane mounts asynchronously!)
     const auditionTabBtn = Array.from(mountEl.querySelectorAll('.st-cw-tab')).find((b) =>
       b.textContent?.includes('试演'),
     ) as HTMLButtonElement;
@@ -561,7 +571,8 @@ describe('Phase 4 [Workbench_Test] Live Audition Lifecycle, Script Hot-Reload, E
     }
     expect(enterBtn).toBeTruthy();
 
-    store.setHasUnsavedAssetDrafts(true);
+    store.assetEditorDraft.cardDraft.description = 'Unsaved description change in test';
+    store.recomputeHasUnsavedAssetDrafts();
     await flushUi();
     enterBtn!.click();
     await flushUi();
@@ -570,12 +581,12 @@ describe('Phase 4 [Workbench_Test] Live Audition Lifecycle, Script Hot-Reload, E
     expect(mountEl.textContent).toContain('资产编辑器存在未保存修改');
     expect(rig.calls.selectCharacterCalls).toHaveLength(0);
 
-    // Cancel guard -> clears banner without switching; reset dirty flag for desktop/mobile pill tests
+    // Cancel guard -> clears banner without switching; reset card draft cleanly
     const cancelGuardBtn = Array.from(mountEl.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('返回编辑'),
     ) as HTMLButtonElement;
     cancelGuardBtn.click();
-    store.setHasUnsavedAssetDrafts(false);
+    store.resetCardSubEditorDraft();
     await flushUi();
 
     // 1. Desktop: enter live audition -> switches to docked drawer
@@ -640,5 +651,384 @@ describe('Phase 4 [Workbench_Test] Live Audition Lifecycle, Script Hot-Reload, E
     expect(mountEl.querySelector('.st-cw-minimized-pill')).toBeNull();
     expect(mountEl.querySelector('.st-cw-overlay')).toBeNull();
     expect(rig.getListenerCount()).toBe(0);
+  });
+
+  it('persists auditionReturnBookmark across dispose/reopen, aborts switch when saveChat() fails on open chats, and exempts home screen & self-destroying test chats', async () => {
+    // Part A: Cross-close/reopen bookmark persistence (Bob formal chat -> Alice [Workbench_Test] -> dispose -> reopen -> exit back to Bob!)
+    const sharedStorage = createMemoryStorage();
+    let saveChatShouldSucceed = true;
+    const rig = createMockHostRig({
+      characterId: 1, // Bob.png
+      chatId: 'Bob_Main_Chat',
+      aliceChat: 'Alice_Formal_Chat',
+      bobChat: 'Bob_Main_Chat',
+      saveChatReturn: () => saveChatShouldSucceed,
+    });
+    const assetBridge = new HostAssetBridge({
+      getContext: () => rig.context,
+      fetchImpl: rig.fetchImpl,
+    });
+    const auditionBridge = new HostAuditionBridge({
+      hostAssetBridge: assetBridge,
+      activityDebounceMs: 0,
+    });
+
+    const store1 = createWorkbenchStore({
+      storageFactory: () => sharedStorage,
+      hostAssetBridge: assetBridge,
+      hostAuditionBridge: auditionBridge,
+    });
+    await store1.initialize();
+    await store1.bindActiveThreadToExistingCard('Alice.png');
+
+    // Before entering: simulate saveChat() returning false while Bob's formal chat is open -> MUST ABORT!
+    saveChatShouldSucceed = false;
+    const blockedEnter = await store1.enterLiveAudition();
+    expect(blockedEnter.ok).toBe(false);
+    expect(rig.calls.mergeAttrs).toHaveLength(0);
+    expect(rig.calls.selectCharacterCalls).toHaveLength(0);
+    expect(rig.calls.slashCommands).toHaveLength(0);
+    expect(localStorage.getItem('st_cw_audition_bookmark_v1')).toBeNull();
+    expect(rig.context.characterId).toBe(1);
+
+    // Also verify resetWorkbenchTestChat for Alice while host is on Bob's formal chat requires saveChat and aborts on false!
+    const blockedResetOnOther = await store1.resetAuditionTestChat();
+    expect(blockedResetOnOther.ok).toBe(false);
+    expect(rig.calls.deleteChats).toHaveLength(0);
+    expect(rig.calls.slashCommands).toHaveLength(0);
+
+    // Now allow saveChat to succeed and enter Alice [Workbench_Test] from Bob's formal chat
+    saveChatShouldSucceed = true;
+    const enterOk = await store1.enterLiveAudition();
+    expect(enterOk.ok).toBe(true);
+    expect(rig.context.characterId).toBe(0);
+    expect(rig.context.chatId).toBe(WORKBENCH_TEST_CHAT_NAME);
+    const savedRaw = localStorage.getItem('st_cw_audition_bookmark_v1');
+    expect(savedRaw).toBeTruthy();
+    expect(JSON.parse(savedRaw!)).toMatchObject({
+      kind: 'character',
+      originAvatar: 'Bob.png',
+      originChatId: 'Bob_Main_Chat',
+      targetAvatar: 'Alice.png',
+      targetPreviousChatId: 'Alice_Formal_Chat',
+    });
+
+    // While in Alice [Workbench_Test], verify reloadScriptsAndRefreshAudition & non-delete exit abort cleanly if saveChat() returns false!
+    saveChatShouldSucceed = false;
+    const prevMergeCount = rig.calls.mergeAttrs.length;
+    const prevSelectCount = rig.calls.selectCharacterCalls.length;
+    const prevSlashCount = rig.calls.slashCommands.length;
+
+    const blockedReload = await store1.reloadAuditionScripts();
+    expect(blockedReload.ok).toBe(false);
+    const blockedExit = await store1.exitLiveAudition({ deleteTestChat: false });
+    expect(blockedExit.ok).toBe(false);
+    expect(rig.calls.mergeAttrs.length).toBe(prevMergeCount);
+    expect(rig.calls.selectCharacterCalls.length).toBe(prevSelectCount);
+    expect(rig.calls.slashCommands.length).toBe(prevSlashCount);
+    // Failed exit MUST NOT clear persisted bookmark!
+    expect(localStorage.getItem('st_cw_audition_bookmark_v1')).toBeTruthy();
+
+    // Close workbench via dispose() -> memory ref cleared, localStorage bookmark PRESERVED!
+    await store1.dispose();
+    expect(store1.auditionReturnBookmark.value).toBeNull();
+    expect(localStorage.getItem('st_cw_audition_bookmark_v1')).toBeTruthy();
+
+    // Reopen workbench with a brand-new Store instance -> hydrates bookmark automatically!
+    saveChatShouldSucceed = true;
+    const store2 = createWorkbenchStore({
+      storageFactory: () => sharedStorage,
+      hostAssetBridge: assetBridge,
+      hostAuditionBridge: auditionBridge,
+    });
+    await store2.initialize();
+    expect(store2.auditionReturnBookmark.value).toMatchObject({
+      kind: 'character',
+      originAvatar: 'Bob.png',
+      originChatId: 'Bob_Main_Chat',
+      targetAvatar: 'Alice.png',
+      targetPreviousChatId: 'Alice_Formal_Chat',
+    });
+
+    // Verify CHARACTER_RENAMED migrates both in-memory and localStorage bookmark
+    rig.emitEvent('character_renamed', 'Bob.png', 'Bob_Renamed.png');
+    await flushUi(2);
+    expect(store2.auditionReturnBookmark.value?.originAvatar).toBe('Bob_Renamed.png');
+    expect(JSON.parse(localStorage.getItem('st_cw_audition_bookmark_v1')!).originAvatar).toBe(
+      'Bob_Renamed.png',
+    );
+    // Rename back so Bob.png in mock rig matches index 1 cleanly for return assertion
+    rig.emitEvent('character_renamed', 'Bob_Renamed.png', 'Bob.png');
+    await flushUi(2);
+
+    // Exit audition after reopen -> restores Alice's formal chat pointer, returns to Bob's formal chat, clears bookmark!
+    const exitOk = await store2.exitLiveAudition({ deleteTestChat: false });
+    expect(exitOk.ok).toBe(true);
+    expect(rig.diskCards.get('Alice.png')?.chat).toBe('Alice_Formal_Chat');
+    expect(rig.context.characterId).toBe(1);
+    expect(rig.context.chatId).toBe('Bob_Main_Chat');
+    expect(store2.auditionReturnBookmark.value).toBeNull();
+    expect(localStorage.getItem('st_cw_audition_bookmark_v1')).toBeNull();
+    await store2.dispose();
+
+    // Part B: Home-screen exemption (characterId === undefined) — even if saveChat() returns false (real ST behavior on home!), enter succeeds!
+    const homeRig = createMockHostRig({
+      characterId: undefined,
+      chatId: '',
+      aliceChat: 'Alice_Formal_Chat',
+      saveChatReturn: false,
+    });
+    const homeAssetBridge = new HostAssetBridge({
+      getContext: () => homeRig.context,
+      fetchImpl: homeRig.fetchImpl,
+    });
+    const homeAuditionBridge = new HostAuditionBridge({
+      hostAssetBridge: homeAssetBridge,
+      activityDebounceMs: 0,
+    });
+    const homeStore = createWorkbenchStore({
+      storageFactory: () => createMemoryStorage(),
+      hostAssetBridge: homeAssetBridge,
+      hostAuditionBridge: homeAuditionBridge,
+    });
+    await homeStore.initialize();
+    await homeStore.bindActiveThreadToExistingCard('Alice.png');
+
+    const enterFromHome = await homeStore.enterLiveAudition();
+    expect(enterFromHome.ok).toBe(true);
+    expect(homeRig.calls.saveChatCalls).toBe(0);
+    expect(homeRig.context.characterId).toBe(0);
+    expect(homeRig.context.chatId).toBe(WORKBENCH_TEST_CHAT_NAME);
+
+    // Self-destroying delete exit while ALREADY inside Alice [Workbench_Test]: succeeds even with saveChatReturn: false!
+    const deleteExit = await homeStore.exitLiveAudition({ deleteTestChat: true });
+    expect(deleteExit.ok).toBe(true);
+    expect(homeRig.calls.saveChatCalls).toBe(0);
+    expect(homeRig.calls.deleteChats).toEqual([
+      { avatar_url: 'Alice.png', chatfile: WORKBENCH_TEST_CHAT_FILE },
+    ]);
+    await homeStore.dispose();
+  });
+
+  it('preserves unsaved worldbook draft on same-entry jump and guards cross-entry switches locally without losing card drafts', async () => {
+    const rig = createMockHostRig({
+      characterId: undefined,
+      chatId: '',
+      aliceChat: 'Alice_Formal_Chat',
+      aliceWorldbook: {
+        entries: {
+          '1': {
+            uid: 1,
+            comment: '条目一：星光规则',
+            content: '原始条目一正文',
+            key: ['星光'],
+            keysecondary: [],
+            selective: false,
+            selectiveLogic: 0,
+            constant: true,
+            disable: false,
+            position: 4,
+            depth: 1,
+            role: 0,
+            order: 100,
+            excludeRecursion: false,
+            preventRecursion: false,
+            delayUntilRecursion: false,
+            scanDepth: null,
+          },
+          '2': {
+            uid: 2,
+            comment: '条目二：银月设定',
+            content: '原始条目二正文',
+            key: ['银月'],
+            keysecondary: [],
+            selective: false,
+            selectiveLogic: 0,
+            constant: false,
+            disable: false,
+            position: 0,
+            depth: 4,
+            role: 0,
+            order: 90,
+            excludeRecursion: false,
+            preventRecursion: false,
+            delayUntilRecursion: false,
+            scanDepth: null,
+          },
+        },
+      },
+    });
+
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => ({
+        matches: false,
+        media: '(max-width: 1023px)',
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      })),
+    );
+
+    const assetBridge = new HostAssetBridge({
+      getContext: () => rig.context,
+      fetchImpl: rig.fetchImpl,
+    });
+    const auditionBridge = new HostAuditionBridge({
+      hostAssetBridge: assetBridge,
+      activityDebounceMs: 0,
+    });
+    const store = createWorkbenchStore({
+      storageFactory: () => createMemoryStorage(),
+      hostAssetBridge: assetBridge,
+      hostAuditionBridge: auditionBridge,
+    });
+    await store.initialize();
+    await store.bindActiveThreadToExistingCard('Alice.png');
+
+    const app = createApp(WorkbenchApp, { store });
+    app.mount(mountEl);
+
+    // Wait for async AssetsWorkspacePane chunk to mount and render sub-tabs
+    let wbSubTab: HTMLButtonElement | undefined;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      await nextTick();
+      wbSubTab = Array.from(mountEl.querySelectorAll('.st-cw-subtab')).find((b) =>
+        b.textContent?.includes('世界书'),
+      ) as HTMLButtonElement | undefined;
+      if (wbSubTab) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(wbSubTab).toBeTruthy();
+    wbSubTab!.click();
+    await flushUi();
+
+    const entry1Row = Array.from(mountEl.querySelectorAll('.st-cw-card')).find((el) =>
+      el.textContent?.includes('条目一：星光规则'),
+    );
+    const editEntry1Btn = Array.from(entry1Row?.querySelectorAll('button') ?? []).find(
+      (b) => b.textContent?.trim() === '编辑',
+    ) as HTMLButtonElement;
+    expect(editEntry1Btn).toBeTruthy();
+    editEntry1Btn.click();
+    await flushUi();
+
+    // Modify Entry #1 content as an unsaved draft
+    store.assetEditorDraft.wbDraftForm.content = '未保存的条目一新草稿正文';
+    store.recomputeHasUnsavedAssetDrafts();
+    expect(store.isWorldbookDraftDirty()).toBe(true);
+    await flushUi();
+
+    // Switch to 试演 tab and wait for LiveAuditionPane to render Entry #1 and #2
+    const auditionTabBtn = Array.from(mountEl.querySelectorAll('.st-cw-tab')).find((b) =>
+      b.textContent?.includes('试演'),
+    ) as HTMLButtonElement;
+    auditionTabBtn.click();
+
+    let auditionEditBtns: HTMLButtonElement[] = [];
+    for (let attempt = 0; attempt < 40; attempt++) {
+      await nextTick();
+      const rows = Array.from(mountEl.querySelectorAll('.st-cw-wi-item'));
+      if (rows.length >= 2) {
+        auditionEditBtns = rows.map(
+          (r) =>
+            Array.from(r.querySelectorAll('button')).find((b) =>
+              b.textContent?.includes('编辑'),
+            ) as HTMLButtonElement,
+        );
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(auditionEditBtns).toHaveLength(2);
+
+    // Case 1: Click Edit on SAME entry (#1) from LiveAuditionPane -> idempotent! NO banner, draft preserved!
+    auditionEditBtns[0].click();
+    await flushUi();
+    expect(mountEl.textContent).not.toContain('丢弃并继续');
+    expect(store.assetEditorDraft.editingWbUid).toBe(1);
+    expect(store.assetEditorDraft.wbDraftForm.content).toBe('未保存的条目一新草稿正文');
+
+    // Also add an unsaved Card description draft alongside dirty Entry #1
+    store.assetEditorDraft.cardDraft.description = '未保存的角色描述草稿';
+    store.recomputeHasUnsavedAssetDrafts();
+    await flushUi();
+
+    // Case 2: Switch to 试演 and click Edit on DIFFERENT entry (#2) -> confirmation banner MUST appear!
+    auditionTabBtn.click();
+    await flushUi();
+    const rows2 = Array.from(mountEl.querySelectorAll('.st-cw-wi-item'));
+    const entry2AuditionEditBtn = Array.from(rows2[1].querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('编辑'),
+    ) as HTMLButtonElement;
+    entry2AuditionEditBtn.click();
+    await flushUi();
+
+    expect(mountEl.textContent).toContain('丢弃并继续');
+    expect(store.assetEditorDraft.editingWbUid).toBe(1);
+
+    // Cancel -> remains on Entry #1 dirty draft AND Card draft intact
+    const cancelBtn = Array.from(mountEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('返回编辑'),
+    ) as HTMLButtonElement;
+    cancelBtn.click();
+    await flushUi();
+    expect(store.assetEditorDraft.editingWbUid).toBe(1);
+    expect(store.assetEditorDraft.wbDraftForm.content).toBe('未保存的条目一新草稿正文');
+    expect(store.assetEditorDraft.cardDraft.description).toBe('未保存的角色描述草稿');
+
+    // Click Edit on Entry #2 again and CONFIRM discard -> opens Entry #2, ONLY worldbook draft reset, Card draft PRESERVED!
+    entry2AuditionEditBtn.click();
+    await flushUi();
+    const confirmBtn = Array.from(mountEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('丢弃并继续'),
+    ) as HTMLButtonElement;
+    confirmBtn.click();
+    await flushUi();
+
+    expect(store.assetEditorDraft.editingWbUid).toBe(2);
+    expect(store.assetEditorDraft.wbDraftForm.content).toBe('原始条目二正文');
+    expect(store.isWorldbookDraftDirty()).toBe(false);
+    // Card draft MUST survive localized worldbook reset!
+    expect(store.assetEditorDraft.cardDraft.description).toBe('未保存的角色描述草稿');
+    expect(store.hasUnsavedAssetDrafts.value).toBe(true);
+
+    // Case 3: Worldbook editor is now clean while Card description is STILL dirty ->
+    // jumping from 试演 to Entry #1 opens immediately with NO prompt and preserves Card draft!
+    auditionTabBtn.click();
+    await flushUi();
+    const rows3 = Array.from(mountEl.querySelectorAll('.st-cw-wi-item'));
+    const entry1AuditionEditBtn = Array.from(rows3[0].querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('编辑'),
+    ) as HTMLButtonElement;
+    entry1AuditionEditBtn.click();
+    await flushUi();
+
+    expect(mountEl.textContent).not.toContain('丢弃并继续');
+    expect(store.assetEditorDraft.editingWbUid).toBe(1);
+    expect(store.assetEditorDraft.wbDraftForm.content).toBe('原始条目一正文');
+    expect(store.assetEditorDraft.cardDraft.description).toBe('未保存的角色描述草稿');
+
+    // Case 4: Same-page Worldbook list "+ 新建条目" also guards dirty WB draft locally while preserving Card draft
+    store.assetEditorDraft.wbDraftForm.content = '在世界书列表页未保存的改动';
+    store.recomputeHasUnsavedAssetDrafts();
+    await flushUi();
+    const createWbBtn = Array.from(mountEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('+ 新建条目'),
+    ) as HTMLButtonElement;
+    expect(createWbBtn).toBeTruthy();
+    createWbBtn.click();
+    await flushUi();
+    expect(mountEl.textContent).toContain('丢弃并继续');
+
+    const confirmCreateBtn = Array.from(mountEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('丢弃并继续'),
+    ) as HTMLButtonElement;
+    confirmCreateBtn.click();
+    await flushUi();
+    expect(store.assetEditorDraft.editingWbUid).toBe('new');
+    expect(store.assetEditorDraft.cardDraft.description).toBe('未保存的角色描述草稿');
+
+    app.unmount();
+    await store.dispose();
   });
 });

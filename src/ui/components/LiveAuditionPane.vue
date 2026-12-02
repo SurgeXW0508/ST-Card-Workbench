@@ -17,11 +17,17 @@ import {
 import { WORKBENCH_TEST_CHAT_FILE, WORKBENCH_TEST_CHAT_NAME } from '@/services/hostAuditionBridge';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 
-const props = defineProps<{
-  store: WorkbenchStore;
-  isMobileViewport?: boolean;
-  guardUnsaved?: (action: () => void | Promise<void>) => void;
-}>();
+const props = withDefaults(
+  defineProps<{
+    store: WorkbenchStore;
+    active?: boolean;
+    isMobileViewport?: boolean;
+    guardUnsaved?: (action: () => void | Promise<void>) => void;
+  }>(),
+  {
+    active: true,
+  },
+);
 
 const emit = defineEmits<{
   (e: 'open-card-picker'): void;
@@ -45,6 +51,7 @@ const wiPrimaryFilter = ref<PrimaryFilterKind>('all');
 const expandedPrimaryUids = ref<Set<number>>(new Set());
 const externalDrawerOpen = ref(false);
 const externalDrawerRef = ref<HTMLElement | null>(null);
+const pendingDryRunRefresh = ref(false);
 
 // --- Real Floor MVU Diagnostics State ---
 const floorSnapshots = ref<LiveFloorSnapshot[]>([]);
@@ -53,6 +60,7 @@ const showRawFloorStatJson = ref(false);
 const showUpdateBlockFull = ref(false);
 const diagnosticNote = ref('');
 
+const isPaneActive = computed(() => props.active !== false);
 const boundAsset = computed(() => props.store.boundAsset.value);
 const mvuState = computed(() => resolveCardMvuState(boundAsset.value));
 const liveChat = computed(() => props.store.hostLiveChat.value);
@@ -99,7 +107,12 @@ function handleEnterAudition(): void {
     });
     if (res.ok) {
       refreshFloorSnapshots(true);
-      void executeDryRun();
+      if (isPaneActive.value) {
+        pendingDryRunRefresh.value = false;
+        void executeDryRun();
+      } else {
+        pendingDryRunRefresh.value = true;
+      }
     }
   });
 }
@@ -130,7 +143,12 @@ function handleConfirmResetOrDelete(): void {
       const res = await props.store.resetAuditionTestChat();
       if (res.ok) {
         refreshFloorSnapshots(true);
-        void executeDryRun();
+        if (isPaneActive.value) {
+          pendingDryRunRefresh.value = false;
+          void executeDryRun();
+        } else {
+          pendingDryRunRefresh.value = true;
+        }
       }
     });
   } else if (act === 'delete') {
@@ -148,11 +166,13 @@ async function executeDryRun(): Promise<void> {
   const asset = boundAsset.value;
   if (!asset) {
     wiReport.value = null;
+    pendingDryRunRefresh.value = false;
     return;
   }
   if (wiRunning.value) return;
   wiRunning.value = true;
   wiError.value = null;
+  pendingDryRunRefresh.value = false;
   try {
     const ctx = props.store.getHostLiveContext();
     wiReport.value = await runWorldInfoDryRun({
@@ -161,6 +181,8 @@ async function executeDryRun(): Promise<void> {
       liveHostAvatar: liveChat.value.liveAvatar,
       sourceMode: wiSourceMode.value,
       customText: customScanText.value,
+      isHostGenerating: liveChat.value.isHostGenerating,
+      cachedWorldInfoSettings: props.store.getCachedHostWorldInfoSettings(),
     });
   } catch (err) {
     wiError.value = err instanceof Error ? err.message : String(err);
@@ -281,36 +303,67 @@ function handleForwardDiagnostics(autoSend: boolean): void {
   }
 }
 
-// Sync when bound card changes or host chat activity fires (never during workbench streaming)
+// Sync when bound card changes, host chat activity fires, or pane becomes visible (§2.3 item 2).
+// Never auto-runs `getWorldInfoPrompt` while hidden in another tab, minimized to pill, or during generation.
 watch(
   () => [
     boundAsset.value?.avatar,
     boundAsset.value?.worldbookFingerprint,
     props.store.hostChatRevision.value,
     isBoundActiveInHost.value,
-  ],
-  ([avatar, wbFp, , activeInHost], prev) => {
+    isPaneActive.value,
+    liveChat.value.isHostGenerating,
+  ] as const,
+  ([avatar, wbFp, chatRev, activeInHost, paneActive, hostGen], prev) => {
     const avatarChanged = !prev || prev[0] !== avatar;
     const wbChanged = !prev || prev[1] !== wbFp;
-    if (activeInHost) {
-      refreshFloorSnapshots(avatarChanged || prev?.[3] !== activeInHost);
-    } else {
-      floorSnapshots.value = [];
-      selectedFloorIndex.value = -1;
-    }
+    const chatRevChanged = Boolean(prev && prev[2] !== chatRev);
+    const activeInHostChanged = Boolean(prev && prev[3] !== activeInHost);
+    const becameActive = Boolean(prev && !prev[4] && paneActive);
+    const hostGenFinished = Boolean(prev && prev[5] && !hostGen);
+
     if (avatarChanged) {
       wiReport.value = null;
       expandedPrimaryUids.value = new Set();
       externalDrawerOpen.value = false;
       pendingConfirmAction.value = null;
+      pendingDryRunRefresh.value = false;
     }
-    const shouldAutoDryRun = avatarChanged || wbChanged || wiSourceMode.value === 'live_chat';
-    if (
-      shouldAutoDryRun &&
-      avatar &&
-      !props.store.isGenerating.value &&
-      !liveChat.value.isHostGenerating
-    ) {
+
+    if (activeInHost) {
+      if (paneActive) {
+        refreshFloorSnapshots(avatarChanged || activeInHostChanged);
+      }
+    } else {
+      floorSnapshots.value = [];
+      selectedFloorIndex.value = -1;
+    }
+
+    const dataNeedsDryRun =
+      avatarChanged ||
+      wbChanged ||
+      (wiSourceMode.value === 'live_chat' && (chatRevChanged || activeInHostChanged));
+
+    if (!avatar) return;
+
+    if (!paneActive) {
+      if (dataNeedsDryRun) {
+        pendingDryRunRefresh.value = true;
+      }
+      return;
+    }
+
+    if (props.store.isGenerating.value || hostGen) {
+      if (dataNeedsDryRun) {
+        pendingDryRunRefresh.value = true;
+      }
+      return;
+    }
+
+    const shouldCatchUp =
+      (becameActive || hostGenFinished) && (pendingDryRunRefresh.value || wiReport.value === null);
+    if (dataNeedsDryRun || shouldCatchUp) {
+      pendingDryRunRefresh.value = false;
       void executeDryRun();
     }
   },

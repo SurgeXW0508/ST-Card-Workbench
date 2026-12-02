@@ -40,7 +40,21 @@ const activeSingleTab = ref<WorkbenchTab>('chat');
 const activeRightTab = ref<WorkbenchRightTab>('assets');
 const activeConfigSubTab = ref<ConfigSubTab>('packs');
 const showCardPicker = ref(false);
-const pendingGuardedAction = ref<(() => void | Promise<void>) | null>(null);
+interface GuardUnsavedOptions {
+  checkDirty?: () => boolean;
+  onDiscard?: () => void;
+  message?: string;
+}
+
+interface PendingGuardState {
+  action: () => void | Promise<void>;
+  onDiscard: () => void;
+  message: string;
+}
+
+const DEFAULT_GUARD_MESSAGE = '资产编辑器存在未保存修改，继续操作将丢弃这些未落盘草稿。是否确认继续？';
+
+const pendingGuardedAction = ref<PendingGuardState | null>(null);
 const pendingOpenWbUid = ref<number | null>(null);
 
 const chatPaneRef = ref<InstanceType<typeof ChatPane> | null>(null);
@@ -51,21 +65,31 @@ const assetsPaneRef = ref<{
 
 let mediaQueryList: MediaQueryList | null = null;
 
-function guardUnsavedAction(action: () => void | Promise<void>): void {
-  if (props.store.hasUnsavedAssetDrafts.value) {
-    pendingGuardedAction.value = action;
+function guardUnsavedAction(
+  action: () => void | Promise<void>,
+  options?: GuardUnsavedOptions,
+): void {
+  const isDirty = options?.checkDirty
+    ? options.checkDirty()
+    : props.store.hasUnsavedAssetDrafts.value;
+  if (isDirty) {
+    pendingGuardedAction.value = {
+      action,
+      onDiscard:
+        options?.onDiscard ?? (() => props.store.syncAssetEditorDraftWithBoundAsset(true)),
+      message: options?.message ?? DEFAULT_GUARD_MESSAGE,
+    };
     return;
   }
   void action();
 }
 
 async function confirmPendingGuardedAction(): Promise<void> {
-  const fn = pendingGuardedAction.value;
+  const pending = pendingGuardedAction.value;
   pendingGuardedAction.value = null;
-  props.store.syncAssetEditorDraftWithBoundAsset(true);
-  if (fn) {
-    await fn();
-  }
+  if (!pending) return;
+  pending.onDiscard();
+  await pending.action();
 }
 
 function cancelPendingGuardedAction(): void {
@@ -196,6 +220,13 @@ const overlayModeClass = computed(() => {
 
 const isMinimized = computed(() => props.store.isMinimizedPill.value);
 
+const isAuditionPaneVisible = computed(() => {
+  if (isMinimized.value) return false;
+  return isDualPane.value
+    ? activeRightTab.value === 'audition'
+    : activeSingleTab.value === 'audition';
+});
+
 const minimizedPillLabel = computed(() => {
   const floor = props.store.hostLiveChat.value.latestFloorIndex;
   const floorSuffix = floor >= 0 ? ` · #${floor}` : '';
@@ -233,7 +264,7 @@ async function openAssetsSubTab(subTab: AssetSubTab): Promise<void> {
   assetsPaneRef.value?.selectSubTab?.(subTab);
 }
 
-async function openWorldbookEntryInAssets(uid: number): Promise<void> {
+async function executeOpenWorldbookEntry(uid: number): Promise<void> {
   props.store.assetEditorDraft.activeSubTab = 'worldbook';
   pendingOpenWbUid.value = uid;
   openTab('assets');
@@ -242,6 +273,21 @@ async function openWorldbookEntryInAssets(uid: number): Promise<void> {
     pendingOpenWbUid.value = null;
     assetsPaneRef.value.openWorldbookEntry(uid);
   }
+}
+
+function openWorldbookEntryInAssets(uid: number): void {
+  const draft = props.store.assetEditorDraft;
+  const currentWbName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
+  if (draft.editingWbUid === uid && draft.wbOwnerName === currentWbName) {
+    void executeOpenWorldbookEntry(uid);
+    return;
+  }
+  guardUnsavedAction(() => executeOpenWorldbookEntry(uid), {
+    checkDirty: () => props.store.isWorldbookDraftDirty(),
+    onDiscard: () => props.store.resetWorldbookSubEditorDraft(),
+    message:
+      '世界书条目编辑器存在未保存修改，切换条目将丢弃当前条目的未落盘草稿（不影响角色卡等其他子编辑器草稿）。是否确认继续？',
+  });
 }
 
 function handleReloadScriptsFromBanner(): void {
@@ -464,10 +510,10 @@ const boundCardLabel = computed(() => {
         </div>
       </header>
 
-      <!-- Unsaved Asset Drafts Guard Banner (§2.2 item 5) -->
+      <!-- Unsaved Asset Drafts Guard Banner (§2.2 item 5 & Phase 4 §2.1) -->
       <div v-if="pendingGuardedAction" style="padding: 8px 12px 0;">
         <div class="st-cw-banner st-cw-banner--warn">
-          <span>资产编辑器存在未保存修改，继续操作将丢弃这些未落盘草稿。是否确认继续？</span>
+          <span>{{ pendingGuardedAction.message }}</span>
           <div class="st-cw-toolbar-row">
             <button
               type="button"
@@ -665,6 +711,7 @@ const boundCardLabel = computed(() => {
                 v-if="hasOpenedAuditionPane"
                 v-show="activeRightTab === 'audition'"
                 :store="store"
+                :active="isAuditionPaneVisible"
                 :is-mobile-viewport="isMobileViewport"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
@@ -826,6 +873,7 @@ const boundCardLabel = computed(() => {
                 v-if="hasOpenedAuditionPane"
                 v-show="activeSingleTab === 'audition'"
                 :store="store"
+                :active="isAuditionPaneVisible"
                 :is-mobile-viewport="isMobileViewport"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"

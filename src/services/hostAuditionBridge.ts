@@ -402,9 +402,82 @@ export class HostAuditionBridge {
   }
 
   /**
+   * Returns whether SillyTavern currently has an open character or group chat with a valid chat
+   * target. On the home screen (`characterId` unset and no group), or on a character with no chat
+   * filename yet, SillyTavern's `saveChatConditional()` returns `false` by design, so switches
+   * from home must skip `saveChat()` rather than falsely aborting (§2.2 item 2).
+   */
+  private hasOpenHostChat(ctx: SillyTavernContext): boolean {
+    if (ctx.groupId) {
+      return true;
+    }
+    if (ctx.characterId === undefined || ctx.characterId === null || ctx.characterId === '') {
+      return false;
+    }
+    const activeChar = this.hostAssetBridge.getActiveHostCharacter();
+    if (!activeChar) {
+      return false;
+    }
+    const currentChatId = normalizeChatName(
+      typeof ctx.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : ctx.chatId,
+    );
+    const idx = Number(ctx.characterId);
+    const charChat =
+      Number.isInteger(idx) && idx >= 0 && Array.isArray(ctx.characters)
+        ? normalizeChatName(
+            typeof ctx.characters[idx]?.chat === 'string' ? ctx.characters[idx].chat : '',
+          )
+        : '';
+    return Boolean(currentChatId || charChat);
+  }
+
+  /**
+   * Unified pre-switch save guard (§2.2 item 2):
+   * - Exempts home screen / no open chat file (`hasOpenHostChat === false`).
+   * - Exempts saving the exact `[Workbench_Test]` chat when that very chat is about to be
+   *   destroyed by `resetWorkbenchTestChat` or `exitAuditionToOrigin(..., { deleteTestChat: true })`.
+   * - For all other open chats, strictly checks `await ctx.saveChat()`: if it returns `false` or
+   *   throws, aborts the switch immediately before any pointer, delete, or navigation mutation.
+   */
+  private async ensureCurrentHostChatSaved(
+    ctx: SillyTavernContext,
+    options: { skipIfDestroyingTestChatForAvatar?: string } = {},
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    if (!this.hasOpenHostChat(ctx)) {
+      return { ok: true };
+    }
+    if (
+      options.skipIfDestroyingTestChatForAvatar &&
+      this.isInWorkbenchTestChat(options.skipIfDestroyingTestChatForAvatar)
+    ) {
+      return { ok: true };
+    }
+    if (typeof ctx.saveChat !== 'function') {
+      return { ok: true };
+    }
+    try {
+      const saved = await ctx.saveChat();
+      if (saved === false) {
+        return {
+          ok: false,
+          error:
+            '保存当前酒馆聊天失败（saveChat 返回 false），已中止切档以保护未落盘对话内容，请重试或手动保存后再切换。',
+        };
+      }
+      return { ok: true };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        error: `保存当前酒馆聊天失败，已中止切档以保护未落盘对话内容：${detail}`,
+      };
+    }
+  }
+
+  /**
    * Losslessly enters or resumes `[Workbench_Test]` for `targetAvatar` (§2.1 item 1):
-   * - Guards active host RP generation.
-   * - Saves current chat, merges `{ avatar, chat: '[Workbench_Test]' }`, then switches via
+   * - Guards active host RP generation and enforces pre-switch `saveChat()` check.
+   * - Merges `{ avatar, chat: '[Workbench_Test]' }`, then switches via
    *   `selectCharacterById(idx, { switchMenu: false })` or `reloadCurrentChat()`.
    * - NEVER calls `openCharacterChat` or `/api/characters/edit`.
    */
@@ -438,7 +511,11 @@ export class HostAuditionBridge {
       return { ok: true, bookmark, message: `已在「${WORKBENCH_TEST_CHAT_NAME}」试演聊天中。` };
     }
 
-    await ctx.saveChat?.();
+    const saveGuard = await this.ensureCurrentHostChatSaved(ctx);
+    if (!saveGuard.ok) {
+      return saveGuard;
+    }
+
     await this.hostAssetBridge.updateCharacterChatPointer(targetAvatar, WORKBENCH_TEST_CHAT_NAME);
 
     const liveCtx = this.getContext();
@@ -466,7 +543,7 @@ export class HostAuditionBridge {
 
   /**
    * Hot-reloads TavernHelper card scripts via verified `avatar` jump (§2.1 item 2):
-   * `saveChat` -> `getOneCharacter` -> `/closechat` (`CHAT_CHANGED` unset) -> `selectCharacterById`.
+   * `saveChat` guard -> `getOneCharacter` -> `/closechat` (`CHAT_CHANGED` unset) -> `selectCharacterById`.
    */
   public async reloadScriptsAndRefreshAudition(
     targetAvatar: string,
@@ -486,7 +563,11 @@ export class HostAuditionBridge {
       return { ok: false, error: '未检测到 SillyTavern 宿主上下文。' };
     }
 
-    await ctx.saveChat?.();
+    const saveGuard = await this.ensureCurrentHostChatSaved(ctx);
+    if (!saveGuard.ok) {
+      return saveGuard;
+    }
+
     await ctx.getOneCharacter?.(targetAvatar);
     await this.hostAssetBridge.updateCharacterChatPointer(targetAvatar, WORKBENCH_TEST_CHAT_NAME);
 
@@ -508,7 +589,8 @@ export class HostAuditionBridge {
 
   /**
    * Resets `[Workbench_Test].jsonl` back to floor 0 with fresh greeting & MVU initialization:
-   * saves -> `/closechat` -> deletes ONLY `[Workbench_Test].jsonl` -> refreshes card -> re-enters.
+   * saveChat guard (exempt only if currently inside the test chat being destroyed) ->
+   * `/closechat` -> deletes ONLY `[Workbench_Test].jsonl` -> refreshes card -> re-enters.
    */
   public async resetWorkbenchTestChat(targetAvatar: string): Promise<AuditionActionOutcome> {
     if (!targetAvatar) {
@@ -526,7 +608,13 @@ export class HostAuditionBridge {
       return { ok: false, error: '未检测到 SillyTavern 宿主上下文。' };
     }
 
-    await ctx.saveChat?.();
+    const saveGuard = await this.ensureCurrentHostChatSaved(ctx, {
+      skipIfDestroyingTestChatForAvatar: targetAvatar,
+    });
+    if (!saveGuard.ok) {
+      return saveGuard;
+    }
+
     await this.closeHostChatViaSlash();
     await this.deleteWorkbenchTestChatFile(targetAvatar, WORKBENCH_TEST_CHAT_FILE, {
       ignoreMissing: true,
@@ -573,11 +661,18 @@ export class HostAuditionBridge {
       return { ok: false, error: '未检测到 SillyTavern 宿主上下文。' };
     }
 
-    await ctx.saveChat?.();
+    const saveGuard = await this.ensureCurrentHostChatSaved(ctx, {
+      skipIfDestroyingTestChatForAvatar: options.deleteTestChat ? targetAvatar : undefined,
+    });
+    if (!saveGuard.ok) {
+      return saveGuard;
+    }
+
+    const matchingBookmark = bookmark && bookmark.targetAvatar === targetAvatar ? bookmark : null;
 
     const restoreTargetChat = await this.resolveFallbackNonTestChat(
       targetAvatar,
-      bookmark?.targetPreviousChatId,
+      matchingBookmark?.targetPreviousChatId,
     );
 
     if (options.deleteTestChat) {
@@ -589,7 +684,7 @@ export class HostAuditionBridge {
 
     await this.hostAssetBridge.updateCharacterChatPointer(targetAvatar, restoreTargetChat);
 
-    if (!bookmark || bookmark.kind === 'home') {
+    if (!matchingBookmark || matchingBookmark.kind === 'home') {
       await this.closeHostChatViaSlash();
       return {
         ok: true,
@@ -600,10 +695,10 @@ export class HostAuditionBridge {
       };
     }
 
-    if (bookmark.kind === 'group' && bookmark.originGroupId) {
+    if (matchingBookmark.kind === 'group' && matchingBookmark.originGroupId) {
       const liveCtx = this.getContext();
-      if (typeof liveCtx?.openGroupChat === 'function' && bookmark.originGroupChatId) {
-        await liveCtx.openGroupChat(bookmark.originGroupId, bookmark.originGroupChatId);
+      if (typeof liveCtx?.openGroupChat === 'function' && matchingBookmark.originGroupChatId) {
+        await liveCtx.openGroupChat(matchingBookmark.originGroupId, matchingBookmark.originGroupChatId);
       } else {
         await this.closeHostChatViaSlash();
       }
@@ -616,14 +711,14 @@ export class HostAuditionBridge {
       };
     }
 
-    if (bookmark.kind === 'character' && bookmark.originAvatar) {
-      const originIdx = await this.findCharacterIndex(bookmark.originAvatar);
+    if (matchingBookmark.kind === 'character' && matchingBookmark.originAvatar) {
+      const originIdx = await this.findCharacterIndex(matchingBookmark.originAvatar);
       if (originIdx < 0) {
         await this.closeHostChatViaSlash();
         return { ok: true, bookmark: null, message: '已退出试演并返回主页。' };
       }
 
-      if (bookmark.originAvatar === targetAvatar) {
+      if (matchingBookmark.originAvatar === targetAvatar) {
         if (!restoreTargetChat) {
           await this.closeHostChatViaSlash();
           return {
@@ -648,9 +743,12 @@ export class HostAuditionBridge {
           await liveCtx?.selectCharacterById?.(String(originIdx), { switchMenu: false });
         }
       } else {
-        const originChat = normalizeChatName(bookmark.originChatId);
+        const originChat = normalizeChatName(matchingBookmark.originChatId);
         if (originChat && originChat !== WORKBENCH_TEST_CHAT_NAME) {
-          await this.hostAssetBridge.updateCharacterChatPointer(bookmark.originAvatar, originChat);
+          await this.hostAssetBridge.updateCharacterChatPointer(
+            matchingBookmark.originAvatar,
+            originChat,
+          );
         }
         await this.getContext()?.selectCharacterById?.(String(originIdx), { switchMenu: false });
       }

@@ -44,9 +44,15 @@ import type { WorkbenchStore } from '@/state/workbenchStore';
 // Lazy-loaded heavy Phase 3 MVU (Zod) Studio chunk (deterministic MvuStudioPane.chunk.js)
 const MvuStudioPane = defineAsyncComponent(() => import('./MvuStudioPane.vue'));
 
+interface GuardUnsavedOptions {
+  checkDirty?: () => boolean;
+  onDiscard?: () => void;
+  message?: string;
+}
+
 const props = defineProps<{
   store: WorkbenchStore;
-  guardUnsaved?: (action: () => void | Promise<void>) => void;
+  guardUnsaved?: (action: () => void | Promise<void>, options?: GuardUnsavedOptions) => void;
 }>();
 
 const emit = defineEmits<{
@@ -57,12 +63,21 @@ const emit = defineEmits<{
   (e: 'send-to-chat', text: string): void;
 }>();
 
-function runGuarded(action: () => void | Promise<void>): void {
+function runGuarded(action: () => void | Promise<void>, options?: GuardUnsavedOptions): void {
   if (props.guardUnsaved) {
-    props.guardUnsaved(action);
+    props.guardUnsaved(action, options);
   } else {
     void action();
   }
+}
+
+function runWorldbookGuarded(action: () => void | Promise<void>): void {
+  runGuarded(action, {
+    checkDirty: () => props.store.isWorldbookDraftDirty(),
+    onDiscard: () => props.store.resetWorldbookSubEditorDraft(),
+    message:
+      '世界书条目编辑器存在未保存修改，继续操作将丢弃当前条目的未落盘草稿（不影响角色卡等其他子编辑器草稿）。是否确认继续？',
+  });
 }
 
 const draft = props.store.assetEditorDraft;
@@ -89,9 +104,7 @@ watch(
 
 const cardDraft = computed(() => draft.cardDraft);
 function closeWorldbookEditor(): void {
-  draft.editingWbUid = null;
-  draft.wbBaselineEntry = null;
-  draft.wbOwnerName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
+  props.store.resetWorldbookSubEditorDraft();
 }
 
 const editingWbUid = computed<number | 'new' | null>({
@@ -282,7 +295,7 @@ watch(
       feedback.value = { type: 'info', text: '已追加为新额外开场白草稿，检查后点击「保存角色卡修改」落盘。' };
     } else if (req.target === 'worldbook_new') {
       draft.activeSubTab = 'worldbook';
-      startCreateWorldbookEntry(req.title || '新世界书条目', req.content);
+      requestCreateWorldbookEntry(req.title || '新世界书条目', req.content);
       feedback.value = { type: 'info', text: '已预填新世界书条目表单，完善关键词与位置后点击保存。' };
     }
   },
@@ -577,6 +590,26 @@ function startEditWorldbookEntry(entry: RawWorldbookEntry): void {
   draft.wbBaselineEntry = deepClone(entry);
   draft.wbInitialForm = deepClone(form);
   draft.wbDraftForm = form;
+}
+
+function isSameOpenWorldbookEntry(uid: number): boolean {
+  const currentWbName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
+  return draft.editingWbUid === uid && draft.wbOwnerName === currentWbName;
+}
+
+function requestCreateWorldbookEntry(initialComment = '', initialContent = ''): void {
+  runWorldbookGuarded(() => {
+    startCreateWorldbookEntry(initialComment, initialContent);
+  });
+}
+
+function requestEditWorldbookEntry(entry: RawWorldbookEntry): void {
+  if (isSameOpenWorldbookEntry(entry.uid)) {
+    return;
+  }
+  runWorldbookGuarded(() => {
+    startEditWorldbookEntry(entry);
+  });
 }
 
 async function saveWorldbookEntry(): Promise<void> {
@@ -1314,9 +1347,13 @@ function selectSubTab(tab: AssetSubTab): void {
 
 function openWorldbookEntry(uid: number): void {
   activeSubTab.value = 'worldbook';
+  wbSearch.value = '';
+  if (isSameOpenWorldbookEntry(uid)) {
+    return;
+  }
   const entry = worldbookEntries.value.find((e) => e.uid === uid);
   if (entry) {
-    startEditWorldbookEntry(entry);
+    requestEditWorldbookEntry(entry);
   }
 }
 
@@ -1772,7 +1809,7 @@ defineExpose({
                 <button
                   type="button"
                   class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-                  @click="startCreateWorldbookEntry()"
+                  @click="requestCreateWorldbookEntry()"
                 >
                   + 新建条目
                 </button>
@@ -1964,7 +2001,7 @@ defineExpose({
                 </div>
 
                 <div class="st-cw-toolbar-row">
-                  <button type="button" class="st-cw-btn st-cw-btn--sm" @click="startEditWorldbookEntry(entry)">
+                  <button type="button" class="st-cw-btn st-cw-btn--sm" @click="requestEditWorldbookEntry(entry)">
                     编辑
                   </button>
                   <button

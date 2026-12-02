@@ -1,8 +1,10 @@
 import type {
   BoundAssetState,
   HostChatMessage,
+  HostWorldInfoSettingsSnapshot,
   RawWorldbookEntry,
   SillyTavernContext,
+  TavernHelperGlobal,
   WIActivatedEntryLike,
   WIGlobalScanData,
   WIPromptResult,
@@ -11,6 +13,7 @@ import {
   getCardTextField,
   getSortedWorldbookEntries,
 } from './cardCatalogBuilder';
+import { deepClone } from './diffEngine';
 import { estimateTokens } from './promptAssembler';
 import {
   parseHostRegexString,
@@ -180,18 +183,159 @@ export function buildGlobalScanDataFromAsset(
   };
 }
 
-export function getGlobalMountedWorldbooks(ctx?: SillyTavernContext | null): {
+function readGlobalWorldbooksFromDom(): string[] | null {
+  if (typeof document === 'undefined') return null;
+  const el = document.getElementById('world_info');
+  if (!el || el.tagName !== 'SELECT') return null;
+  const select = el as HTMLSelectElement;
+  if (!select.options || select.options.length === 0) return null;
+
+  const selectedList =
+    select.selectedOptions && select.selectedOptions.length > 0
+      ? Array.from(select.selectedOptions)
+      : Array.from(select.options).filter((opt) => opt.selected);
+
+  const out: string[] = [];
+  for (const opt of selectedList) {
+    const label = (opt.text || opt.textContent || opt.value || '').trim();
+    if (label && !out.includes(label)) {
+      out.push(label);
+    }
+  }
+  return out;
+}
+
+function readGlobalWorldbooksFromTavernHelper(): string[] | null {
+  try {
+    const th = (globalThis as { TavernHelper?: TavernHelperGlobal }).TavernHelper;
+    if (typeof th?.getGlobalWorldbookNames !== 'function') return null;
+    const raw = th.getGlobalWorldbookNames();
+    if (!Array.isArray(raw)) return null;
+    return raw.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+  } catch {
+    return null;
+  }
+}
+
+function readDomWorldInfoScanOverrides(): { includeNames?: boolean; depth?: number } {
+  if (typeof document === 'undefined') return {};
+  const out: { includeNames?: boolean; depth?: number } = {};
+  const includeEl = document.getElementById('world_info_include_names');
+  if (includeEl && includeEl.tagName === 'INPUT') {
+    out.includeNames = Boolean((includeEl as HTMLInputElement).checked);
+  }
+  const depthEl = document.getElementById('world_info_depth');
+  if (depthEl && depthEl.tagName === 'INPUT') {
+    const num = Number((depthEl as HTMLInputElement).value);
+    if (Number.isFinite(num) && num > 0) {
+      out.depth = num;
+    }
+  }
+  return out;
+}
+
+function extractCtxWorldInfoSettings(
+  ctx?: SillyTavernContext | null,
+): HostWorldInfoSettingsSnapshot | null {
+  const wiSettings = ctx?.worldInfoSettings;
+  if (!wiSettings || typeof wiSettings !== 'object') return null;
+
+  const rawGlobal = Array.isArray(wiSettings.world_info?.globalSelect)
+    ? wiSettings.world_info.globalSelect
+    : Array.isArray(wiSettings.globalSelect)
+      ? wiSettings.globalSelect
+      : null;
+
+  const includeNames =
+    typeof wiSettings.world_info_include_names === 'boolean'
+      ? wiSettings.world_info_include_names
+      : typeof wiSettings.includeNames === 'boolean'
+        ? wiSettings.includeNames
+        : undefined;
+
+  const rawDepth = wiSettings.world_info_depth ?? wiSettings.depth;
+  const depth = typeof rawDepth === 'number' && Number.isFinite(rawDepth) && rawDepth > 0
+    ? rawDepth
+    : undefined;
+
+  if (rawGlobal === null && includeNames === undefined && depth === undefined) {
+    return null;
+  }
+  return {
+    globalSelect: Array.isArray(rawGlobal)
+      ? rawGlobal.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : [],
+    ...(includeNames !== undefined ? { includeNames } : {}),
+    ...(depth !== undefined ? { depth } : {}),
+  };
+}
+
+/**
+ * Reads mounted global & chat-bound worldbooks strictly read-only with verified priority (§2.4):
+ * 1. Live host runtime / DOM (`TavernHelper.getGlobalWorldbookNames()` -> `<select id="world_info">`)
+ * 2. Cached server `/api/settings/get` `world_info_settings` or `ctx.worldInfoSettings`
+ * 3. Synthetic test fallback `ctx.extensionSettings?.world_info?.globalSelect`
+ */
+export function getGlobalMountedWorldbooks(
+  ctx?: SillyTavernContext | null,
+  cachedSettings?: HostWorldInfoSettingsSnapshot | null,
+): {
   globalSelect: string[];
   chatBoundWorldbook: string;
 } {
-  const rawGlobal = ctx?.extensionSettings?.world_info?.globalSelect;
-  const globalSelect = Array.isArray(rawGlobal)
-    ? rawGlobal.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-    : [];
+  let globalSelect: string[] | null = readGlobalWorldbooksFromTavernHelper();
+
+  if (globalSelect === null) {
+    globalSelect = readGlobalWorldbooksFromDom();
+  }
+
+  if (globalSelect === null) {
+    const serverSnapshot = cachedSettings ?? extractCtxWorldInfoSettings(ctx);
+    if (serverSnapshot) {
+      globalSelect = [...serverSnapshot.globalSelect];
+    }
+  }
+
+  if (globalSelect === null) {
+    const rawGlobal = ctx?.extensionSettings?.world_info?.globalSelect;
+    globalSelect = Array.isArray(rawGlobal)
+      ? rawGlobal.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : [];
+  }
+
   const rawChatWb = ctx?.chatMetadata?.world_info;
   const chatBoundWorldbook =
     typeof rawChatWb === 'string' && rawChatWb.trim() ? rawChatWb.trim() : '';
   return { globalSelect, chatBoundWorldbook };
+}
+
+function resolveHostWorldInfoScanConfig(
+  ctx?: SillyTavernContext | null,
+  cachedSettings?: HostWorldInfoSettingsSnapshot | null,
+): { includeNames: boolean; defaultScanDepth: number } {
+  const domOverrides = readDomWorldInfoScanOverrides();
+  const ctxSettings = extractCtxWorldInfoSettings(ctx);
+  const extWi = ctx?.extensionSettings?.world_info;
+
+  const includeNames =
+    domOverrides.includeNames ??
+    cachedSettings?.includeNames ??
+    ctxSettings?.includeNames ??
+    (typeof extWi?.includeNames === 'boolean' ? extWi.includeNames : true);
+
+  const depthCandidates = [
+    domOverrides.depth,
+    cachedSettings?.depth,
+    ctxSettings?.depth,
+    typeof extWi?.depth === 'number' && Number.isFinite(extWi.depth) && extWi.depth > 0
+      ? extWi.depth
+      : undefined,
+  ];
+  const defaultScanDepth = depthCandidates.find(
+    (d): d is number => typeof d === 'number' && Number.isFinite(d) && d > 0,
+  ) ?? 4;
+
+  return { includeNames, defaultScanDepth };
 }
 
 function matchSingleKeyword(haystack: string, keyword: string): boolean {
@@ -393,18 +537,18 @@ function collectRecordsFromHostResult(
   if (result.worldInfoAfter?.trim()) {
     slotTexts.push({ slotBadge: '角色后', text: result.worldInfoAfter });
   }
-  for (const s of result.anBefore ?? []) {
+  for (const s of result.anBefore ?? result.ANBeforeEntries ?? []) {
     if (s?.trim()) slotTexts.push({ slotBadge: 'AN前', text: s });
   }
-  for (const s of result.anAfter ?? []) {
+  for (const s of result.anAfter ?? result.ANAfterEntries ?? []) {
     if (s?.trim()) slotTexts.push({ slotBadge: 'AN后', text: s });
   }
-  for (const ex of result.worldInfoExamples ?? []) {
+  for (const ex of result.worldInfoExamples ?? result.EMEntries ?? []) {
     if (ex?.content?.trim()) {
       slotTexts.push({ slotBadge: ex.position === 0 ? '示例前' : '示例后', text: ex.content });
     }
   }
-  for (const d of result.worldInfoDepth ?? []) {
+  for (const d of result.worldInfoDepth ?? result.WIDepthEntries ?? []) {
     const badge = `D${d.depth ?? 4}`;
     for (const entryText of d.entries ?? []) {
       if (entryText?.trim()) slotTexts.push({ slotBadge: badge, text: entryText });
@@ -450,6 +594,106 @@ function collectRecordsFromHostResult(
   });
 
   return { records, usedFallbackMatcher: true };
+}
+
+const AUTHOR_NOTE_PROMPT_KEY = '2_floating_prompt';
+
+/**
+ * Module-level FIFO single-flight lock serializing every live host `getWorldInfoPrompt` dry-run
+ * so overlapping calls never read each other's mid-flight Author's Note / timedWorldInfo state (§2.3).
+ */
+let hostDryRunTail: Promise<void> = Promise.resolve();
+
+async function runWithHostDryRunLock<T>(task: () => Promise<T>): Promise<T> {
+  const previous = hostDryRunTail;
+  let release!: () => void;
+  hostDryRunTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    return await task();
+  } finally {
+    release();
+  }
+}
+
+function isHostCurrentlyGenerating(
+  ctx: SillyTavernContext | null | undefined,
+  generatingFlag?: boolean,
+): boolean {
+  if (generatingFlag) return true;
+  const sp = ctx?.streamingProcessor;
+  return Boolean(sp && !sp.isFinished && !sp.isStopped);
+}
+
+/**
+ * Invokes `context.getWorldInfoPrompt(..., true, ...)` inside the FIFO single-flight lock while
+ * snapshotting and unconditionally restoring upstream mutable side-effects in `finally` (§2.3):
+ * 1. `context.extensionPrompts['2_floating_prompt']` (Author's Note ANTop/ANBottom accumulation)
+ * 2. `context.chatMetadata.timedWorldInfo` (WorldInfoTimedEffects constructor initialization)
+ */
+async function invokeIsolatedHostDryRun(
+  context: SillyTavernContext,
+  reversedChat: string[],
+  maxContext: number,
+  globalScanData: WIGlobalScanData,
+  isHostGeneratingFlag?: boolean,
+): Promise<{ skippedForGeneration: true } | { skippedForGeneration: false; result: WIPromptResult }> {
+  return runWithHostDryRunLock(async () => {
+    if (isHostCurrentlyGenerating(context, isHostGeneratingFlag)) {
+      return { skippedForGeneration: true };
+    }
+
+    const extPrompts =
+      context.extensionPrompts && typeof context.extensionPrompts === 'object'
+        ? context.extensionPrompts
+        : null;
+    const hadFloatingPrompt = Boolean(
+      extPrompts && Object.prototype.hasOwnProperty.call(extPrompts, AUTHOR_NOTE_PROMPT_KEY),
+    );
+    const rawFloatingPrompt = hadFloatingPrompt ? extPrompts![AUTHOR_NOTE_PROMPT_KEY] : undefined;
+    const savedFloatingPrompt =
+      rawFloatingPrompt && typeof rawFloatingPrompt === 'object'
+        ? { ...rawFloatingPrompt }
+        : rawFloatingPrompt;
+
+    const originChatMeta =
+      context.chatMetadata && typeof context.chatMetadata === 'object'
+        ? context.chatMetadata
+        : null;
+    const hadTimedWorldInfo = Boolean(
+      originChatMeta && Object.prototype.hasOwnProperty.call(originChatMeta, 'timedWorldInfo'),
+    );
+    const savedTimedWorldInfo = hadTimedWorldInfo
+      ? deepClone(originChatMeta!.timedWorldInfo)
+      : undefined;
+
+    try {
+      const result = await context.getWorldInfoPrompt!(
+        reversedChat,
+        maxContext,
+        true,
+        globalScanData,
+      );
+      return { skippedForGeneration: false, result };
+    } finally {
+      if (extPrompts) {
+        if (hadFloatingPrompt) {
+          extPrompts[AUTHOR_NOTE_PROMPT_KEY] = savedFloatingPrompt;
+        } else {
+          delete extPrompts[AUTHOR_NOTE_PROMPT_KEY];
+        }
+      }
+      if (originChatMeta && context.chatMetadata === originChatMeta) {
+        if (hadTimedWorldInfo) {
+          originChatMeta.timedWorldInfo = deepClone(savedTimedWorldInfo);
+        } else {
+          delete originChatMeta.timedWorldInfo;
+        }
+      }
+    }
+  });
 }
 
 /**
@@ -524,29 +768,41 @@ export interface RunWorldInfoDryRunParams {
   liveHostAvatar: string | null;
   sourceMode: WorldInfoDryRunSourceMode;
   customText?: string;
+  isHostGenerating?: boolean;
+  cachedWorldInfoSettings?: HostWorldInfoSettingsSnapshot | null;
 }
 
 /**
- * Executes a zero-side-effect World Info Dry-Run Inspection (§2.2):
- * - When `liveHostAvatar === asset.avatar` and `context.getWorldInfoPrompt` is present:
- *   calls host `getWorldInfoPrompt(reversedChat, maxContext, true, globalScanData)` (`isDryRun = true`).
- * - Otherwise (offline / different host character): NEVER mutates `this_chid`, runs deterministic
- *   primary-worldbook simulation and still reports read-only `globalSelect` mounts.
+ * Executes a zero-side-effect World Info Dry-Run Inspection (§2.2 & §2.3):
+ * - When `liveHostAvatar === asset.avatar` and `context.getWorldInfoPrompt` is present (and host is
+ *   not currently generating an RP reply): runs host `getWorldInfoPrompt(..., true, ...)` inside
+ *   the module-level FIFO lock with unconditional Author's Note & `chatMetadata.timedWorldInfo`
+ *   snapshot restoration.
+ * - Otherwise (offline / different host character / host generating): NEVER mutates `this_chid`,
+ *   runs deterministic primary-worldbook simulation and reports read-only `globalSelect` mounts.
  */
 export async function runWorldInfoDryRun(
   params: RunWorldInfoDryRunParams,
 ): Promise<WorldInfoDryRunReport> {
-  const { asset, context, liveHostAvatar, sourceMode, customText } = params;
+  const {
+    asset,
+    context,
+    liveHostAvatar,
+    sourceMode,
+    customText,
+    isHostGenerating,
+    cachedWorldInfoSettings,
+  } = params;
   const primaryWbName = asset.primaryWorldbookName || '';
   const primaryEntries = getSortedWorldbookEntries(asset);
-  const { globalSelect, chatBoundWorldbook } = getGlobalMountedWorldbooks(context);
-
-  const includeNames = context?.extensionSettings?.world_info?.includeNames !== false;
-  const defaultScanDepth =
-    typeof context?.extensionSettings?.world_info?.depth === 'number' &&
-    context.extensionSettings.world_info.depth > 0
-      ? context.extensionSettings.world_info.depth
-      : 4;
+  const { globalSelect, chatBoundWorldbook } = getGlobalMountedWorldbooks(
+    context,
+    cachedWorldInfoSettings,
+  );
+  const { includeNames, defaultScanDepth } = resolveHostWorldInfoScanConfig(
+    context,
+    cachedWorldInfoSettings,
+  );
 
   const reversedChat = buildReversedChatForWorldInfo(sourceMode, {
     hostChat: context?.chat,
@@ -559,31 +815,40 @@ export async function runWorldInfoDryRun(
     liveHostAvatar === asset.avatar &&
     typeof context!.getWorldInfoPrompt === 'function';
 
+  let fallbackModeNote =
+    '当前为离线主书模拟 · 点击进入实机试演可运行含全局书与预算的完整宿主干跑';
+
   if (canUseLiveHostDryRun) {
     const maxContext =
       typeof context!.maxContext === 'number' && context!.maxContext > 0
         ? context!.maxContext
         : 8192;
     const globalScanData = buildGlobalScanDataFromAsset(asset, context);
-    const hostResult = await context!.getWorldInfoPrompt!(
+    const isolatedOutcome = await invokeIsolatedHostDryRun(
+      context!,
       reversedChat,
       maxContext,
-      true,
       globalScanData,
+      isHostGenerating,
     );
 
-    const { records, usedFallbackMatcher } = collectRecordsFromHostResult(
-      hostResult,
-      primaryEntries,
-      primaryWbName,
-    );
+    if (isolatedOutcome.skippedForGeneration) {
+      fallbackModeNote =
+        '酒馆正在生成回复，已自动切换为离线主书模拟以避免争用宿主状态';
+    } else {
+      const hostResult = isolatedOutcome.result;
+      const { records, usedFallbackMatcher } = collectRecordsFromHostResult(
+        hostResult,
+        primaryEntries,
+        primaryWbName,
+      );
 
-    const primaryActivatedByUid = new Map<number, ParsedActivatedRecord>();
-    const externalRecords: ParsedActivatedRecord[] = [];
+      const primaryActivatedByUid = new Map<number, ParsedActivatedRecord>();
+      const externalRecords: ParsedActivatedRecord[] = [];
 
-    for (const rec of records) {
-      if (primaryWbName && rec.world === primaryWbName) {
-        const uidNum = Number(rec.uid);
+      for (const rec of records) {
+        if (primaryWbName && rec.world === primaryWbName) {
+          const uidNum = Number(rec.uid);
         if (Number.isInteger(uidNum)) {
           primaryActivatedByUid.set(uidNum, rec);
           continue;
@@ -712,27 +977,28 @@ export async function runWorldInfoDryRun(
       primaryActivatedItems.reduce((sum, i) => sum + estimateTokens(i.content), 0) +
       externalRecords.reduce((sum, r) => sum + estimateTokens(r.content), 0);
 
-    return {
-      mode: 'host_live_dry_run',
-      modeNote: usedFallbackMatcher
-        ? '宿主真实干跑（isDryRun=true · 槽位兼容还原）'
-        : '宿主真实干跑（isDryRun=true · 含全局书与预算）',
-      sourceMode,
-      scannedMessageCount: reversedChat.length,
-      primaryWorldbookName: primaryWbName,
-      totalActivatedCount,
-      totalChars,
-      estimatedTokens: liveTokenTotal,
-      primaryActivatedCount: primaryActivatedItems.length,
-      primaryTotalChars,
-      mountedGlobalWorldbooks: globalSelect,
-      chatBoundWorldbook,
-      externalActivatedCount: externalRecords.length,
-      externalTotalChars,
-      primaryItems,
-      externalGroups,
-      usedFallbackMatcher,
-    };
+      return {
+        mode: 'host_live_dry_run',
+        modeNote: usedFallbackMatcher
+          ? '宿主真实干跑（isDryRun=true · 槽位兼容还原）'
+          : '宿主真实干跑（isDryRun=true · 含全局书与预算）',
+        sourceMode,
+        scannedMessageCount: reversedChat.length,
+        primaryWorldbookName: primaryWbName,
+        totalActivatedCount,
+        totalChars,
+        estimatedTokens: liveTokenTotal,
+        primaryActivatedCount: primaryActivatedItems.length,
+        primaryTotalChars,
+        mountedGlobalWorldbooks: globalSelect,
+        chatBoundWorldbook,
+        externalActivatedCount: externalRecords.length,
+        externalTotalChars,
+        primaryItems,
+        externalGroups,
+        usedFallbackMatcher,
+      };
+    }
   }
 
   // Offline primary-worldbook deterministic simulation (never mutates host `this_chid`!)
@@ -781,7 +1047,7 @@ export async function runWorldInfoDryRun(
 
   return {
     mode: 'offline_primary_simulation',
-    modeNote: '当前为离线主书模拟 · 点击进入实机试演可运行含全局书与预算的完整宿主干跑',
+    modeNote: fallbackModeNote,
     sourceMode,
     scannedMessageCount: reversedChat.length,
     primaryWorldbookName: primaryWbName,

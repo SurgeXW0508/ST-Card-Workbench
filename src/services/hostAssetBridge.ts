@@ -1,6 +1,7 @@
 import type {
   BoundAssetState,
   CharacterListItem,
+  HostWorldInfoSettingsSnapshot,
   RawCharacterCard,
   RawWorldbookData,
   SillyTavernContext,
@@ -109,6 +110,7 @@ export class HostAssetBridge {
   private readonly recentCardWriteUntil = new Map<string, number>();
   private readonly activeWorldbookWrites = new Map<string, number>();
   private readonly recentWorldbookWriteUntil = new Map<string, number>();
+  private cachedWorldInfoSettings: HostWorldInfoSettingsSnapshot | null = null;
 
   constructor(deps: HostAssetBridgeDeps = {}) {
     this.fetchImpl = deps.fetchImpl ?? ((...args) => globalThis.fetch(...args));
@@ -125,6 +127,19 @@ export class HostAssetBridge {
 
   public getFetchImpl(): typeof fetch {
     return this.fetchImpl;
+  }
+
+  public getCachedWorldInfoSettings(): HostWorldInfoSettingsSnapshot | null {
+    if (!this.cachedWorldInfoSettings) return null;
+    return {
+      globalSelect: [...this.cachedWorldInfoSettings.globalSelect],
+      ...(this.cachedWorldInfoSettings.includeNames !== undefined
+        ? { includeNames: this.cachedWorldInfoSettings.includeNames }
+        : {}),
+      ...(this.cachedWorldInfoSettings.depth !== undefined
+        ? { depth: this.cachedWorldInfoSettings.depth }
+        : {}),
+    };
   }
 
   private buildJsonHeaders(): Record<string, string> {
@@ -323,6 +338,97 @@ export class HostAssetBridge {
    *   `updateWorldInfoList()` / `getWorldInfoNames()` cache which silently retains stale names on error.
    * - When `refresh === false`: may read in-memory host cache if available, otherwise queries server.
    */
+  private extractWorldInfoSettingsFromPayload(
+    payload: Record<string, unknown>,
+  ): HostWorldInfoSettingsSnapshot | null {
+    let candidate: Record<string, unknown> | null = null;
+
+    if (
+      payload.world_info_settings &&
+      typeof payload.world_info_settings === 'object' &&
+      !Array.isArray(payload.world_info_settings)
+    ) {
+      candidate = payload.world_info_settings as Record<string, unknown>;
+    } else if (payload.settings !== undefined) {
+      let parsedSettings: Record<string, unknown> | null = null;
+      if (typeof payload.settings === 'string' && payload.settings.trim()) {
+        try {
+          const obj = JSON.parse(payload.settings) as unknown;
+          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+            parsedSettings = obj as Record<string, unknown>;
+          }
+        } catch {
+          parsedSettings = null;
+        }
+      } else if (
+        payload.settings &&
+        typeof payload.settings === 'object' &&
+        !Array.isArray(payload.settings)
+      ) {
+        parsedSettings = payload.settings as Record<string, unknown>;
+      }
+
+      if (parsedSettings) {
+        if (
+          parsedSettings.world_info_settings &&
+          typeof parsedSettings.world_info_settings === 'object' &&
+          !Array.isArray(parsedSettings.world_info_settings)
+        ) {
+          candidate = parsedSettings.world_info_settings as Record<string, unknown>;
+        } else if (
+          'world_info' in parsedSettings ||
+          'world_info_include_names' in parsedSettings ||
+          'world_info_depth' in parsedSettings
+        ) {
+          candidate = parsedSettings;
+        }
+      }
+    }
+
+    if (!candidate) return null;
+
+    const wiObj =
+      candidate.world_info &&
+      typeof candidate.world_info === 'object' &&
+      !Array.isArray(candidate.world_info)
+        ? (candidate.world_info as Record<string, unknown>)
+        : null;
+
+    const rawGlobal = Array.isArray(wiObj?.globalSelect)
+      ? wiObj.globalSelect
+      : Array.isArray(candidate.globalSelect)
+        ? candidate.globalSelect
+        : null;
+
+    const includeNames =
+      typeof candidate.world_info_include_names === 'boolean'
+        ? candidate.world_info_include_names
+        : typeof wiObj?.includeNames === 'boolean'
+          ? wiObj.includeNames
+          : undefined;
+
+    const rawDepth = candidate.world_info_depth ?? wiObj?.depth;
+    const depthNum =
+      typeof rawDepth === 'number'
+        ? rawDepth
+        : typeof rawDepth === 'string' && rawDepth.trim() !== ''
+          ? Number(rawDepth)
+          : NaN;
+    const depth = Number.isFinite(depthNum) && depthNum > 0 ? depthNum : undefined;
+
+    if (rawGlobal === null && includeNames === undefined && depth === undefined) {
+      return null;
+    }
+
+    return {
+      globalSelect: Array.isArray(rawGlobal)
+        ? rawGlobal.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        : [],
+      ...(includeNames !== undefined ? { includeNames } : {}),
+      ...(depth !== undefined ? { depth } : {}),
+    };
+  }
+
   public async listWorldbookNames(options: { refresh?: boolean } = {}): Promise<string[]> {
     const ctx = this.getContext();
     const shouldRefresh = options.refresh !== false;
@@ -343,15 +449,23 @@ export class HostAssetBridge {
       throw new Error(`获取服务端世界书列表失败（HTTP ${response.status}），已中止以避免误覆盖同名世界书`);
     }
 
-    let payload: { world_names?: unknown } | null = null;
+    let payload: Record<string, unknown> | null = null;
     try {
-      payload = (await response.json()) as { world_names?: unknown };
+      const parsed = (await response.json()) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        payload = parsed as Record<string, unknown>;
+      }
     } catch {
       throw new Error('服务端世界书列表返回了无效 JSON，已中止操作');
     }
 
     if (!payload || !Array.isArray(payload.world_names)) {
       throw new Error('服务端响应缺少有效的 world_names 列表，已中止操作');
+    }
+
+    const parsedWiSettings = this.extractWorldInfoSettingsFromPayload(payload);
+    if (parsedWiSettings) {
+      this.cachedWorldInfoSettings = parsedWiSettings;
     }
 
     return payload.world_names.filter((n): n is string => typeof n === 'string');

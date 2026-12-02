@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue';
 import type {
   AssetSubTab,
+  NormalizedCardScript,
   RawWorldbookEntry,
   RegexScriptData,
   StagingDiffItem,
@@ -11,16 +12,25 @@ import {
   getCardTextField,
   getSortedWorldbookEntries,
 } from '@/domain/cardCatalogBuilder';
-import { normalizeCardScriptsReadOnly } from '@/domain/cardScriptsNormalizer';
 import {
+  extractEditableTavernHelperState,
+  getTopLevelScriptIds,
+  normalizeCardScriptsReadOnly,
+} from '@/domain/cardScriptsNormalizer';
+import {
+  buildIncrementalCardScriptUpdateOp,
   buildIncrementalRegexUpdateOp,
   buildIncrementalWorldbookUpdateOp,
+  createCardScriptFormState,
   createRegexScriptFormState,
   createWorldbookEntryFormState,
   deepClone,
   parseWorldbookDelayValue,
 } from '@/domain/diffEngine';
 import { generateSafeId } from '@/domain/fingerprint';
+import { parseCardInitVar } from '@/domain/initVarParser';
+import { WORLDBOOK_EJS_SNIPPETS } from '@/domain/mvuPathAuditor';
+import { collectSchemaPathIndex, parseMvuZodScript } from '@/domain/mvuZodParser';
 import {
   parseHostRegexString,
   REGEX_PLACEMENT,
@@ -31,6 +41,9 @@ import {
 } from '@/domain/worldbookDefaults';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 
+// Lazy-loaded heavy Phase 3 MVU (Zod) Studio chunk (deterministic MvuStudioPane.chunk.js)
+const MvuStudioPane = defineAsyncComponent(() => import('./MvuStudioPane.vue'));
+
 const props = defineProps<{
   store: WorkbenchStore;
   guardUnsaved?: (action: () => void | Promise<void>) => void;
@@ -38,6 +51,10 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'open-card-picker'): void;
+  (e: 'open-diff'): void;
+  (e: 'open-preview'): void;
+  (e: 'insert-to-chat', text: string): void;
+  (e: 'send-to-chat', text: string): void;
 }>();
 
 function runGuarded(action: () => void | Promise<void>): void {
@@ -58,6 +75,18 @@ const activeSubTab = computed<AssetSubTab>({
     draft.activeSubTab = val;
   },
 });
+
+const hasOpenedMvuPane = ref(false);
+watch(
+  activeSubTab,
+  (tab) => {
+    if (tab === 'mvu') {
+      hasOpenedMvuPane.value = true;
+    }
+  },
+  { immediate: true },
+);
+
 const cardDraft = computed(() => draft.cardDraft);
 function closeWorldbookEditor(): void {
   draft.editingWbUid = null;
@@ -87,11 +116,36 @@ const editingRegexId = computed<string | 'new' | null>({
 });
 const rxDraft = computed(() => draft.rxDraftForm);
 
-// --- Worldbook Local UI Filter / Picker State ---
+function closeScriptEditor(): void {
+  draft.editingScriptId = null;
+  draft.scriptBaselineEntry = null;
+  draft.scriptInitialForm = createCardScriptFormState();
+  draft.scriptDraftForm = createCardScriptFormState();
+}
+
+const editingScriptId = computed<string | 'new' | null>({
+  get: () => draft.editingScriptId,
+  set: (val) => {
+    if (val === null) {
+      closeScriptEditor();
+      return;
+    }
+    draft.editingScriptId = val;
+  },
+});
+const scriptDraft = computed(() => draft.scriptDraftForm);
+
+// --- Worldbook Local UI Filter / Picker & EJS Snippet Helper State ---
 const wbSearch = ref('');
 const selectedWorldbookToBind = ref('');
 const newWorldbookName = ref('');
 const showWorldbookSwitcher = ref(false);
+const selectedEjsVarPath = ref('');
+
+// --- Card Variables JSON Editor State ---
+const showVariablesEditor = ref(false);
+const variablesJsonDraft = ref('{}');
+const variablesJsonError = ref<string | null>(null);
 
 // --- Snapshots & Copy State ---
 const manualSnapLabel = ref('');
@@ -104,7 +158,7 @@ const copySwitchThread = ref(true);
 
 // Track pending manual ops & owning sub-editor for conflict force-overwrite or skip-snapshot retries
 const pendingManualOps = ref<StagingDiffItem[] | null>(null);
-const pendingManualScope = ref<'card' | 'worldbook' | 'regex' | null>(null);
+const pendingManualScope = ref<'card' | 'worldbook' | 'regex' | 'scripts' | null>(null);
 
 function syncCardDraftFromAsset(): void {
   props.store.resetCardSubEditorDraft();
@@ -161,6 +215,27 @@ const isRxDirty = computed(() => {
   );
 });
 
+const isScriptDirty = computed(() => {
+  if (!props.store.boundAsset.value || draft.editingScriptId === null) return false;
+  if (draft.editingScriptId === 'new') return true;
+  if (!draft.scriptBaselineEntry) return false;
+  return (
+    buildIncrementalCardScriptUpdateOp(
+      draft.scriptBaselineEntry,
+      draft.scriptInitialForm,
+      draft.scriptDraftForm,
+    ) !== null
+  );
+});
+
+const isMvuDirty = computed(() =>
+  Boolean(
+    props.store.boundAsset.value &&
+      draft.mvuSchemaDraft.ownerScriptId &&
+      draft.mvuSchemaDraft.draftCode !== draft.mvuSchemaDraft.initialCode,
+  ),
+);
+
 // Sync baseline only if boundAsset identity/fingerprint changed; NEVER wipe drafts on remount!
 watch(
   () => [
@@ -176,7 +251,12 @@ watch(
 );
 
 watch(
-  () => isCardDirty.value || isWbDirty.value || isRxDirty.value,
+  () =>
+    isCardDirty.value ||
+    isWbDirty.value ||
+    isRxDirty.value ||
+    isScriptDirty.value ||
+    isMvuDirty.value,
   (dirty) => {
     props.store.setHasUnsavedAssetDrafts(dirty);
   },
@@ -423,7 +503,7 @@ function buildCardManualOps(): StagingDiffItem[] {
 async function runManualOps(
   ops: StagingDiffItem[],
   label: string,
-  scope: 'card' | 'worldbook' | 'regex',
+  scope: 'card' | 'worldbook' | 'regex' | 'scripts',
   options?: { forceOverwriteConflictIds?: string[]; skipSnapshotOnFailure?: boolean },
 ): Promise<boolean> {
   feedback.value = null;
@@ -443,7 +523,7 @@ async function runManualOps(
   return false;
 }
 
-function resetScopeAfterManualRetry(scope: 'card' | 'worldbook' | 'regex' | null): void {
+function resetScopeAfterManualRetry(scope: 'card' | 'worldbook' | 'regex' | 'scripts' | null): void {
   if (scope === 'card') {
     props.store.resetCardSubEditorDraft();
   } else if (scope === 'worldbook') {
@@ -451,6 +531,8 @@ function resetScopeAfterManualRetry(scope: 'card' | 'worldbook' | 'regex' | null
   } else if (scope === 'regex') {
     draft.editingRegexId = null;
     draft.rxBaselineEntry = null;
+  } else if (scope === 'scripts') {
+    closeScriptEditor();
   }
 }
 
@@ -794,6 +876,317 @@ async function deleteRegex(rx: RegexScriptData): Promise<void> {
   }
 }
 
+// --- Phase 3: Worldbook Lightweight EJS Snippet Helper ---
+
+const knownSchemaPaths = computed<string[]>(() => {
+  const asset = props.store.boundAsset.value;
+  if (!asset) return [];
+  const scripts = normalizeCardScriptsReadOnly(asset.card).scripts;
+  for (const sc of scripts) {
+    if (/registerMvuSchema\s*\(/.test(sc.content) || /\bSchema\s*=\s*z\./.test(sc.content)) {
+      const parsed = parseMvuZodScript(sc.content);
+      if (parsed.ok) {
+        return collectSchemaPathIndex(parsed.root).map((p) => p.path);
+      }
+    }
+  }
+  const initVar = parseCardInitVar(asset);
+  if (initVar.inferredTree) {
+    return collectSchemaPathIndex(initVar.inferredTree).map((p) => p.path);
+  }
+  return [];
+});
+
+function insertEjsSnippet(buildFn: (varPath: string) => string): void {
+  const chosenPath = selectedEjsVarPath.value.trim() || knownSchemaPaths.value[0] || '好感度';
+  const filled = buildFn(chosenPath);
+  draft.wbDraftForm.content = draft.wbDraftForm.content.trim()
+    ? `${draft.wbDraftForm.content.replace(/\s+$/, '')}\n\n${filled}`
+    : filled;
+}
+
+// --- Phase 3: Card Scripts Lossless CRUD, Reorder, Large-Script Protection & Variables Patch ---
+
+const topLevelScriptIds = computed<string[]>(() => {
+  const asset = props.store.boundAsset.value;
+  if (!asset) return [];
+  return getTopLevelScriptIds(extractEditableTavernHelperState(asset.card).rawTree);
+});
+
+function isScriptLocked(sc: NormalizedCardScript): boolean {
+  if (!sc.isProtectedLarge) return false;
+  const avatar = props.store.boundAsset.value?.avatar;
+  if (!avatar) return true;
+  return !props.store.isCardScriptUnlocked(avatar, sc.id);
+}
+
+function handleToggleScriptUnlock(sc: NormalizedCardScript): void {
+  const avatar = props.store.boundAsset.value?.avatar;
+  if (!avatar) return;
+  const unlocked = props.store.toggleCardScriptUnlock(avatar, sc.id);
+  feedback.value = {
+    type: unlocked ? 'warn' : 'info',
+    text: unlocked
+      ? `已在当前会话解锁受保护大脚本「${sc.name}」，可进行编辑与提案。关闭工作台后将自动恢复只读锁定。`
+      : `已重新锁定大脚本「${sc.name}」为只读保护态。`,
+  };
+}
+
+function startCreateCardScript(): void {
+  const form = createCardScriptFormState(null);
+  draft.editingScriptId = 'new';
+  draft.scriptBaselineEntry = null;
+  draft.scriptInitialForm = deepClone(form);
+  draft.scriptDraftForm = form;
+}
+
+function startEditCardScript(sc: NormalizedCardScript): void {
+  if (isScriptLocked(sc)) {
+    feedback.value = {
+      type: 'warn',
+      text: `受保护大脚本「${sc.name}」当前处于只读锁定态（${sc.protectedReason ?? '体积或压缩特征超出阈值'}），请先点击「解锁编辑」后再修改。`,
+    };
+    return;
+  }
+  const form = createCardScriptFormState(sc);
+  draft.editingScriptId = sc.id;
+  draft.scriptBaselineEntry = deepClone(sc);
+  draft.scriptInitialForm = deepClone(form);
+  draft.scriptDraftForm = form;
+}
+
+async function saveCardScript(): Promise<void> {
+  const targetAvatar = props.store.boundAsset.value?.avatar;
+  if (!targetAvatar) return;
+  const now = Date.now();
+  const cur = draft.scriptDraftForm;
+
+  if (draft.editingScriptId === 'new') {
+    const name = cur.name.trim() || '未命名脚本';
+    const item: StagingDiffItem = {
+      id: generateSafeId('man'),
+      targetAvatar,
+      op: {
+        kind: 'card_script_add',
+        script: {
+          name,
+          content: cur.content,
+          enabled: cur.enabled,
+          info: cur.info,
+        },
+      },
+      summary: `新增卡内脚本「${name}」`,
+      selected: true,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+    const ok = await runManualOps([item], '新增卡内脚本前', 'scripts');
+    if (ok) {
+      closeScriptEditor();
+    }
+    return;
+  }
+
+  if (typeof draft.editingScriptId === 'string' && draft.scriptBaselineEntry) {
+    const op = buildIncrementalCardScriptUpdateOp(
+      draft.scriptBaselineEntry,
+      draft.scriptInitialForm,
+      draft.scriptDraftForm,
+    );
+    if (!op) {
+      feedback.value = { type: 'info', text: '未检测到脚本字段修改。' };
+      return;
+    }
+    const item: StagingDiffItem = {
+      id: generateSafeId('man'),
+      targetAvatar,
+      op,
+      summary: `修改卡内脚本「${cur.name.trim() || draft.scriptBaselineEntry.name}」`,
+      selected: true,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+    const ok = await runManualOps([item], '修改卡内脚本前', 'scripts');
+    if (ok) {
+      closeScriptEditor();
+    }
+  }
+}
+
+async function toggleCardScriptEnabled(sc: NormalizedCardScript): Promise<void> {
+  if (isScriptLocked(sc)) {
+    feedback.value = {
+      type: 'warn',
+      text: `受保护大脚本「${sc.name}」处于只读锁定态，请先解锁后再启停。`,
+    };
+    return;
+  }
+  const targetAvatar = props.store.boundAsset.value?.avatar;
+  if (!targetAvatar) return;
+  const now = Date.now();
+  const nextEnabled = !sc.enabled;
+  const item: StagingDiffItem = {
+    id: generateSafeId('man'),
+    targetAvatar,
+    op: {
+      kind: 'card_script_update',
+      id: sc.id,
+      patch: { enabled: nextEnabled },
+      expectedBefore: { enabled: sc.enabled },
+    },
+    summary: `${nextEnabled ? '启用' : '禁用'}卡内脚本「${sc.name}」`,
+    selected: true,
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  };
+  await runManualOps([item], `${nextEnabled ? '启用' : '禁用'}卡内脚本前`, 'scripts');
+}
+
+async function deleteCardScript(sc: NormalizedCardScript): Promise<void> {
+  if (isScriptLocked(sc)) {
+    feedback.value = {
+      type: 'warn',
+      text: `受保护大脚本「${sc.name}」处于只读锁定态，请先解锁后再删除。`,
+    };
+    return;
+  }
+  const targetAvatar = props.store.boundAsset.value?.avatar;
+  if (!targetAvatar) return;
+  const now = Date.now();
+  const item: StagingDiffItem = {
+    id: generateSafeId('man'),
+    targetAvatar,
+    op: {
+      kind: 'card_script_delete',
+      id: sc.id,
+      expectedBefore: {
+        name: sc.name,
+        content: sc.content,
+      },
+    },
+    summary: `删除卡内脚本「${sc.name}」`,
+    selected: true,
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  };
+  const ok = await runManualOps([item], '删除卡内脚本前', 'scripts');
+  if (ok && draft.editingScriptId === sc.id) {
+    closeScriptEditor();
+  }
+}
+
+function canMoveScript(sc: NormalizedCardScript, dir: 'up' | 'down'): boolean {
+  if (sc.folderPath.length > 0) return false;
+  const ids = topLevelScriptIds.value;
+  const idx = ids.indexOf(sc.id);
+  if (idx < 0) return false;
+  return dir === 'up' ? idx > 0 : idx < ids.length - 1;
+}
+
+async function moveCardScript(sc: NormalizedCardScript, dir: 'up' | 'down'): Promise<void> {
+  const targetAvatar = props.store.boundAsset.value?.avatar;
+  if (!targetAvatar) return;
+  const ids = [...topLevelScriptIds.value];
+  const idx = ids.indexOf(sc.id);
+  const targetIdx = dir === 'up' ? idx - 1 : idx + 1;
+  if (idx < 0 || targetIdx < 0 || targetIdx >= ids.length) return;
+  const expectedBeforeIds = [...ids];
+  const [moved] = ids.splice(idx, 1);
+  ids.splice(targetIdx, 0, moved);
+  const now = Date.now();
+  const item: StagingDiffItem = {
+    id: generateSafeId('man'),
+    targetAvatar,
+    op: {
+      kind: 'card_script_reorder',
+      orderedIds: ids,
+      expectedBeforeIds,
+    },
+    summary: `${dir === 'up' ? '上移' : '下移'}卡内脚本「${sc.name}」`,
+    selected: true,
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  };
+  await runManualOps([item], '调整卡内脚本顺序前', 'scripts');
+}
+
+function openVariablesEditor(): void {
+  const asset = props.store.boundAsset.value;
+  if (!asset) return;
+  const current = extractEditableTavernHelperState(asset.card).variables;
+  variablesJsonDraft.value = JSON.stringify(current, null, 2);
+  variablesJsonError.value = null;
+  showVariablesEditor.value = true;
+}
+
+async function saveCardVariablesJson(): Promise<void> {
+  const asset = props.store.boundAsset.value;
+  if (!asset) return;
+  variablesJsonError.value = null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(variablesJsonDraft.value);
+  } catch (err) {
+    variablesJsonError.value = `JSON 格式错误：${err instanceof Error ? err.message : String(err)}`;
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    variablesJsonError.value = '卡级初始变量必须是普通 JSON 对象 { ... }。';
+    return;
+  }
+
+  const nextObj = parsed as Record<string, unknown>;
+  const current = extractEditableTavernHelperState(asset.card).variables;
+  const setMap: Record<string, unknown> = {};
+  const deleteKeys: string[] = [];
+  const expectedBefore: Record<string, unknown> = {};
+
+  for (const [k, v] of Object.entries(nextObj)) {
+    if (JSON.stringify(current[k]) !== JSON.stringify(v)) {
+      setMap[k] = v;
+      expectedBefore[k] = deepClone(current[k]);
+    }
+  }
+  for (const k of Object.keys(current)) {
+    if (!(k in nextObj)) {
+      deleteKeys.push(k);
+      expectedBefore[k] = deepClone(current[k]);
+    }
+  }
+
+  if (Object.keys(setMap).length === 0 && deleteKeys.length === 0) {
+    feedback.value = { type: 'info', text: '未检测到卡级初始变量改动。' };
+    showVariablesEditor.value = false;
+    return;
+  }
+
+  const now = Date.now();
+  const item: StagingDiffItem = {
+    id: generateSafeId('man'),
+    targetAvatar: asset.avatar,
+    op: {
+      kind: 'card_variables_patch',
+      set: setMap,
+      unsetKeys: deleteKeys,
+      expectedBefore,
+    },
+    summary: `更新卡级初始变量（修改 ${Object.keys(setMap).length} 键 / 删除 ${deleteKeys.length} 键）`,
+    selected: true,
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  };
+  const ok = await runManualOps([item], '保存卡级初始变量前', 'scripts');
+  if (ok) {
+    showVariablesEditor.value = false;
+  }
+}
+
 // --- Conflict / Snapshot Retry Handlers for Manual Save ---
 
 async function handleForceOverwriteManualConflicts(): Promise<void> {
@@ -980,7 +1373,15 @@ defineExpose({
           :class="{ 'st-cw-subtab--active': activeSubTab === 'scripts' }"
           @click="activeSubTab = 'scripts'"
         >
-          卡内脚本(只读 {{ normalizedScriptsInfo.scripts.length }})
+          卡内脚本 ({{ normalizedScriptsInfo.scripts.length }})
+        </button>
+        <button
+          type="button"
+          class="st-cw-subtab"
+          :class="{ 'st-cw-subtab--active': activeSubTab === 'mvu' }"
+          @click="activeSubTab = 'mvu'"
+        >
+          🧬 MVU (Zod)
         </button>
         <button
           type="button"
@@ -1493,6 +1894,34 @@ defineExpose({
                 <div class="st-cw-field st-cw-field--full">
                   <label>条目正文 ({{ wbDraft.content.length }} 字)</label>
                   <textarea v-model="wbDraft.content" class="st-cw-textarea" rows="7" />
+
+                  <details class="st-cw-ejs-helper" style="margin-top: 6px;">
+                    <summary>⚡ 轻量 EJS (ST-Prompt-Template) 条件片段助手</summary>
+                    <div class="st-cw-toolbar-row" style="margin-top: 6px;">
+                      <select
+                        v-model="selectedEjsVarPath"
+                        class="st-cw-select"
+                        style="flex: 1 1 auto; font-size: 12px;"
+                      >
+                        <option value="">-- 使用片段默认路径（或选择已知变量路径替换）--</option>
+                        <option v-for="p in knownSchemaPaths" :key="p" :value="p">
+                          stat_data.{{ p }}
+                        </option>
+                      </select>
+                    </div>
+                    <div class="st-cw-chip-row">
+                      <button
+                        v-for="snip in WORLDBOOK_EJS_SNIPPETS"
+                        :key="snip.id"
+                        type="button"
+                        class="st-cw-btn st-cw-btn--sm"
+                        :title="snip.description"
+                        @click="insertEjsSnippet(snip.build)"
+                      >
+                        + {{ snip.label }}
+                      </button>
+                    </div>
+                  </details>
                 </div>
               </div>
           </div>
@@ -1682,37 +2111,257 @@ defineExpose({
           </article>
         </template>
 
-        <!-- ==================== SUB-TAB 4: CARD SCRIPTS (READ-ONLY) ==================== -->
+        <!-- ==================== SUB-TAB 4: CARD SCRIPTS (PHASE 3 LOSSLESS IO) ==================== -->
         <template v-else-if="activeSubTab === 'scripts' && store.boundAsset.value">
           <div class="st-cw-card">
             <div class="st-cw-toolbar-row" style="justify-content: space-between;">
-              <strong>卡级酒馆助手脚本（只读浏览）</strong>
-              <span class="st-cw-badge">格式：{{ normalizedScriptsInfo.sourceFormat }}</span>
+              <div>
+                <strong>卡级酒馆助手脚本 ({{ normalizedScriptsInfo.scripts.length }})</strong>
+                <div class="st-cw-card-desc">
+                  严格限定当前角色卡 <code>data.extensions.tavern_helper</code>，统一经宿主原生 <code>merge-attributes</code> 无损落盘并校验，绝不触碰全局或预设脚本。
+                </div>
+              </div>
+              <div class="st-cw-toolbar-row">
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm"
+                  @click="activeSubTab = 'mvu'"
+                >
+                  🧬 打开 MVU 工坊
+                </button>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                  :disabled="store.isWritingAsset.value || store.isGenerating.value"
+                  @click="startCreateCardScript"
+                >
+                  + 新建卡内脚本
+                </button>
+              </div>
             </div>
-            <p class="st-cw-card-desc">
-              Phase 2 严格只读展示并 100% 原样无损保留所有 <code>tavern_helper</code> 脚本与变量；AI 可通过 <code>&lt;cw_read&gt;</code> 查阅但禁止提案修改（脚本写入与 MVU 留待 Phase 3）。
-            </p>
+
+            <div class="st-cw-card-badges">
+              <span class="st-cw-badge">存储格式：{{ normalizedScriptsInfo.sourceFormat }}</span>
+              <span
+                v-if="store.boundCardScriptsEnabledStatus.value === 'enabled'"
+                class="st-cw-badge st-cw-badge--success"
+              >
+                酒馆助手已启用该卡脚本（只读检测）
+              </span>
+              <span
+                v-else-if="store.boundCardScriptsEnabledStatus.value === 'disabled'"
+                class="st-cw-badge st-cw-badge--warn"
+                title="工作台绝不篡改 extensionSettings.tavern_helper；进入该角色聊天时酒馆助手会弹出启用确认，也可在酒馆助手脚本面板开启。"
+              >
+                酒馆助手尚未启用该卡脚本（进入聊天后自动弹窗或于脚本面板开启）
+              </span>
+              <span v-else class="st-cw-badge">
+                酒馆助手启用态：未知（只读检测）
+              </span>
+            </div>
+          </div>
+
+          <!-- Store-hosted Card Script Editor -->
+          <div v-if="editingScriptId !== null" class="st-cw-card st-cw-card--active">
+            <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+              <strong>
+                {{ editingScriptId === 'new' ? '新建卡内脚本' : `编辑卡内脚本 (${editingScriptId})` }}
+              </strong>
+              <div class="st-cw-toolbar-row">
+                <button type="button" class="st-cw-btn st-cw-btn--sm" @click="editingScriptId = null">
+                  取消
+                </button>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                  :disabled="store.isWritingAsset.value || store.isGenerating.value"
+                  @click="saveCardScript"
+                >
+                  {{ store.isWritingAsset.value ? '保存中…' : '保存脚本' }}
+                </button>
+              </div>
+            </div>
+
+            <div class="st-cw-form-grid">
+              <div class="st-cw-field">
+                <label>脚本名称 (name)</label>
+                <input v-model="scriptDraft.name" class="st-cw-input" type="text" placeholder="例如：变量结构" />
+              </div>
+
+              <div class="st-cw-field">
+                <label>启用状态</label>
+                <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+                  <input v-model="scriptDraft.enabled" type="checkbox" class="st-cw-checkbox" />
+                  <span>{{ scriptDraft.enabled ? '已启用 (enabled: true)' : '已禁用 (enabled: false)' }}</span>
+                </label>
+              </div>
+
+              <div class="st-cw-field st-cw-field--full">
+                <label>备注说明 (info，选填)</label>
+                <input v-model="scriptDraft.info" class="st-cw-input" type="text" placeholder="脚本用途说明" />
+              </div>
+
+              <div class="st-cw-field st-cw-field--full">
+                <label>脚本正文 (content · {{ scriptDraft.content.length }} 字)</label>
+                <textarea
+                  v-model="scriptDraft.content"
+                  class="st-cw-textarea st-cw-code-textarea"
+                  rows="12"
+                />
+              </div>
+            </div>
           </div>
 
           <div v-if="normalizedScriptsInfo.scripts.length === 0" class="st-cw-empty-state">
-            <p>该角色卡未包含卡级酒馆助手脚本。</p>
+            <p>该角色卡未包含卡级酒馆助手脚本。可点击上方「+ 新建卡内脚本」或进入「🧬 MVU (Zod)」生成现代脚本脚手架。</p>
           </div>
 
-          <details v-for="sc in normalizedScriptsInfo.scripts" :key="sc.id" class="st-cw-card">
-            <summary style="cursor: pointer; font-weight: 600;">
-              {{ sc.folderPath.length > 0 ? `${sc.folderPath.join('/')}/` : '' }}{{ sc.name }}
-              <span class="st-cw-badge" :class="sc.enabled ? 'st-cw-badge--success' : 'st-cw-badge--danger'" style="margin-left: 6px;">
-                {{ sc.enabled ? '启用' : '禁用' }}
-              </span>
-              <span class="st-cw-badge" style="margin-left: 4px;">{{ sc.content.length }} 字</span>
-            </summary>
-            <pre class="st-cw-preview-item-body" style="margin-top: 8px; max-height: 320px;">{{ sc.content }}</pre>
-          </details>
+          <article v-for="sc in normalizedScriptsInfo.scripts" :key="sc.id" class="st-cw-card">
+            <div class="st-cw-card-head">
+              <div>
+                <div class="st-cw-card-title">
+                  {{ sc.folderPath.length > 0 ? `${sc.folderPath.join('/')}/` : '' }}{{ sc.name }}
+                </div>
+                <div class="st-cw-card-badges" style="margin-top: 4px;">
+                  <span class="st-cw-badge">id: {{ sc.id }}</span>
+                  <span class="st-cw-badge" :class="sc.enabled ? 'st-cw-badge--success' : 'st-cw-badge--danger'">
+                    {{ sc.enabled ? '启用' : '禁用' }}
+                  </span>
+                  <span class="st-cw-badge">{{ sc.content.length }} 字</span>
+                  <span
+                    v-if="sc.isProtectedLarge && isScriptLocked(sc)"
+                    class="st-cw-badge st-cw-badge--warn"
+                    :title="sc.protectedReason"
+                  >
+                    🔒 受保护大脚本（只读锁定）
+                  </span>
+                  <span
+                    v-else-if="sc.isProtectedLarge"
+                    class="st-cw-badge st-cw-badge--danger"
+                  >
+                    🔓 已在当前会话临时解锁
+                  </span>
+                </div>
+                <div v-if="sc.info" class="st-cw-card-desc" style="margin-top: 4px;">
+                  {{ sc.info }}
+                </div>
+              </div>
 
-          <details v-if="normalizedScriptsInfo.variables" class="st-cw-card">
-            <summary style="cursor: pointer; font-weight: 600;">初始变量 (variables · 只读)</summary>
-            <pre class="st-cw-preview-item-body" style="margin-top: 8px;">{{ JSON.stringify(normalizedScriptsInfo.variables, null, 2) }}</pre>
-          </details>
+              <div class="st-cw-toolbar-row">
+                <button
+                  v-if="sc.isProtectedLarge"
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm"
+                  @click="handleToggleScriptUnlock(sc)"
+                >
+                  {{ isScriptLocked(sc) ? '🔓 解锁编辑' : '🔒 重新锁定' }}
+                </button>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm"
+                  :disabled="isScriptLocked(sc) || store.isWritingAsset.value || store.isGenerating.value"
+                  @click="toggleCardScriptEnabled(sc)"
+                >
+                  {{ sc.enabled ? '禁用' : '启用' }}
+                </button>
+                <button
+                  v-if="canMoveScript(sc, 'up')"
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+                  :disabled="store.isWritingAsset.value || store.isGenerating.value"
+                  title="上移"
+                  @click="moveCardScript(sc, 'up')"
+                >
+                  ↑
+                </button>
+                <button
+                  v-if="canMoveScript(sc, 'down')"
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+                  :disabled="store.isWritingAsset.value || store.isGenerating.value"
+                  title="下移"
+                  @click="moveCardScript(sc, 'down')"
+                >
+                  ↓
+                </button>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm"
+                  :disabled="isScriptLocked(sc)"
+                  @click="startEditCardScript(sc)"
+                >
+                  编辑
+                </button>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+                  :disabled="isScriptLocked(sc) || store.isWritingAsset.value || store.isGenerating.value"
+                  @click="deleteCardScript(sc)"
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+
+            <details style="margin-top: 6px;">
+              <summary style="cursor: pointer; font-size: 12px; color: var(--st-cw-text-secondary);">
+                查看脚本源码预览
+              </summary>
+              <pre class="st-cw-preview-item-body" style="margin-top: 6px; max-height: 260px;">{{ sc.content }}</pre>
+            </details>
+          </article>
+
+          <!-- Card-Level TavernHelper Variables Editor -->
+          <div class="st-cw-card">
+            <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+              <div>
+                <strong>卡级初始变量 (tavern_helper.variables)</strong>
+                <div class="st-cw-card-desc">
+                  支持增删改键值（删除键自动经宿主 <code>UNSET_VALUE</code> 精确移除，不残留旧键）。
+                </div>
+              </div>
+              <button
+                v-if="!showVariablesEditor"
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                :disabled="store.isWritingAsset.value || store.isGenerating.value"
+                @click="openVariablesEditor"
+              >
+                编辑 JSON 变量
+              </button>
+            </div>
+
+            <div v-if="showVariablesEditor" class="st-cw-field" style="margin-top: 6px;">
+              <textarea
+                v-model="variablesJsonDraft"
+                class="st-cw-textarea st-cw-code-textarea"
+                rows="8"
+              />
+              <div v-if="variablesJsonError" class="st-cw-card-desc" style="color: var(--st-cw-danger);">
+                {{ variablesJsonError }}
+              </div>
+              <div class="st-cw-toolbar-row">
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                  :disabled="store.isWritingAsset.value || store.isGenerating.value"
+                  @click="saveCardVariablesJson"
+                >
+                  保存变量修改
+                </button>
+                <button type="button" class="st-cw-btn st-cw-btn--sm" @click="showVariablesEditor = false">
+                  取消
+                </button>
+              </div>
+            </div>
+
+            <pre
+              v-else-if="normalizedScriptsInfo.variables && Object.keys(normalizedScriptsInfo.variables).length > 0"
+              class="st-cw-preview-item-body"
+              style="margin-top: 6px; max-height: 220px;"
+            >{{ JSON.stringify(normalizedScriptsInfo.variables, null, 2) }}</pre>
+            <p v-else class="st-cw-card-desc">当前无卡级初始变量。</p>
+          </div>
         </template>
 
         <!-- ==================== SUB-TAB 5: SNAPSHOTS & SAVE AS COPY ==================== -->
@@ -1870,6 +2519,17 @@ defineExpose({
             </div>
           </article>
         </template>
+
+        <!-- ==================== SUB-TAB 6: MVU (ZOD) STUDIO (LAZY CHUNK) ==================== -->
+        <MvuStudioPane
+          v-if="hasOpenedMvuPane && store.boundAsset.value"
+          v-show="activeSubTab === 'mvu'"
+          :store="store"
+          @open-diff="emit('open-diff')"
+          @open-preview="emit('open-preview')"
+          @insert-to-chat="(t) => emit('insert-to-chat', t)"
+          @send-to-chat="(t) => emit('send-to-chat', t)"
+        />
       </div>
     </template>
   </section>

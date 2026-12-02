@@ -60,6 +60,8 @@ export interface ProtocolContinuationConfig {
   ) => readonly RolePrompt[];
   /** Optional hook fired whenever validated <cw_patch> items enter the thread's Staging Diff queue */
   onDiffItemsStaged?: (threadId: string, items: StagingDiffItem[]) => void;
+  /** Optional session-scoped set of manually unlocked protected large card script IDs */
+  getUnlockedScriptIds?: () => ReadonlySet<string>;
 }
 
 export interface SendRunParams {
@@ -231,6 +233,7 @@ export class GenerationRunner {
       protocol.authoringMode,
       protocol.boundAsset,
       assistantMessage.id,
+      { unlockedScriptIds: protocol.getUnlockedScriptIds?.() },
     );
 
     // 1. Handle <cw_patch>

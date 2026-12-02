@@ -97,13 +97,22 @@ export type PresetSourceMode = 'in_use' | 'named';
 
 export type WorkbenchLayoutMode = 'full' | 'docked';
 
-export type WorkbenchTab = 'chat' | 'assets' | 'diff' | 'config';
+export type WorkbenchTab = 'chat' | 'assets' | 'diff' | 'preview' | 'config';
 
-export type WorkbenchRightTab = 'assets' | 'diff' | 'config';
+export type WorkbenchRightTab = 'assets' | 'diff' | 'preview' | 'config';
 
 export type ConfigSubTab = 'packs' | 'preset' | 'scratchpad';
 
-export type AssetSubTab = 'card' | 'worldbook' | 'regex' | 'scripts' | 'snapshots';
+export type AssetSubTab = 'card' | 'worldbook' | 'regex' | 'scripts' | 'mvu' | 'snapshots';
+
+export interface MvuCdnPreference {
+  /** Preferred jsDelivr mirror host (e.g. testingcf.jsdelivr.net / gcore.jsdelivr.net / cdn.jsdelivr.net) */
+  cdnHost: string;
+  /** Optional custom HTTPS URL prefix overriding default jsDelivr gh path */
+  customPrefix?: string;
+  /** Whether Sandbox Preview is allowed to load external CDN helper libraries (jQuery/Lodash/Tailwind/Vue) */
+  allowSandboxCdn?: boolean;
+}
 
 export interface WorkbenchConfigDocument {
   schemaVersion: 1;
@@ -113,6 +122,10 @@ export interface WorkbenchConfigDocument {
   presetProfiles: Record<string, PresetLensProfile>;
   promptPacks: PromptPack[];
   scratchpad: ScratchpadItem[];
+  /** Phase 3 optional one-time seeding ledger so new built-in packs seed once and deleted built-ins never resurrect */
+  seededBuiltinPackIds?: string[];
+  /** Phase 3 optional CDN mirror & sandbox external-lib preferences */
+  mvuCdnPreference?: MvuCdnPreference;
 }
 
 export interface WorkbenchHostSettings {

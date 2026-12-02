@@ -98,6 +98,85 @@ const BUILTIN_PACK_TEMPLATES: readonly PromptPack[] = [
     updatedAt: 1,
   },
   {
+    id: 'builtin_mvu_zod_workflow',
+    name: 'MVU (Zod) 变量与迁移工作流',
+    category: 'MVU 与变量',
+    description: '现代 MVU_ZOD 单一真相源工作流：远端 ESM 脚手架、任意深度 Zod Schema、YAML [InitVar]、D1 更新规则与老卡迁移规范。',
+    enabled: false,
+    order: 32,
+    role: 'system',
+    placement: 'before_history',
+    content: [
+      '在协助设计、修改或迁移角色卡 MVU 变量系统时，请严格遵循现代 MVU_ZOD 单一真相源规范：',
+      '1. 优先以卡内变量结构脚本中的 `export const Schema = z.object({...})` + `registerMvuSchema(Schema)` 作为唯一真相源；加载脚本通过远端 ESM URL 导入官方 `MagVarUpdate` 构建，绝不粘贴大段第三方压缩代码。',
+      '2. 数值边界优先用 `z.coerce.number().transform(v => _.clamp(v, min, max)).prefault(默认值)` 或 `.min()/.max()`，并为每个字段补齐简明的 `.describe("...")`。',
+      '3. 主世界书配置两条核心条目：默认禁用的 `[InitVar]`（干净 YAML 键值树，与 Schema 默认值一致）以及 `@D1` 常驻的 `<UpdateVariable>` 更新规则（使用 `{{format_message_variable::stat_data}}` 注入当前状态，约束模型仅调用 `_.set` / `_.add` / `_.assign` / `_.remove`）。',
+      '4. 迁移旧版 `[InitVar]`（含 `[初始值, "说明"]` 二元数组或 `$meta`）时，保持原有变量路径与语义平稳过渡为干净 Zod Schema + 现代 YAML `[InitVar]`，并检查世界书/正则中的 `stat_data.*` 路径一致性。',
+      '5. 输出 `<cw_patch>` 时仅限目标卡作用域（`card_script_*` / `worldbook_*` / `regex_*`），长脚本修改优先用 `contentEdit.mode="anchor"`；绝不尝试重写受保护的压缩大脚本或触碰全局作用域。',
+    ].join('\n'),
+    quickPrompts: [
+      {
+        id: 'qp_mvu_zod_design',
+        label: '🧱 设计 MVU_ZOD 结构',
+        prompt: '请根据当前角色卡设定，设计一套现代 MVU_ZOD 变量结构（支持多层嵌套 Schema、范围约束、初始 YAML 与 D1 更新规则），并说明各字段含义：\n',
+        action: 'fill',
+      },
+      {
+        id: 'qp_mvu_migrate_legacy',
+        label: '🔄 老卡 [InitVar] 迁移',
+        prompt: '请先查阅当前角色卡的 `[InitVar]` 条目与现有脚本/正则，将旧版变量结构平滑迁移为现代 MVU_ZOD（Schema 脚本 + 干净 YAML [InitVar] + D1 更新规则 + 必要局部正则），并在改卡模式下输出 `<cw_patch>` 提案。',
+        action: 'send',
+      },
+      {
+        id: 'qp_mvu_fix_paths',
+        label: '🩺 修复跨资产死路径',
+        prompt: '请针对以下跨资产路径体检发现的未定义变量路径，核对 Schema 并给出最小修复补丁提案：\n',
+        action: 'fill',
+      },
+    ],
+    builtin: true,
+    updatedAt: 1,
+  },
+  {
+    id: 'builtin_status_bar_studio',
+    name: '状态栏与微界面工坊',
+    category: '状态栏与微界面',
+    description: '指导制作高颜值、低 Token 的成对「微标签 + 显示正则」状态栏、论坛/手机等互动微界面，并结合隔离沙盒预览闭环修复报错。',
+    enabled: false,
+    order: 35,
+    role: 'system',
+    placement: 'after_history',
+    content: [
+      '当用户希望设计或修改状态栏、好感面板、`<forum>` 论坛、`<phone>` 聊天弹窗等微界面时，请遵循以下工程规范：',
+      '1. **模型输出极简化**：世界书规则中仅让 AI 输出极简占位标签（如 `<StatusPlaceHolderImpl/>`）或紧凑结构化微标签，绝不让 AI 直接吐出冗长 HTML/CSS。',
+      '2. **显示层与提示词层解耦**：用卡级局部正则实现「仅提示词剥离 `<UpdateVariable>` / 占位符（`promptOnly: true`）」与「仅显示渲染界面（`markdownOnly: true`）」。',
+      '3. **前端代码规范**：需要交互或读取复杂变量时使用 ```` ```html ```` 完整前端块，通过 `getVariables()` / `Mvu.getMvuData()` 读取 `stat_data` 并做好空值兜底（`?.` 与默认值）；样式使用局部命名空间避免冲突，同时兼顾桌面宽屏与手机竖屏（390px）布局。',
+      '4. **按沙盒反馈迭代**：收到用户从预览沙盒回传的报错、未定义路径或视口异常时，精准定位对应的局部正则或 Schema 脚本并输出最小 `<cw_patch>` 修正提案。',
+    ].join('\n'),
+    quickPrompts: [
+      {
+        id: 'qp_statusbar_scratch',
+        label: '📊 从零做状态栏',
+        prompt: '请基于当前角色卡的 MVU 变量路径，设计一款兼具桌面与手机端美观度的状态栏显示正则（替换 `<StatusPlaceHolderImpl/>`），并在改卡模式下给出 `<cw_patch>` 提案：\n风格要求：',
+        action: 'fill',
+      },
+      {
+        id: 'qp_micro_ui_widget',
+        label: '💬 做 <论坛>/<手机> 微界面',
+        prompt: '请设计一套成对的「世界书微标签规范 + 卡级局部显示正则」互动微界面（例如 `<forum>` 论坛贴或 `<phone>` 聊天窗），要求极低正文 Token 占用且适配 390px 手机窄屏：\n主题需求：',
+        action: 'fill',
+      },
+      {
+        id: 'qp_fix_preview_error',
+        label: '🛠️ 修复预览报错',
+        prompt: '请根据以下隔离沙盒预览收集到的异常信息与视口上下文，修复对应局部正则或变量引用：\n',
+        action: 'fill',
+      },
+    ],
+    builtin: true,
+    updatedAt: 1,
+  },
+  {
     id: 'builtin_output_format_guard',
     name: '可复制成果物输出约束',
     category: '输出约束',
@@ -120,6 +199,23 @@ const BUILTIN_PACK_TEMPLATES: readonly PromptPack[] = [
   },
 ];
 
+/**
+ * Built-in packs shipped in Phase 1-2. Treated as already seeded when hydrating
+ * legacy configs that predate `seededBuiltinPackIds` so user-deleted Phase 1-2 packs
+ * are never resurrected on upgrade.
+ */
+export const LEGACY_PHASE1_BUILTIN_PACK_IDS: readonly string[] = [
+  'builtin_card_architect',
+  'builtin_worldbook_spec',
+  'builtin_mvu_widget_spec',
+  'builtin_output_format_guard',
+];
+
+export const PHASE3_MVU_PACK_ID = 'builtin_mvu_zod_workflow';
+export const PHASE3_STUDIO_PACK_ID = 'builtin_status_bar_studio';
+
+export const ALL_BUILTIN_PACK_IDS: readonly string[] = BUILTIN_PACK_TEMPLATES.map((p) => p.id);
+
 function clonePack(pack: PromptPack): PromptPack {
   return {
     ...pack,
@@ -138,4 +234,54 @@ export function getBuiltinPromptPackById(id: string): PromptPack | null {
 
 export function isBuiltinPackId(id: string): boolean {
   return BUILTIN_PACK_TEMPLATES.some((pack) => pack.id === id);
+}
+
+/**
+ * One-time safe built-in pack seeding for upgrading configs (§2.4 item 1):
+ * - Legacy configs without `seededBuiltinPackIds` treat Phase 1-2 built-in IDs as already seeded
+ *   (never resurrecting user-deleted Phase 1-2 packs) while seeding new Phase 3 packs once (`enabled: false`).
+ * - Configs with `seededBuiltinPackIds` only seed built-in templates whose IDs are NOT yet recorded,
+ *   so deleting any built-in pack leaves its ID in `seededBuiltinPackIds` and never resurrects it.
+ */
+export function reconcileBuiltinPackSeeding(
+  existingPacks: readonly PromptPack[],
+  existingSeededIds?: readonly string[],
+): {
+  packs: PromptPack[];
+  seededBuiltinPackIds: string[];
+  addedIds: string[];
+} {
+  const nextPacks = existingPacks.map(clonePack);
+  const existingPackIdSet = new Set(nextPacks.map((p) => p.id));
+
+  const seededSet = new Set<string>(
+    Array.isArray(existingSeededIds)
+      ? existingSeededIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : LEGACY_PHASE1_BUILTIN_PACK_IDS,
+  );
+
+  // Also mark any currently present built-in pack as seeded
+  for (const pack of nextPacks) {
+    if (isBuiltinPackId(pack.id)) {
+      seededSet.add(pack.id);
+    }
+  }
+
+  const addedIds: string[] = [];
+  for (const template of BUILTIN_PACK_TEMPLATES) {
+    if (!seededSet.has(template.id)) {
+      if (!existingPackIdSet.has(template.id)) {
+        nextPacks.push(clonePack({ ...template, enabled: false }));
+        existingPackIdSet.add(template.id);
+        addedIds.push(template.id);
+      }
+      seededSet.add(template.id);
+    }
+  }
+
+  return {
+    packs: nextPacks,
+    seededBuiltinPackIds: Array.from(seededSet),
+    addedIds,
+  };
 }

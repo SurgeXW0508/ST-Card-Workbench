@@ -1,5 +1,7 @@
 import type {
+  CardScriptPatchFields,
   EditableCardField,
+  NormalizedCardScript,
   OpConflictItem,
   PatchOperation,
   RawCharacterCard,
@@ -14,6 +16,17 @@ import {
   getCardScopedRegexes,
   getCardTextField,
 } from './cardCatalogBuilder';
+import {
+  createStandardCardScriptNode,
+  deleteScriptNodeFromTree,
+  extractEditableTavernHelperState,
+  findScriptNodeInTree,
+  getTopLevelScriptIds,
+  normalizeCardScriptsReadOnly,
+  reorderTopLevelScriptsInTree,
+  updateScriptNodeInTree,
+  type EditableTavernHelperState,
+} from './cardScriptsNormalizer';
 import { stableStringify } from './fingerprint';
 import {
   allocateNextWorldbookUid,
@@ -358,6 +371,7 @@ export function evaluateSingleOpAgainstFresh(
   freshWorldbook: RawWorldbookData | null,
   freshWorldbookName?: string,
   freshAvatar?: string,
+  unlockedScriptIds?: ReadonlySet<string>,
 ): OpConflictItem | null {
   const { op } = item;
   const actualAvatar = resolveFreshAvatar(freshCard, freshAvatar);
@@ -689,6 +703,155 @@ export function evaluateSingleOpAgainstFresh(
       }
       return null;
     }
+
+    case 'card_script_add': {
+      if (!op.script.name?.trim()) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: '新增卡内脚本必须包含非空名称',
+        };
+      }
+      return null;
+    }
+
+    case 'card_script_update': {
+      const scriptsInfo = normalizeCardScriptsReadOnly(freshCard);
+      const target = scriptsInfo.scripts.find((s) => s.id === op.id);
+      if (!target) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `卡内脚本 id="${op.id}" 已在外部被删除`,
+        };
+      }
+      if (target.isProtectedLarge && !unlockedScriptIds?.has(op.id)) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `受保护大脚本「${target.name}」(id="${op.id}") 处于只读锁定态（${target.protectedReason ?? '超出阈值'}），请先在当前会话手动解锁后再落盘`,
+        };
+      }
+      if (op.expectedBefore.name !== undefined && target.name !== op.expectedBefore.name) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `卡内脚本 id="${op.id}" 的名称已在外部被修改`,
+          expectedValue: previewValue(op.expectedBefore.name),
+          actualValue: previewValue(target.name),
+        };
+      }
+      if (op.expectedBefore.enabled !== undefined && target.enabled !== op.expectedBefore.enabled) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `卡内脚本 id="${op.id}" 的启用状态已在外部被修改`,
+          expectedValue: previewValue(op.expectedBefore.enabled),
+          actualValue: previewValue(target.enabled),
+        };
+      }
+      if (op.expectedBefore.info !== undefined && (target.info ?? '') !== op.expectedBefore.info) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `卡内脚本 id="${op.id}" 的备注信息已在外部被修改`,
+          expectedValue: previewValue(op.expectedBefore.info),
+          actualValue: previewValue(target.info ?? ''),
+        };
+      }
+      if (op.expectedBefore.content !== undefined && target.content !== op.expectedBefore.content) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `卡内脚本「${target.name}」(id="${op.id}") 的正文代码已在外部被修改`,
+          expectedValue: previewValue(op.expectedBefore.content),
+          actualValue: previewValue(target.content),
+        };
+      }
+      if (op.contentEdit?.mode === 'anchor') {
+        const res = applyTextEdit(target.content, op.contentEdit);
+        if (!res.ok) {
+          return {
+            diffId: item.id,
+            summary: item.summary,
+            reason: `卡内脚本 id="${op.id}" 正文${res.error}`,
+            expectedValue: previewValue(op.contentEdit.find),
+            actualValue: previewValue(target.content),
+          };
+        }
+      }
+      return null;
+    }
+
+    case 'card_script_delete': {
+      const scriptsInfo = normalizeCardScriptsReadOnly(freshCard);
+      const target = scriptsInfo.scripts.find((s) => s.id === op.id);
+      if (!target) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的卡内脚本 id="${op.id}" 已不存在`,
+        };
+      }
+      if (target.isProtectedLarge && !unlockedScriptIds?.has(op.id)) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `受保护大脚本「${target.name}」(id="${op.id}") 处于只读锁定态，请先在当前会话手动解锁后再删除`,
+        };
+      }
+      if (op.expectedBefore.name !== undefined && target.name !== op.expectedBefore.name) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的卡内脚本 id="${op.id}" 名称已在外部被修改`,
+          expectedValue: previewValue(op.expectedBefore.name),
+          actualValue: previewValue(target.name),
+        };
+      }
+      if (op.expectedBefore.content !== undefined && target.content !== op.expectedBefore.content) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的卡内脚本 id="${op.id}" 正文已在外部被修改`,
+          expectedValue: previewValue(op.expectedBefore.content),
+          actualValue: previewValue(target.content),
+        };
+      }
+      return null;
+    }
+
+    case 'card_script_reorder': {
+      const editable = extractEditableTavernHelperState(freshCard);
+      const actualIds = getTopLevelScriptIds(editable.rawTree);
+      if (stableStringify(actualIds) !== stableStringify(op.expectedBeforeIds)) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: '卡内脚本顺序或列表已在外部发生变化',
+          expectedValue: previewValue(op.expectedBeforeIds),
+          actualValue: previewValue(actualIds),
+        };
+      }
+      return null;
+    }
+
+    case 'card_variables_patch': {
+      const editable = extractEditableTavernHelperState(freshCard);
+      for (const [k, expectedVal] of Object.entries(op.expectedBefore)) {
+        const actualVal = editable.variables[k];
+        if (stableStringify(actualVal) !== stableStringify(expectedVal)) {
+          return {
+            diffId: item.id,
+            summary: item.summary,
+            reason: `卡级初始变量键「${k}」已在外部被修改`,
+            expectedValue: previewValue(expectedVal),
+            actualValue: previewValue(actualVal),
+          };
+        }
+      }
+      return null;
+    }
   }
 }
 
@@ -698,6 +861,7 @@ export function evaluateOpsAgainstFresh(
   freshWorldbook: RawWorldbookData | null,
   freshWorldbookName?: string,
   freshAvatar?: string,
+  unlockedScriptIds?: ReadonlySet<string>,
 ): OpConflictItem[] {
   const conflicts: OpConflictItem[] = [];
   for (const item of items) {
@@ -707,6 +871,7 @@ export function evaluateOpsAgainstFresh(
       freshWorldbook,
       freshWorldbookName,
       freshAvatar,
+      unlockedScriptIds,
     );
     if (conflict) {
       conflicts.push(conflict);
@@ -723,8 +888,11 @@ export interface ApplyOpsOutcome {
   nextWorldbook: RawWorldbookData | null;
   cardChanged: boolean;
   worldbookChanged: boolean;
+  tavernHelperChanged: boolean;
   cardOpIds: string[];
   worldbookOpIds: string[];
+  /** Optional preliminary unset payload for Array->Object or non-object->object type flips */
+  preUnsetPayload: Record<string, unknown> | null;
   characterMergePayload: Record<string, unknown> | null;
 }
 
@@ -734,7 +902,11 @@ export type ApplyOpsResult =
 
 /**
  * Applies a batch of operations losslessly on top of freshly read card & worldbook data:
- * - Untouched card fields, unknown V3 fields, legacy fields, and `tavern_helper` are NEVER touched.
+ * - Untouched card fields, unknown V3 fields, legacy fields, and untouched scripts/variables are NEVER lost.
+ * - Card script & variable writes normalize into standard `{ scripts, variables }`, emitting
+ *   `preUnsetPayload` for `Array -> Object` type flips (`entries_array`), `UNSET_VALUE` for legacy
+ *   `TavernHelper_*` keys and deleted variable keys, while preserving untouched script metadata
+ *   (`button`, `data`, `export_with`, folder `icon`/`color`).
  * - Untouched worldbook entries and unknown entry fields are preserved verbatim.
  * - Greeting edits execute in deterministic order: update -> delete (descending index) -> add.
  * - New worldbook UIDs are allocated as `max(fresh uids) + 1`.
@@ -744,6 +916,7 @@ export function applyOpsToFresh(
   items: readonly StagingDiffItem[],
   freshCard: RawCharacterCard,
   freshWorldbook: RawWorldbookData | null,
+  unsetSentinel = DEFAULT_UNSET_SENTINEL,
 ): ApplyOpsResult {
   const nextCard = deepClone(freshCard);
   if (!nextCard.data || typeof nextCard.data !== 'object') {
@@ -758,9 +931,20 @@ export function applyOpsToFresh(
     nextWorldbook.entries = {};
   }
 
-  const touchedCardFields = new Set<EditableCardField | 'first_mes' | 'alternate_greetings' | 'regex_scripts'>();
+  const touchedCardFields = new Set<
+    EditableCardField | 'first_mes' | 'alternate_greetings' | 'regex_scripts' | 'tavern_helper'
+  >();
   const cardOpIds: string[] = [];
   const worldbookOpIds: string[] = [];
+
+  // Lazily extract editable tavern_helper state ONLY when a script/variable op actually runs
+  let thState: EditableTavernHelperState | null = null;
+  const ensureThState = (): EditableTavernHelperState => {
+    if (!thState) {
+      thState = extractEditableTavernHelperState(freshCard);
+    }
+    return thState;
+  };
 
   // Partition greeting ops so they run in exact spec order: update -> delete desc -> add
   const greetingUpdates: Array<{ id: string; op: Extract<PatchOperation, { kind: 'greeting_update' }> }> = [];
@@ -922,6 +1106,79 @@ export function applyOpsToFresh(
         cardOpIds.push(item.id);
         break;
       }
+
+      case 'card_script_add': {
+        const state = ensureThState();
+        const node = createStandardCardScriptNode(op.script);
+        if (typeof op.insertIndex === 'number' && Number.isInteger(op.insertIndex)) {
+          const pos = Math.max(0, Math.min(state.rawTree.length, op.insertIndex));
+          state.rawTree.splice(pos, 0, node);
+        } else {
+          state.rawTree.push(node);
+        }
+        touchedCardFields.add('tavern_helper');
+        cardOpIds.push(item.id);
+        break;
+      }
+
+      case 'card_script_update': {
+        const state = ensureThState();
+        const target = findScriptNodeInTree(state.rawTree, op.id);
+        if (!target) {
+          return { ok: false, error: `卡内脚本 id="${op.id}" 不存在`, diffId: item.id };
+        }
+        const effectivePatch: CardScriptPatchFields = { ...op.patch };
+        if (op.contentEdit) {
+          const edited = applyTextEdit(typeof target.content === 'string' ? target.content : '', op.contentEdit);
+          if (!edited.ok) {
+            return {
+              ok: false,
+              error: `卡内脚本 id="${op.id}" 正文应用失败：${edited.error}`,
+              diffId: item.id,
+            };
+          }
+          effectivePatch.content = edited.value;
+        }
+        updateScriptNodeInTree(state.rawTree, op.id, effectivePatch);
+        touchedCardFields.add('tavern_helper');
+        cardOpIds.push(item.id);
+        break;
+      }
+
+      case 'card_script_delete': {
+        const state = ensureThState();
+        const removed = deleteScriptNodeFromTree(state.rawTree, op.id);
+        if (!removed) {
+          return { ok: false, error: `卡内脚本 id="${op.id}" 不存在`, diffId: item.id };
+        }
+        touchedCardFields.add('tavern_helper');
+        cardOpIds.push(item.id);
+        break;
+      }
+
+      case 'card_script_reorder': {
+        const state = ensureThState();
+        const ok = reorderTopLevelScriptsInTree(state.rawTree, op.orderedIds);
+        if (!ok) {
+          return { ok: false, error: '重排卡内脚本顺序失败', diffId: item.id };
+        }
+        touchedCardFields.add('tavern_helper');
+        cardOpIds.push(item.id);
+        break;
+      }
+
+      case 'card_variables_patch': {
+        const state = ensureThState();
+        for (const key of op.unsetKeys) {
+          delete state.variables[key];
+        }
+        for (const [k, v] of Object.entries(op.set)) {
+          state.variables[k] = deepClone(v);
+        }
+        touchedCardFields.add('tavern_helper');
+        cardOpIds.push(item.id);
+        break;
+      }
     }
   }
 
@@ -966,6 +1223,9 @@ export function applyOpsToFresh(
 
   // Construct minimal lossless /api/characters/merge-attributes payload
   let characterMergePayload: Record<string, unknown> | null = null;
+  let preUnsetPayload: Record<string, unknown> | null = null;
+  const tavernHelperChanged = touchedCardFields.has('tavern_helper') && thState !== null;
+
   if (touchedCardFields.size > 0) {
     const payload: Record<string, unknown> = { avatar };
     const dataPatch: Record<string, unknown> = {};
@@ -999,6 +1259,95 @@ export function applyOpsToFresh(
       extPatch.regex_scripts = deepClone(nextCard.data.extensions.regex_scripts ?? []);
     }
 
+    const resolvedThState = tavernHelperChanged ? ensureThState() : null;
+    if (resolvedThState) {
+      const nextThObject: Record<string, unknown> = {
+        ...deepClone(resolvedThState.topExtras),
+        scripts: deepClone(resolvedThState.rawTree),
+        variables: deepClone(resolvedThState.variables),
+      };
+
+      // Update in-memory `nextCard` to exact normalized standard shape
+      nextCard.data.extensions.tavern_helper = deepClone(nextThObject);
+      if (resolvedThState.hasLegacyScriptsKey) {
+        delete nextCard.data.extensions.TavernHelper_scripts;
+      }
+      if (resolvedThState.hasLegacyVariablesKey) {
+        delete nextCard.data.extensions.TavernHelper_characterScriptVariables;
+      }
+
+      const freshExt = isPlainObject(freshCard.data?.extensions)
+        ? (freshCard.data!.extensions as Record<string, unknown>)
+        : {};
+      const freshTh = freshExt.tavern_helper;
+
+      // Guard 1 (§2.1 item 2): If `tavern_helper` was an Array (`entries_array`) or non-plain-object,
+      // emit a preliminary UNSET payload so SillyTavern `deepMerge` never converts an Array into `{0: ..., 1: ...}`.
+      if (freshTh !== undefined && !isPlainObject(freshTh)) {
+        preUnsetPayload = {
+          avatar,
+          data: {
+            extensions: {
+              tavern_helper: unsetSentinel,
+            },
+          },
+        };
+        extPatch.tavern_helper = nextThObject;
+      } else {
+        const freshThObj = isPlainObject(freshTh) ? freshTh : {};
+        const prevVars = freshThObj.variables;
+        const targetVars = deepClone(resolvedThState.variables);
+
+        let effectivePrevVars: unknown = prevVars;
+        if (prevVars !== undefined && !isPlainObject(prevVars)) {
+          preUnsetPayload = {
+            avatar,
+            data: {
+              extensions: {
+                tavern_helper: {
+                  variables: unsetSentinel,
+                },
+              },
+            },
+          };
+          effectivePrevVars = undefined;
+        } else if (isPlainObject(prevVars)) {
+          const varFlip = collectTypeFlipPreUnset(prevVars, targetVars, unsetSentinel);
+          if (varFlip) {
+            preUnsetPayload = {
+              avatar,
+              data: {
+                extensions: {
+                  tavern_helper: {
+                    variables: varFlip,
+                  },
+                },
+              },
+            };
+            effectivePrevVars = stripUnsetPaths(prevVars, varFlip, unsetSentinel);
+          }
+        }
+
+        const variablesPatch = isPlainObject(effectivePrevVars)
+          ? buildDeepMergePatchWithUnset(effectivePrevVars, targetVars, unsetSentinel)
+          : targetVars;
+
+        extPatch.tavern_helper = {
+          ...deepClone(resolvedThState.topExtras),
+          scripts: deepClone(resolvedThState.rawTree),
+          variables: variablesPatch,
+        };
+      }
+
+      // Guard 2 (§2.1 item 2): Clean legacy top-level TavernHelper keys via UNSET_VALUE
+      if (resolvedThState.hasLegacyScriptsKey) {
+        extPatch.TavernHelper_scripts = unsetSentinel;
+      }
+      if (resolvedThState.hasLegacyVariablesKey) {
+        extPatch.TavernHelper_characterScriptVariables = unsetSentinel;
+      }
+    }
+
     if (Object.keys(extPatch).length > 0) {
       dataPatch.extensions = extPatch;
     }
@@ -1014,8 +1363,10 @@ export function applyOpsToFresh(
     nextWorldbook,
     cardChanged: touchedCardFields.size > 0,
     worldbookChanged: worldbookOpIds.length > 0,
+    tavernHelperChanged,
     cardOpIds,
     worldbookOpIds,
+    preUnsetPayload,
     characterMergePayload,
   };
 }
@@ -1737,3 +2088,72 @@ export function buildIncrementalRegexUpdateOp(
     expectedBefore,
   };
 }
+
+export interface CardScriptFormState {
+  name: string;
+  enabled: boolean;
+  info: string;
+  content: string;
+}
+
+export function createCardScriptFormState(
+  script?: NormalizedCardScript | null,
+): CardScriptFormState {
+  if (!script) {
+    return {
+      name: '新卡内脚本',
+      enabled: true,
+      info: '',
+      content: '',
+    };
+  }
+  return {
+    name: script.name ?? '',
+    enabled: script.enabled !== false,
+    info: script.info ?? '',
+    content: script.content ?? '',
+  };
+}
+
+/**
+ * Produces a strictly dirty-field-only `card_script_update` operation by comparing
+ * `currentForm` against `initialForm`. Untouched metadata (`button`, `data`, `export_with`,
+ * folder `icon`/`color`) and unmodified fields stay 100% lossless on disk.
+ */
+export function buildIncrementalCardScriptUpdateOp(
+  original: NormalizedCardScript,
+  initialForm: CardScriptFormState,
+  currentForm: CardScriptFormState,
+): Extract<PatchOperation, { kind: 'card_script_update' }> | null {
+  const patch: CardScriptPatchFields = {};
+  const expectedBefore: CardScriptPatchFields = {};
+
+  if (currentForm.name !== initialForm.name) {
+    patch.name = currentForm.name.trim() || '未命名脚本';
+    expectedBefore.name = original.name;
+  }
+  if (currentForm.enabled !== initialForm.enabled) {
+    patch.enabled = currentForm.enabled;
+    expectedBefore.enabled = original.enabled;
+  }
+  if (currentForm.info !== initialForm.info) {
+    patch.info = currentForm.info;
+    expectedBefore.info = original.info ?? '';
+  }
+  if (currentForm.content !== initialForm.content) {
+    patch.content = currentForm.content;
+    expectedBefore.content = original.content;
+  }
+
+  if (Object.keys(patch).length === 0) {
+    return null;
+  }
+
+  return {
+    kind: 'card_script_update',
+    id: original.id,
+    patch,
+    expectedBefore,
+  };
+}
+

@@ -508,21 +508,57 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
 
   const snapshots = parseSnapshotBackupBundle(parsed.snapshots, errors);
 
+  let seededBuiltinPackIds: string[] | undefined;
+  if (Array.isArray(rawConfig.seededBuiltinPackIds)) {
+    seededBuiltinPackIds = Array.from(
+      new Set(
+        rawConfig.seededBuiltinPackIds.filter(
+          (id): id is string => typeof id === 'string' && id.trim().length > 0,
+        ),
+      ),
+    );
+  }
+
+  let mvuCdnPreference: WorkbenchConfigDocument['mvuCdnPreference'];
+  if (isRecord(rawConfig.mvuCdnPreference) && typeof rawConfig.mvuCdnPreference.cdnHost === 'string') {
+    const cdnHost = rawConfig.mvuCdnPreference.cdnHost.trim();
+    if (cdnHost) {
+      mvuCdnPreference = {
+        cdnHost,
+        ...(typeof rawConfig.mvuCdnPreference.customPrefix === 'string' &&
+        rawConfig.mvuCdnPreference.customPrefix.trim()
+          ? { customPrefix: rawConfig.mvuCdnPreference.customPrefix.trim() }
+          : {}),
+        ...(typeof rawConfig.mvuCdnPreference.allowSandboxCdn === 'boolean'
+          ? { allowSandboxCdn: rawConfig.mvuCdnPreference.allowSandboxCdn }
+          : {}),
+      };
+    }
+  }
+
   if (errors.length > 0) {
     return { ok: false, errors };
   }
 
+  const parsedConfig: WorkbenchConfigDocument = {
+    schemaVersion: 1,
+    storageMode,
+    presetSourceMode,
+    selectedNamedPreset,
+    presetProfiles,
+    promptPacks: validatedPacks,
+    scratchpad,
+  };
+  if (seededBuiltinPackIds !== undefined) {
+    parsedConfig.seededBuiltinPackIds = seededBuiltinPackIds;
+  }
+  if (mvuCdnPreference !== undefined) {
+    parsedConfig.mvuCdnPreference = mvuCdnPreference;
+  }
+
   return {
     ok: true,
-    config: {
-      schemaVersion: 1,
-      storageMode,
-      presetSourceMode,
-      selectedNamedPreset,
-      presetProfiles,
-      promptPacks: validatedPacks,
-      scratchpad,
-    },
+    config: parsedConfig,
     threads,
     snapshots,
   };

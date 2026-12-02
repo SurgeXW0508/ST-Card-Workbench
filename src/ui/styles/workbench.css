@@ -1172,6 +1172,264 @@
   padding: 0 2px;
 }
 
+/* ==================== Phase 3: MVU Studio, Zod Tree, Scripts & Sandbox Preview ==================== */
+
+.st-cw-code-textarea {
+  font-family: var(--st-cw-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  tab-size: 2;
+}
+
+.st-cw-pack-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--st-cw-border);
+  background: var(--st-cw-surface);
+  color: var(--st-cw-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.st-cw-pack-chip:hover {
+  border-color: var(--st-cw-accent);
+  color: var(--st-cw-text);
+}
+
+.st-cw-pack-chip--on {
+  background: var(--st-cw-accent-soft);
+  border-color: var(--st-cw-accent);
+  color: var(--st-cw-text);
+}
+
+/* Recursive Zod Schema Tree */
+.st-cw-zod-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.st-cw-zod-node {
+  border: 1px solid var(--st-cw-border);
+  border-radius: var(--st-cw-radius-sm);
+  background: var(--st-cw-surface-soft);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.st-cw-zod-node--nested {
+  border-left: 3px solid var(--st-cw-accent);
+}
+
+.st-cw-zod-node--raw {
+  border-left: 3px solid var(--st-cw-warn);
+  background: rgba(251, 191, 36, 0.05);
+}
+
+.st-cw-zod-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.st-cw-zod-node-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 6px;
+  align-items: end;
+}
+
+.st-cw-zod-children {
+  margin-left: 12px;
+  padding-left: 10px;
+  border-left: 1px dashed var(--st-cw-border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.st-cw-zod-key-input {
+  font-family: var(--st-cw-mono);
+  font-size: 12.5px;
+  min-width: 110px;
+  max-width: 190px;
+}
+
+/* Cross-Asset Path Auditor & Preview Diagnostics */
+.st-cw-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.st-cw-audit-item {
+  border: 1px solid var(--st-cw-border);
+  border-radius: var(--st-cw-radius-sm);
+  padding: 7px 10px;
+  background: var(--st-cw-surface-soft);
+  font-size: 12.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.st-cw-audit-item--error {
+  border-left: 3px solid var(--st-cw-danger);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+.st-cw-audit-item--warn {
+  border-left: 3px solid var(--st-cw-warn);
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.st-cw-audit-item--info {
+  border-left: 3px solid var(--st-cw-accent);
+  background: rgba(109, 139, 255, 0.08);
+}
+
+.st-cw-ejs-helper {
+  border: 1px dashed var(--st-cw-border-strong);
+  border-radius: var(--st-cw-radius-sm);
+  padding: 8px 10px;
+  background: var(--st-cw-surface-soft);
+}
+
+.st-cw-ejs-helper > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--st-cw-text-secondary);
+}
+
+.st-cw-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+/* Sandbox Preview Pane */
+.st-cw-viewport-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.st-cw-viewport-px {
+  width: 78px;
+  padding: 4px 6px;
+  font-family: var(--st-cw-mono);
+  font-size: 12px;
+}
+
+.st-cw-viewport-stage {
+  position: relative;
+  width: 100%;
+  min-height: 260px;
+  background: repeating-conic-gradient(rgba(255, 255, 255, 0.03) 0% 25%, transparent 0% 50%) 50% / 18px 18px;
+  border: 1px solid var(--st-cw-border);
+  border-radius: var(--st-cw-radius-md);
+  padding: 10px;
+  overflow: auto;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+}
+
+.st-cw-viewport-scaler {
+  position: relative;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.st-cw-viewport-frame {
+  transform-origin: top left;
+  border: 1px solid var(--st-cw-border-strong);
+  border-radius: var(--st-cw-radius-sm);
+  background: #141923;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+}
+
+.st-cw-sandbox-iframe {
+  display: block;
+  width: 100%;
+  border: none;
+  background: transparent;
+}
+
+.st-cw-mock-panel {
+  border: 1px solid var(--st-cw-border);
+  border-radius: var(--st-cw-radius-md);
+  background: var(--st-cw-surface);
+  padding: 8px 10px;
+}
+
+.st-cw-mock-panel > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.st-cw-mock-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  max-height: 300px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.st-cw-mock-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--st-cw-radius-sm);
+  background: var(--st-cw-surface-soft);
+  border: 1px solid var(--st-cw-border);
+}
+
+.st-cw-mock-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.st-cw-mock-nested {
+  margin-left: 10px;
+  padding-left: 8px;
+  border-left: 2px solid var(--st-cw-border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.st-cw-range {
+  width: 100%;
+  accent-color: var(--st-cw-accent);
+  cursor: pointer;
+}
+
 /* Mobile & Tablet Viewport (< 1024px): 100dvh Single-Column Tabbed Layout */
 @media (max-width: 1023px) {
   .st-cw-overlay--full,
@@ -1225,7 +1483,8 @@
     padding: 6px 10px;
   }
 
-  .st-cw-capsule {
+  .st-cw-capsule,
+  .st-cw-pack-chip {
     min-height: 40px;
     padding: 6px 12px;
   }
@@ -1244,8 +1503,14 @@
     font-size: 16px;
   }
 
-  .st-cw-form-grid {
+  .st-cw-form-grid,
+  .st-cw-zod-node-controls {
     grid-template-columns: 1fr;
+  }
+
+  .st-cw-zod-children {
+    margin-left: 6px;
+    padding-left: 6px;
   }
 
   .st-cw-picker-item {

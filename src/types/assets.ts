@@ -123,6 +123,33 @@ export interface RegexScriptData {
   [key: string]: unknown;
 }
 
+export interface RawTavernHelperScriptNode {
+  type?: 'script';
+  id?: string;
+  name?: string;
+  enabled?: boolean;
+  content?: string;
+  info?: string;
+  button?: unknown;
+  data?: unknown;
+  export_with?: unknown;
+  [key: string]: unknown;
+}
+
+export interface RawTavernHelperFolderNode {
+  type: 'folder';
+  id?: string;
+  name?: string;
+  icon?: string;
+  color?: string;
+  scripts: RawTavernHelperScriptTreeNode[];
+  [key: string]: unknown;
+}
+
+export type RawTavernHelperScriptTreeNode =
+  | RawTavernHelperScriptNode
+  | RawTavernHelperFolderNode;
+
 export interface NormalizedCardScript {
   id: string;
   name: string;
@@ -130,6 +157,9 @@ export interface NormalizedCardScript {
   content: string;
   info?: string;
   folderPath: string[];
+  /** True when script exceeds large-file or minified heuristic threshold (default read-only locked) */
+  isProtectedLarge?: boolean;
+  protectedReason?: string;
 }
 
 export interface NormalizedCardScriptsInfo {
@@ -164,6 +194,24 @@ export type EditableCardField =
 export type TextEditSpec =
   | { mode: 'full'; value: string }
   | { mode: 'anchor'; find: string; replace: string };
+
+export interface CardScriptAddInput {
+  id?: string;
+  name: string;
+  enabled?: boolean;
+  content: string;
+  info?: string;
+  button?: unknown;
+  data?: unknown;
+  [key: string]: unknown;
+}
+
+export interface CardScriptPatchFields {
+  name?: string;
+  enabled?: boolean;
+  info?: string;
+  content?: string;
+}
 
 export type PatchOperation =
   | {
@@ -241,6 +289,37 @@ export type PatchOperation =
         scriptName?: string;
         findRegex?: string;
       };
+    }
+  | {
+      kind: 'card_script_add';
+      script: CardScriptAddInput;
+      insertIndex?: number;
+    }
+  | {
+      kind: 'card_script_update';
+      id: string;
+      patch: CardScriptPatchFields;
+      contentEdit?: TextEditSpec;
+      expectedBefore: CardScriptPatchFields;
+    }
+  | {
+      kind: 'card_script_delete';
+      id: string;
+      expectedBefore: {
+        name?: string;
+        content?: string;
+      };
+    }
+  | {
+      kind: 'card_script_reorder';
+      orderedIds: string[];
+      expectedBeforeIds: string[];
+    }
+  | {
+      kind: 'card_variables_patch';
+      set: Record<string, unknown>;
+      unsetKeys: string[];
+      expectedBefore: Record<string, unknown>;
     };
 
 export type StagingDiffStatus = 'pending' | 'applied' | 'conflict';

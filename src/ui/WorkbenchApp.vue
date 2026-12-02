@@ -13,12 +13,15 @@ import PresetLensPane from './components/PresetLensPane.vue';
 import PromptPacksPane from './components/PromptPacksPane.vue';
 import ScratchpadPane from './components/ScratchpadPane.vue';
 
-// Lazy-loaded heavy Phase 2 panes (pay at point of use, deterministic [name].chunk.js)
+// Lazy-loaded heavy Phase 2 & Phase 3 panes (pay at point of use, deterministic [name].chunk.js)
 const AssetsWorkspacePane = defineAsyncComponent(
   () => import('./components/AssetsWorkspacePane.vue'),
 );
 const StagingDiffPane = defineAsyncComponent(
   () => import('./components/StagingDiffPane.vue'),
+);
+const SandboxPreviewPane = defineAsyncComponent(
+  () => import('./components/SandboxPreviewPane.vue'),
 );
 
 const props = defineProps<{
@@ -128,9 +131,10 @@ const isDualPane = computed(
   () => !isMobileViewport.value && props.store.layoutMode.value === 'full',
 );
 
-// Lazy activation + v-show keep-alive for Assets/Diff tabs (§2.7 draft preservation)
+// Lazy activation + v-show keep-alive for Assets/Diff/Preview tabs (§2.7 draft preservation)
 const hasOpenedAssetsPane = ref(false);
 const hasOpenedDiffPane = ref(false);
+const hasOpenedPreviewPane = ref(false);
 
 watch(
   () => [isDualPane.value, activeRightTab.value, activeSingleTab.value] as const,
@@ -140,6 +144,9 @@ watch(
     }
     if ((dual && rightTab === 'diff') || (!dual && singleTab === 'diff')) {
       hasOpenedDiffPane.value = true;
+    }
+    if ((dual && rightTab === 'preview') || (!dual && singleTab === 'preview')) {
+      hasOpenedPreviewPane.value = true;
     }
   },
   { immediate: true },
@@ -192,6 +199,14 @@ function handleInsertToChat(text: string): void {
   setTimeout(() => {
     chatPaneRef.value?.focusComposer();
   }, 0);
+}
+
+function handleSendToChat(text: string): void {
+  if (!text.trim()) return;
+  if (!isDualPane.value) {
+    activeSingleTab.value = 'chat';
+  }
+  void props.store.sendUserMessage(text);
 }
 
 const saveStatusLabel = computed(() => {
@@ -372,6 +387,20 @@ const boundCardLabel = computed(() => {
           </div>
         </div>
 
+        <!-- Active Host Character tavern_helper Reload Warning (§2.1 item 3) -->
+        <div v-if="store.activeCharScriptReloadNotice.value" style="padding: 8px 12px 0;">
+          <div class="st-cw-banner st-cw-banner--warn">
+            <span>⚠️ {{ store.activeCharScriptReloadNotice.value }}</span>
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+              @click="store.dismissActiveCharScriptReloadNotice()"
+            >
+              我知道了
+            </button>
+          </div>
+        </div>
+
         <!-- Desktop Full Dual-Pane IDE (>= 1024px, layoutMode === 'full') -->
         <main v-if="isDualPane" class="st-cw-body st-cw-body--dual">
           <div class="st-cw-pane st-cw-pane--left">
@@ -414,6 +443,14 @@ const boundCardLabel = computed(() => {
               <button
                 type="button"
                 class="st-cw-tab"
+                :class="{ 'st-cw-tab--active': activeRightTab === 'preview' }"
+                @click="activeRightTab = 'preview'"
+              >
+                👁️ 预览
+              </button>
+              <button
+                type="button"
+                class="st-cw-tab"
                 :class="{ 'st-cw-tab--active': activeRightTab === 'config' }"
                 @click="activeRightTab = 'config'"
               >
@@ -429,6 +466,10 @@ const boundCardLabel = computed(() => {
                 :store="store"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
+                @open-diff="openTab('diff')"
+                @open-preview="openTab('preview')"
+                @insert-to-chat="handleInsertToChat"
+                @send-to-chat="handleSendToChat"
               />
               <StagingDiffPane
                 v-if="hasOpenedDiffPane"
@@ -437,6 +478,17 @@ const boundCardLabel = computed(() => {
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
                 @open-snapshots="openAssetsSubTab('snapshots')"
+                @open-preview="openTab('preview')"
+              />
+              <SandboxPreviewPane
+                v-if="hasOpenedPreviewPane"
+                v-show="activeRightTab === 'preview'"
+                :store="store"
+                @open-card-picker="handleOpenCardPicker"
+                @open-diff="openTab('diff')"
+                @open-mvu="openAssetsSubTab('mvu')"
+                @insert-to-chat="handleInsertToChat"
+                @send-to-chat="handleSendToChat"
               />
               <div v-if="activeRightTab === 'config'" class="st-cw-panel">
                 <nav class="st-cw-subtabs" aria-label="配置子面板">
@@ -516,6 +568,14 @@ const boundCardLabel = computed(() => {
             <button
               type="button"
               class="st-cw-tab"
+              :class="{ 'st-cw-tab--active': activeSingleTab === 'preview' }"
+              @click="activeSingleTab = 'preview'"
+            >
+              👁️ 预览
+            </button>
+            <button
+              type="button"
+              class="st-cw-tab"
               :class="{ 'st-cw-tab--active': activeSingleTab === 'config' }"
               @click="activeSingleTab = 'config'"
             >
@@ -543,6 +603,10 @@ const boundCardLabel = computed(() => {
                 :store="store"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
+                @open-diff="openTab('diff')"
+                @open-preview="openTab('preview')"
+                @insert-to-chat="handleInsertToChat"
+                @send-to-chat="handleSendToChat"
               />
               <StagingDiffPane
                 v-if="hasOpenedDiffPane"
@@ -551,6 +615,17 @@ const boundCardLabel = computed(() => {
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
                 @open-snapshots="openAssetsSubTab('snapshots')"
+                @open-preview="openTab('preview')"
+              />
+              <SandboxPreviewPane
+                v-if="hasOpenedPreviewPane"
+                v-show="activeSingleTab === 'preview'"
+                :store="store"
+                @open-card-picker="handleOpenCardPicker"
+                @open-diff="openTab('diff')"
+                @open-mvu="openAssetsSubTab('mvu')"
+                @insert-to-chat="handleInsertToChat"
+                @send-to-chat="handleSendToChat"
               />
               <div v-if="activeSingleTab === 'config'" class="st-cw-panel">
                 <nav class="st-cw-subtabs" aria-label="配置子面板">

@@ -797,6 +797,22 @@ export class HostAssetBridge {
   }
 
   /**
+   * Read-only inspection of whether TavernHelper has enabled card-scoped scripts for `avatar`
+   * (§2.1 item 3). NEVER mutates `extensionSettings.tavern_helper` (Pinia store owns writes).
+   */
+  public getCardScriptsEnabledStatus(avatar: string): 'enabled' | 'disabled' | 'unknown' {
+    if (!avatar) return 'unknown';
+    const characters = this.getContext()?.extensionSettings?.tavern_helper?.script?.enabled?.characters;
+    if (Array.isArray(characters)) {
+      return characters.includes(avatar) ? 'enabled' : 'disabled';
+    }
+    if (characters && typeof characters === 'object') {
+      return (characters as Record<string, unknown>)[avatar] === true ? 'enabled' : 'disabled';
+    }
+    return 'unknown';
+  }
+
+  /**
    * Subscribes to SillyTavern host asset events while the workbench is mounted.
    * Filters self-triggered edits/worldbook updates and removes all listeners on `dispose()`.
    */

@@ -8,6 +8,8 @@ import type {
   CardSnapshotDocument,
   CardSnapshotIndex,
   CharacterListItem,
+  MvuCdnPreference,
+  NormalizedCardScript,
   PresetLensProfile,
   PresetSnapshot,
   PresetSourceMode,
@@ -26,7 +28,13 @@ import type {
   WorkbenchLayoutMode,
   WorkbenchMessage,
 } from '@/types';
-import { createBuiltinPromptPacks, getBuiltinPromptPackById } from '@/domain/builtinPacks';
+import {
+  ALL_BUILTIN_PACK_IDS,
+  createBuiltinPromptPacks,
+  getBuiltinPromptPackById,
+  isBuiltinPackId,
+  reconcileBuiltinPackSeeding,
+} from '@/domain/builtinPacks';
 import {
   buildResidentCardCatalog,
   getBuiltInProtocolGuide,
@@ -35,17 +43,26 @@ import {
   getCardTextField,
 } from '@/domain/cardCatalogBuilder';
 import {
+  extractEditableTavernHelperState,
+  getTopLevelScriptIds,
+  normalizeCardScriptsReadOnly,
+} from '@/domain/cardScriptsNormalizer';
+import {
+  buildIncrementalCardScriptUpdateOp,
   buildIncrementalRegexUpdateOp,
   buildIncrementalWorldbookUpdateOp,
+  createCardScriptFormState,
   createRegexScriptFormState,
   createWorldbookEntryFormState,
   deepClone,
   evaluateSingleOpAgainstFresh,
   findWorldbookEntryKey,
+  type CardScriptFormState,
   type RegexScriptFormState,
   type WorldbookEntryFormState,
 } from '@/domain/diffEngine';
 import { generateSafeId } from '@/domain/fingerprint';
+import { DEFAULT_MVU_CDN_HOST } from '@/domain/mvuScaffold';
 import {
   exportPromptPackLibraryJson,
   exportSinglePromptPackJson,
@@ -120,6 +137,13 @@ export interface CreateCardAndBindParams {
   worldbookName?: string;
 }
 
+export interface MvuSchemaEditorDraft {
+  ownerScriptId: string | null;
+  initialCode: string;
+  draftCode: string;
+  baselineScript: NormalizedCardScript | null;
+}
+
 export interface AssetEditorDraftState {
   ownerKey: string | null;
   wbOwnerName: string;
@@ -148,6 +172,11 @@ export interface AssetEditorDraftState {
   rxInitialForm: RegexScriptFormState;
   rxDraftForm: RegexScriptFormState;
   rxBaselineEntry: RegexScriptData | null;
+  editingScriptId: string | 'new' | null;
+  scriptInitialForm: CardScriptFormState;
+  scriptDraftForm: CardScriptFormState;
+  scriptBaselineEntry: NormalizedCardScript | null;
+  mvuSchemaDraft: MvuSchemaEditorDraft;
 }
 
 function createEmptyAssetEditorDraft(): AssetEditorDraftState {
@@ -179,6 +208,16 @@ function createEmptyAssetEditorDraft(): AssetEditorDraftState {
     rxInitialForm: createRegexScriptFormState(),
     rxDraftForm: createRegexScriptFormState(),
     rxBaselineEntry: null,
+    editingScriptId: null,
+    scriptInitialForm: createCardScriptFormState(),
+    scriptDraftForm: createCardScriptFormState(),
+    scriptBaselineEntry: null,
+    mvuSchemaDraft: {
+      ownerScriptId: null,
+      initialCode: '',
+      draftCode: '',
+      baselineScript: null,
+    },
   };
 }
 
@@ -204,6 +243,11 @@ function createDefaultConfig(mode: StorageMode): WorkbenchConfigDocument {
     presetProfiles: {},
     promptPacks: createBuiltinPromptPacks(),
     scratchpad: [],
+    seededBuiltinPackIds: [...ALL_BUILTIN_PACK_IDS],
+    mvuCdnPreference: {
+      cdnHost: DEFAULT_MVU_CDN_HOST,
+      allowSandboxCdn: false,
+    },
   };
 }
 
@@ -285,6 +329,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   const activeHostCharacter = ref<{ avatar: string; name: string } | null>(null);
   const pendingQuickFill = ref<QuickFillRequest | null>(null);
   const assetEditorDraft = reactive<AssetEditorDraftState>(createEmptyAssetEditorDraft());
+  // --- Phase 3 Card Scripts & MVU Session State ---
+  const activeCharScriptReloadNotice = ref<string | null>(null);
+  const unlockedProtectedScriptKeys = reactive(new Set<string>());
 
   let disposed = false;
   let disposePromise: Promise<void> | null = null;
@@ -293,6 +340,58 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   let assetLoadSeq = 0;
   let writeTxWriting = false;
   const activeWriteSettlements = new Set<Promise<unknown>>();
+
+  function makeScriptUnlockKey(avatar: string, scriptId: string): string {
+    return `${avatar}::${scriptId}`;
+  }
+
+  function isCardScriptUnlocked(avatar: string, scriptId: string): boolean {
+    if (!avatar || !scriptId) return false;
+    return unlockedProtectedScriptKeys.has(makeScriptUnlockKey(avatar, scriptId));
+  }
+
+  function toggleCardScriptUnlock(avatar: string, scriptId: string): boolean {
+    if (!avatar || !scriptId) return false;
+    const key = makeScriptUnlockKey(avatar, scriptId);
+    let nextUnlocked: boolean;
+    if (unlockedProtectedScriptKeys.has(key)) {
+      unlockedProtectedScriptKeys.delete(key);
+      nextUnlocked = false;
+    } else {
+      unlockedProtectedScriptKeys.add(key);
+      nextUnlocked = true;
+    }
+    if (boundAsset.value && boundAsset.value.avatar === avatar) {
+      void recheckStagingDiffAgainstAsset(boundAsset.value);
+    }
+    return nextUnlocked;
+  }
+
+  function getUnlockedScriptIdSetForAvatar(avatar: string | undefined): Set<string> {
+    const out = new Set<string>();
+    if (!avatar) return out;
+    const prefix = `${avatar}::`;
+    for (const key of unlockedProtectedScriptKeys) {
+      if (key.startsWith(prefix)) {
+        out.add(key.slice(prefix.length));
+      }
+    }
+    return out;
+  }
+
+  function dismissActiveCharScriptReloadNotice(): void {
+    activeCharScriptReloadNotice.value = null;
+  }
+
+  function maybeNotifyActiveCharTavernHelperChanged(avatar: string, source: 'write' | 'rollback'): void {
+    if (!hostAssetBridge.isActiveHostCharacter(avatar)) return;
+    const msg =
+      source === 'rollback'
+        ? '回滚修改了酒馆当前正打开角色的卡内脚本（tavern_helper）。在导出卡片、打开酒馆助手脚本面板或实机运行新脚本前，请先切换一次角色或刷新页面，防止酒馆助手内存旧副本回写覆盖。'
+        : '本次写入修改了酒馆当前正打开角色的卡内脚本（tavern_helper）。在导出卡片、打开酒馆助手脚本面板或实机运行新脚本前，请先切换一次角色或刷新页面，防止酒馆助手内存旧副本回写覆盖。';
+    activeCharScriptReloadNotice.value = msg;
+    notifyHost('warning', msg);
+  }
 
   function syncWritingAssetFlag(): void {
     isWritingAsset.value = writeTxWriting || activeWriteSettlements.size > 0;
@@ -392,6 +491,16 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     boundAsset.value ? hostAssetBridge.isCardRegexAuthorized(boundAsset.value.avatar) : true,
   );
 
+  const boundCardScriptsEnabledStatus = computed<'enabled' | 'disabled' | 'unknown'>(() =>
+    boundAsset.value ? hostAssetBridge.getCardScriptsEnabledStatus(boundAsset.value.avatar) : 'unknown',
+  );
+
+  const mvuCdnPreference = computed<MvuCdnPreference>(() => ({
+    cdnHost: config.mvuCdnPreference?.cdnHost || DEFAULT_MVU_CDN_HOST,
+    customPrefix: config.mvuCdnPreference?.customPrefix || '',
+    allowSandboxCdn: Boolean(config.mvuCdnPreference?.allowSandboxCdn),
+  }));
+
   /**
    * P1-2: Blocks sending/regenerating on a card-bound thread whenever its bound asset is still
    * loading, failed to load, missing on disk, or mismatched with the thread's bound avatar.
@@ -438,6 +547,11 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     assetEditorDraft.rxInitialForm = empty.rxInitialForm;
     assetEditorDraft.rxDraftForm = empty.rxDraftForm;
     assetEditorDraft.rxBaselineEntry = null;
+    assetEditorDraft.editingScriptId = null;
+    assetEditorDraft.scriptInitialForm = empty.scriptInitialForm;
+    assetEditorDraft.scriptDraftForm = empty.scriptDraftForm;
+    assetEditorDraft.scriptBaselineEntry = null;
+    assetEditorDraft.mvuSchemaDraft = empty.mvuSchemaDraft;
   }
 
   function extractCardDraftFields(asset: BoundAssetState): AssetEditorDraftState['cardBaseline'] {
@@ -503,14 +617,36 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     );
   }
 
+  function isScriptDraftDirty(): boolean {
+    if (!boundAsset.value || assetEditorDraft.editingScriptId === null) return false;
+    if (assetEditorDraft.editingScriptId === 'new') return true;
+    if (!assetEditorDraft.scriptBaselineEntry) return false;
+    return (
+      buildIncrementalCardScriptUpdateOp(
+        assetEditorDraft.scriptBaselineEntry,
+        assetEditorDraft.scriptInitialForm,
+        assetEditorDraft.scriptDraftForm,
+      ) !== null
+    );
+  }
+
+  function isMvuSchemaDraftDirty(): boolean {
+    if (!boundAsset.value || !assetEditorDraft.mvuSchemaDraft.ownerScriptId) return false;
+    return assetEditorDraft.mvuSchemaDraft.draftCode !== assetEditorDraft.mvuSchemaDraft.initialCode;
+  }
+
   function recomputeHasUnsavedAssetDrafts(): void {
     hasUnsavedAssetDrafts.value =
-      isCardDraftDirty() || isWorldbookDraftDirty() || isRegexDraftDirty();
+      isCardDraftDirty() ||
+      isWorldbookDraftDirty() ||
+      isRegexDraftDirty() ||
+      isScriptDraftDirty() ||
+      isMvuSchemaDraftDirty();
   }
 
   /**
    * Resets ONLY the Card sub-editor (`cardDraft` / `cardBaseline`) back to the current
-   * bound asset baseline without touching any in-progress Worldbook or Regex sub-editor draft.
+   * bound asset baseline without touching any in-progress Worldbook, Regex, Script, or MVU draft.
    */
   function resetCardSubEditorDraft(): void {
     const asset = boundAsset.value;
@@ -556,6 +692,16 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       assetEditorDraft.wbBaselineEntry = null;
       assetEditorDraft.editingRegexId = null;
       assetEditorDraft.rxBaselineEntry = null;
+      assetEditorDraft.editingScriptId = null;
+      assetEditorDraft.scriptBaselineEntry = null;
+      assetEditorDraft.scriptInitialForm = createCardScriptFormState();
+      assetEditorDraft.scriptDraftForm = createCardScriptFormState();
+      assetEditorDraft.mvuSchemaDraft = {
+        ownerScriptId: null,
+        initialCode: '',
+        draftCode: '',
+        baselineScript: null,
+      };
       if (force) {
         hasUnsavedAssetDrafts.value = false;
       } else {
@@ -642,6 +788,43 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       }
     }
 
+    // Card Script sub-editor (§2.1 item 4): freeze dirty scriptBaselineEntry across sibling saves & external refreshes;
+    // refresh or close ONLY when clean!
+    const freshScripts = normalizeCardScriptsReadOnly(asset.card).scripts;
+    if (typeof assetEditorDraft.editingScriptId === 'string' && assetEditorDraft.editingScriptId !== 'new') {
+      if (!isScriptDraftDirty()) {
+        const freshSc = freshScripts.find((s) => s.id === assetEditorDraft.editingScriptId);
+        if (freshSc) {
+          const nextForm = createCardScriptFormState(freshSc);
+          assetEditorDraft.scriptBaselineEntry = deepClone(freshSc);
+          assetEditorDraft.scriptInitialForm = deepClone(nextForm);
+          assetEditorDraft.scriptDraftForm = nextForm;
+        } else {
+          assetEditorDraft.editingScriptId = null;
+          assetEditorDraft.scriptBaselineEntry = null;
+        }
+      }
+    }
+
+    // MVU Schema Studio sub-editor (§2.1 item 4): freeze dirty schema draft & baseline across sibling saves/refreshes!
+    if (assetEditorDraft.mvuSchemaDraft.ownerScriptId && !isMvuSchemaDraftDirty()) {
+      const freshSchemaSc = freshScripts.find(
+        (s) => s.id === assetEditorDraft.mvuSchemaDraft.ownerScriptId,
+      );
+      if (freshSchemaSc) {
+        assetEditorDraft.mvuSchemaDraft.baselineScript = deepClone(freshSchemaSc);
+        assetEditorDraft.mvuSchemaDraft.initialCode = freshSchemaSc.content;
+        assetEditorDraft.mvuSchemaDraft.draftCode = freshSchemaSc.content;
+      } else {
+        assetEditorDraft.mvuSchemaDraft = {
+          ownerScriptId: null,
+          initialCode: '',
+          draftCode: '',
+          baselineScript: null,
+        };
+      }
+    }
+
     recomputeHasUnsavedAssetDrafts();
   }
 
@@ -656,6 +839,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     assetLoading.value = false;
     assetError.value = null;
     lastWriteOutcome.value = null;
+    activeCharScriptReloadNotice.value = null;
     hasUnsavedAssetDrafts.value = false;
     resetAssetEditorDraft();
   }
@@ -711,7 +895,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function snapshotConfig(): WorkbenchConfigDocument {
-    return {
+    const snap: WorkbenchConfigDocument = {
       schemaVersion: 1,
       storageMode: storageMode.value,
       presetSourceMode: config.presetSourceMode,
@@ -732,6 +916,17 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       })),
       scratchpad: config.scratchpad.map((item) => ({ ...item })),
     };
+    if (Array.isArray(config.seededBuiltinPackIds)) {
+      snap.seededBuiltinPackIds = [...config.seededBuiltinPackIds];
+    }
+    if (config.mvuCdnPreference) {
+      snap.mvuCdnPreference = {
+        cdnHost: config.mvuCdnPreference.cdnHost || DEFAULT_MVU_CDN_HOST,
+        ...(config.mvuCdnPreference.customPrefix ? { customPrefix: config.mvuCdnPreference.customPrefix } : {}),
+        allowSandboxCdn: Boolean(config.mvuCdnPreference.allowSandboxCdn),
+      };
+    }
+    return snap;
   }
 
   function snapshotThreadsIndex(): ThreadsIndexDocument {
@@ -789,6 +984,29 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     return persistenceQueue.enqueue(CONFIG_FILE_NAME, snapshotConfig(), { immediate });
   }
 
+  function updateMvuCdnPreference(patch: Partial<MvuCdnPreference>): void {
+    if (!canMutate()) return;
+    const prev = config.mvuCdnPreference ?? {
+      cdnHost: DEFAULT_MVU_CDN_HOST,
+      allowSandboxCdn: false,
+    };
+    config.mvuCdnPreference = {
+      cdnHost:
+        typeof patch.cdnHost === 'string' && patch.cdnHost.trim()
+          ? patch.cdnHost.trim()
+          : prev.cdnHost || DEFAULT_MVU_CDN_HOST,
+      customPrefix:
+        typeof patch.customPrefix === 'string'
+          ? patch.customPrefix.trim() || undefined
+          : prev.customPrefix,
+      allowSandboxCdn:
+        typeof patch.allowSandboxCdn === 'boolean'
+          ? patch.allowSandboxCdn
+          : Boolean(prev.allowSandboxCdn),
+    };
+    void enqueueConfigSave();
+  }
+
   function enqueueActiveThreadSave(immediate = false): Promise<void> {
     if (!canMutate() || threadReadError.value !== null) return Promise.resolve();
     syncActiveThreadSummaryInMemory();
@@ -842,7 +1060,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     config.presetProfiles = loaded.presetProfiles && typeof loaded.presetProfiles === 'object'
       ? { ...loaded.presetProfiles }
       : {};
-    config.promptPacks = Array.isArray(loaded.promptPacks) && loaded.promptPacks.length > 0
+
+    const loadedPacks = Array.isArray(loaded.promptPacks) && loaded.promptPacks.length > 0
       ? loaded.promptPacks.map((pack) => ({
           ...pack,
           quickPrompts: Array.isArray(pack.quickPrompts)
@@ -850,9 +1069,28 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
             : [],
         }))
       : createBuiltinPromptPacks();
+
+    // Phase 3 §2.4 item 1: One-time safe built-in pack seeding without resurrecting user-deleted packs
+    const seeded = reconcileBuiltinPackSeeding(loadedPacks, loaded.seededBuiltinPackIds);
+    config.promptPacks = seeded.packs;
+    config.seededBuiltinPackIds = seeded.seededBuiltinPackIds;
+
     config.scratchpad = Array.isArray(loaded.scratchpad)
       ? loaded.scratchpad.map((item) => ({ ...item }))
       : [];
+
+    config.mvuCdnPreference = loaded.mvuCdnPreference
+      ? {
+          cdnHost: loaded.mvuCdnPreference.cdnHost || DEFAULT_MVU_CDN_HOST,
+          ...(loaded.mvuCdnPreference.customPrefix
+            ? { customPrefix: loaded.mvuCdnPreference.customPrefix }
+            : {}),
+          allowSandboxCdn: Boolean(loaded.mvuCdnPreference.allowSandboxCdn),
+        }
+      : {
+          cdnHost: DEFAULT_MVU_CDN_HOST,
+          allowSandboxCdn: false,
+        };
   }
 
   // --- Data Maid Pointer Self-Healing (§2.5 item 4) ---
@@ -899,6 +1137,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         asset.worldbook,
         asset.primaryWorldbookName,
         asset.avatar,
+        getUnlockedScriptIdSetForAvatar(asset.avatar),
       );
       if (conflict) {
         if (item.status !== 'conflict' || item.conflictReason !== conflict.reason) {
@@ -1497,6 +1736,15 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const idx = config.promptPacks.findIndex((p) => p.id === packId);
     if (idx < 0) return;
     config.promptPacks.splice(idx, 1);
+    if (isBuiltinPackId(packId)) {
+      const ledger = Array.isArray(config.seededBuiltinPackIds)
+        ? [...config.seededBuiltinPackIds]
+        : [...ALL_BUILTIN_PACK_IDS];
+      if (!ledger.includes(packId)) {
+        ledger.push(packId);
+      }
+      config.seededBuiltinPackIds = ledger;
+    }
     void enqueueConfigSave();
   }
 
@@ -1880,6 +2128,30 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     void enqueueActiveThreadSave();
   }
 
+  function stageDiffItems(items: readonly StagingDiffItem[]): number {
+    if (!canMutate() || blockIfGenerating('推入待审提案')) return 0;
+    if (!items.length) return 0;
+    const list = ensureStagingDiffArray();
+    const avatar = boundAsset.value?.avatar ?? activeThread.value.boundCard?.avatar;
+    const now = Date.now();
+    for (const raw of items) {
+      const cloned = deepClone(raw);
+      cloned.id = cloned.id || generateSafeId('diff');
+      cloned.targetAvatar = cloned.targetAvatar || avatar;
+      cloned.status = cloned.status ?? 'pending';
+      cloned.selected = cloned.selected ?? true;
+      cloned.createdAt = cloned.createdAt || now;
+      cloned.updatedAt = now;
+      list.push(cloned);
+    }
+    if (boundAsset.value) {
+      void recheckStagingDiffAgainstAsset(boundAsset.value);
+    }
+    activeThread.value.updatedAt = now;
+    void enqueueActiveThreadSave();
+    return items.length;
+  }
+
   function rebaselineDiffItem(diffId: string): void {
     if (!canMutate() || !boundAsset.value || blockIfGenerating('重新核对待审提案基线')) return;
     const asset = boundAsset.value;
@@ -1933,6 +2205,34 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         if (rx) {
           op.expectedBefore = { scriptName: rx.scriptName, findRegex: rx.findRegex };
         }
+      } else if (op.kind === 'card_script_update') {
+        const sc = normalizeCardScriptsReadOnly(asset.card).scripts.find((s) => s.id === op.id);
+        if (sc) {
+          const nextExpected: typeof op.expectedBefore = {};
+          if (op.expectedBefore.name !== undefined) nextExpected.name = sc.name;
+          if (op.expectedBefore.enabled !== undefined) nextExpected.enabled = sc.enabled;
+          if (op.expectedBefore.info !== undefined) nextExpected.info = sc.info ?? '';
+          if (op.expectedBefore.content !== undefined) nextExpected.content = sc.content;
+          op.expectedBefore = nextExpected;
+        }
+      } else if (op.kind === 'card_script_delete') {
+        const sc = normalizeCardScriptsReadOnly(asset.card).scripts.find((s) => s.id === op.id);
+        if (sc) {
+          const nextExpected: typeof op.expectedBefore = {};
+          if (op.expectedBefore.name !== undefined) nextExpected.name = sc.name;
+          if (op.expectedBefore.content !== undefined) nextExpected.content = sc.content;
+          op.expectedBefore = nextExpected;
+        }
+      } else if (op.kind === 'card_script_reorder') {
+        const editable = extractEditableTavernHelperState(asset.card);
+        op.expectedBeforeIds = getTopLevelScriptIds(editable.rawTree);
+      } else if (op.kind === 'card_variables_patch') {
+        const editable = extractEditableTavernHelperState(asset.card);
+        const nextExpected: Record<string, unknown> = {};
+        for (const k of Object.keys(op.expectedBefore)) {
+          nextExpected[k] = deepClone(editable.variables[k]);
+        }
+        op.expectedBefore = nextExpected;
       }
       item.status = 'pending';
       item.conflictReason = undefined;
@@ -1996,6 +2296,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         forceOverwriteConflictIds: options.forceOverwriteConflictIds
           ? new Set(options.forceOverwriteConflictIds)
           : undefined,
+        unlockedScriptIds: getUnlockedScriptIdSetForAvatar(originAvatar),
         skipSnapshotOnFailure: options.skipSnapshotOnFailure,
         snapshotLabel: `应用 ${selectedItems.length} 项 Diff 提案前`,
       });
@@ -2036,6 +2337,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
             !hostAssetBridge.isCardRegexAuthorized(originAvatar)
           ) {
             pendingRegexAuthAvatar.value = originAvatar;
+          }
+          if (outcome.tavernHelperChanged) {
+            maybeNotifyActiveCharTavernHelperChanged(originAvatar, 'write');
           }
         }
       } else if (outcome.status === 'conflict') {
@@ -2131,6 +2435,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         forceOverwriteConflictIds: options.forceOverwriteConflictIds
           ? new Set(options.forceOverwriteConflictIds)
           : undefined,
+        unlockedScriptIds: getUnlockedScriptIdSetForAvatar(originAvatar),
         skipSnapshotOnFailure: options.skipSnapshotOnFailure,
         snapshotLabel: options.snapshotLabel ?? '手动编辑保存前',
       });
@@ -2157,6 +2462,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
             !hostAssetBridge.isCardRegexAuthorized(originAvatar)
           ) {
             pendingRegexAuthAvatar.value = originAvatar;
+          }
+          if (outcome.tavernHelperChanged) {
+            maybeNotifyActiveCharTavernHelperChanged(originAvatar, 'write');
           }
         }
       } else if (outcome.status === 'conflict') {
@@ -2372,11 +2680,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
           boundAsset.value = outcome.freshAsset;
           syncAssetEditorDraftWithBoundAsset(true);
           await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
-          if (outcome.tavernHelperChanged && hostAssetBridge.isActiveHostCharacter(originAvatar)) {
-            notifyHost(
-              'warning',
-              '回滚改变了卡内酒馆助手脚本（tavern_helper），请重新进入该角色后脚本才会按新内容运行。',
-            );
+          if (outcome.tavernHelperChanged) {
+            maybeNotifyActiveCharTavernHelperChanged(originAvatar, 'rollback');
           }
         }
       } else if (outcome.status === 'partial_failure') {
@@ -2591,6 +2896,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       boundAsset: lockedAsset,
       authoringMode: lockedMode,
       turnRootUserMessageId,
+      getUnlockedScriptIds: () => getUnlockedScriptIdSetForAvatar(lockedAsset.avatar),
       buildHopPrompts: (historyBeforePlaceholder, activeReadChainRootId) =>
         assembleOrderedPrompts({
           presetSnapshot: lockedPresetSnap,
@@ -3176,6 +3482,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       generationRunner.clearListeners();
       persistenceQueue.close();
       storage.dispose?.();
+      unlockedProtectedScriptKeys.clear();
+      activeCharScriptReloadNotice.value = null;
     })();
 
     return disposePromise;
@@ -3220,6 +3528,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     pendingQuickFill,
     assetEditorDraft,
 
+    // Phase 3 Card Scripts & MVU state
+    activeCharScriptReloadNotice,
+
     // Computed
     resolvedPresetName,
     classifiedPreset,
@@ -3235,6 +3546,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     activeProtocolGuide,
     boundCardHasRegex,
     boundCardRegexAuthorized,
+    boundCardScriptsEnabledStatus,
+    mvuCdnPreference,
     boundAssetBlockReason,
     assembledPreview,
 
@@ -3295,6 +3608,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     toggleDiffItemSelected,
     setAllDiffItemsSelected,
     updateDiffItem,
+    stageDiffItems,
     rebaselineDiffItem,
     removeDiffItem,
     clearStagingDiff,
@@ -3310,12 +3624,19 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     authorizeCardRegex,
     dismissPendingRegexAuth,
     setHasUnsavedAssetDrafts,
+    recomputeHasUnsavedAssetDrafts,
     syncAssetEditorDraftWithBoundAsset,
     resetCardSubEditorDraft,
     resetAssetEditorDraft,
     clearLastWriteOutcome,
     requestQuickFill,
     consumeQuickFill,
+
+    // Phase 3 Card Scripts & MVU Actions
+    isCardScriptUnlocked,
+    toggleCardScriptUnlock,
+    dismissActiveCharScriptReloadNotice,
+    updateMvuCdnPreference,
   };
 }
 

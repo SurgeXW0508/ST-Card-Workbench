@@ -1,6 +1,7 @@
 import type {
   AuthoringMode,
   BoundAssetState,
+  CardScriptPatchFields,
   EditableCardField,
   PatchOperation,
   RawWorldbookEntry,
@@ -14,7 +15,11 @@ import {
   getCardTextField,
   getSortedWorldbookEntries,
 } from './cardCatalogBuilder';
-import { normalizeCardScriptsReadOnly } from './cardScriptsNormalizer';
+import {
+  extractEditableTavernHelperState,
+  getTopLevelScriptIds,
+  normalizeCardScriptsReadOnly,
+} from './cardScriptsNormalizer';
 import {
   applyTextEdit,
   deepClone,
@@ -274,24 +279,44 @@ function parseTextEdit(raw: unknown): { ok: true; edit: TextEditSpec } | { ok: f
   return { ok: false, error: `不支持的 edit.mode: "${String(raw.mode)}"` };
 }
 
+const ALLOWED_CARD_SCRIPT_OP_KINDS = new Set<string>([
+  'card_script_add',
+  'card_script_update',
+  'card_script_delete',
+  'card_script_reorder',
+]);
+
 function checkForbiddenScope(rawOp: Record<string, unknown>): string | null {
   const scope = typeof rawOp.scope === 'string' ? rawOp.scope.toLowerCase() : '';
   if (scope && scope !== 'card' && scope !== 'primary' && scope !== 'character') {
     return `安全拦截：禁止修改非单卡范围（scope="${rawOp.scope}"）`;
   }
+  if (isRecord(rawOp.script) && typeof rawOp.script.scope === 'string') {
+    const nestedScope = rawOp.script.scope.toLowerCase();
+    if (nestedScope && nestedScope !== 'card' && nestedScope !== 'character') {
+      return `安全拦截：禁止修改全局/预设脚本（scope="${rawOp.script.scope}"）`;
+    }
+  }
   if (typeof rawOp.worldbook === 'string' || typeof rawOp.worldbookName === 'string') {
-    return '安全拦截：Phase 2 仅允许修改唯一主绑定世界书，禁止指定附加或其他世界书';
+    return '安全拦截：仅允许修改唯一主绑定世界书，禁止指定附加或其他世界书';
   }
   const kind = typeof rawOp.kind === 'string' ? rawOp.kind.toLowerCase() : '';
   if (
-    kind.includes('script') && kind !== 'regex_add' && kind !== 'regex_update' && kind !== 'regex_delete' ||
-    kind.includes('tavern_helper') ||
-    kind.includes('variable') ||
     kind.includes('global') ||
     kind.includes('preset') ||
-    kind.includes('additional_worldbook')
+    kind.includes('additional_worldbook') ||
+    kind.includes('tavern_helper')
   ) {
-    return `安全拦截：禁止提议修改「${String(rawOp.kind)}」（卡内脚本与全局作用域为只读/禁止范围）`;
+    return `安全拦截：禁止提议修改「${String(rawOp.kind)}」（严禁触碰全局/预设作用域或直接改写 tavern_helper 原始对象）`;
+  }
+  if (
+    kind.includes('script') &&
+    kind !== 'regex_add' &&
+    kind !== 'regex_update' &&
+    kind !== 'regex_delete' &&
+    !ALLOWED_CARD_SCRIPT_OP_KINDS.has(kind)
+  ) {
+    return `安全拦截：不支持或禁止的脚本操作「${String(rawOp.kind)}」`;
   }
   return null;
 }
@@ -415,11 +440,17 @@ function sanitizeRegexPatch(
   return { patch };
 }
 
+export interface ParseProtocolOptions {
+  /** Session-scoped set of manually unlocked protected large script IDs */
+  unlockedScriptIds?: ReadonlySet<string>;
+}
+
 function validateAndBuildDiffItem(
   rawOp: unknown,
   idx: number,
   asset: BoundAssetState,
   sourceMessageId?: string,
+  options?: ParseProtocolOptions,
 ): { item?: StagingDiffItem; error?: string } {
   if (!isRecord(rawOp) || typeof rawOp.kind !== 'string') {
     return { error: `ops[${idx}] 缺少有效的 kind 字段` };
@@ -805,6 +836,174 @@ function validateAndBuildDiffItem(
       };
     }
 
+    case 'card_script_add': {
+      const scriptSource = isRecord(rawOp.script) ? rawOp.script : rawOp;
+      const name = typeof scriptSource.name === 'string' ? scriptSource.name.trim() : '';
+      const content = typeof scriptSource.content === 'string' ? scriptSource.content : null;
+      if (!name) {
+        return { error: `ops[${idx}] card_script_add 缺少非空脚本名称 name` };
+      }
+      if (content === null) {
+        return { error: `ops[${idx}] card_script_add 缺少字符串正文 content` };
+      }
+      const enabled = typeof scriptSource.enabled === 'boolean' ? scriptSource.enabled : true;
+      const info = typeof scriptSource.info === 'string' ? scriptSource.info : undefined;
+      const insertIndex =
+        typeof rawOp.insertIndex === 'number' && Number.isInteger(rawOp.insertIndex) && rawOp.insertIndex >= 0
+          ? rawOp.insertIndex
+          : undefined;
+      return {
+        item: makeItem(
+          {
+            kind: 'card_script_add',
+            script: {
+              name,
+              enabled,
+              content,
+              ...(info !== undefined ? { info } : {}),
+            },
+            insertIndex,
+          },
+          `新增卡内脚本「${name}」`,
+        ),
+      };
+    }
+
+    case 'card_script_update': {
+      const id = rawOp.id;
+      if (typeof id !== 'string' || !id.trim()) {
+        return { error: `ops[${idx}] card_script_update 必须按唯一 id 定位` };
+      }
+      const scriptsInfo = normalizeCardScriptsReadOnly(asset.card);
+      const existing = scriptsInfo.scripts.find((s) => s.id === id);
+      if (!existing) {
+        return { error: `ops[${idx}] 卡内脚本 id="${id}" 不存在` };
+      }
+      if (existing.isProtectedLarge && !options?.unlockedScriptIds?.has(id)) {
+        return {
+          error: `ops[${idx}] 安全拦截：脚本「${existing.name}」(id="${id}") 为受保护大脚本（${existing.protectedReason ?? '超出阈值'}），已默认只读锁定；请先在「资产 → 卡内脚本」中手动解锁后再重试`,
+        };
+      }
+
+      const patch: CardScriptPatchFields = {};
+      let contentEditRaw: unknown = rawOp.contentEdit ?? rawOp.edit;
+
+      if (isRecord(rawOp.patch)) {
+        if (typeof rawOp.patch.name === 'string' && rawOp.patch.name.trim()) {
+          patch.name = rawOp.patch.name.trim();
+        }
+        if (typeof rawOp.patch.enabled === 'boolean') {
+          patch.enabled = rawOp.patch.enabled;
+        }
+        if (typeof rawOp.patch.info === 'string') {
+          patch.info = rawOp.patch.info;
+        }
+        if (typeof rawOp.patch.content === 'string') {
+          patch.content = rawOp.patch.content;
+        } else if (isRecord(rawOp.patch.content) && contentEditRaw === undefined) {
+          contentEditRaw = rawOp.patch.content;
+        }
+      } else {
+        if (typeof rawOp.name === 'string' && rawOp.name.trim()) {
+          patch.name = rawOp.name.trim();
+        }
+        if (typeof rawOp.enabled === 'boolean') {
+          patch.enabled = rawOp.enabled;
+        }
+        if (typeof rawOp.info === 'string') {
+          patch.info = rawOp.info;
+        }
+        if (typeof rawOp.content === 'string' && contentEditRaw === undefined) {
+          patch.content = rawOp.content;
+        }
+      }
+
+      let contentEdit: TextEditSpec | undefined;
+      if (contentEditRaw !== undefined) {
+        const parsedEdit = parseTextEdit(contentEditRaw);
+        if (!parsedEdit.ok) {
+          return { error: `ops[${idx}] card_script_update contentEdit: ${parsedEdit.error}` };
+        }
+        const preview = applyTextEdit(existing.content, parsedEdit.edit);
+        if (!preview.ok) {
+          return { error: `ops[${idx}] 卡内脚本「${existing.name}」正文${preview.error}` };
+        }
+        contentEdit = parsedEdit.edit;
+        delete patch.content;
+      }
+
+      if (Object.keys(patch).length === 0 && !contentEdit) {
+        return { error: `ops[${idx}] card_script_update 未包含任何有效修改字段` };
+      }
+
+      const expectedBefore: CardScriptPatchFields = {};
+      if (patch.name !== undefined) expectedBefore.name = existing.name;
+      if (patch.enabled !== undefined) expectedBefore.enabled = existing.enabled;
+      if (patch.info !== undefined) expectedBefore.info = existing.info ?? '';
+      if (patch.content !== undefined || contentEdit) expectedBefore.content = existing.content;
+
+      return {
+        item: makeItem(
+          {
+            kind: 'card_script_update',
+            id,
+            patch,
+            contentEdit,
+            expectedBefore,
+          },
+          `修改卡内脚本「${existing.name}」`,
+        ),
+      };
+    }
+
+    case 'card_script_delete': {
+      const id = rawOp.id;
+      if (typeof id !== 'string' || !id.trim()) {
+        return { error: `ops[${idx}] card_script_delete 必须按唯一 id 定位` };
+      }
+      const scriptsInfo = normalizeCardScriptsReadOnly(asset.card);
+      const existing = scriptsInfo.scripts.find((s) => s.id === id);
+      if (!existing) {
+        return { error: `ops[${idx}] 待删除卡内脚本 id="${id}" 不存在` };
+      }
+      if (existing.isProtectedLarge && !options?.unlockedScriptIds?.has(id)) {
+        return {
+          error: `ops[${idx}] 安全拦截：脚本「${existing.name}」(id="${id}") 为受保护大脚本，默认禁止删除；请先在当前会话手动解锁`,
+        };
+      }
+      return {
+        item: makeItem(
+          {
+            kind: 'card_script_delete',
+            id,
+            expectedBefore: {
+              name: existing.name,
+              content: existing.content,
+            },
+          },
+          `删除卡内脚本「${existing.name}」`,
+        ),
+      };
+    }
+
+    case 'card_script_reorder': {
+      if (!Array.isArray(rawOp.orderedIds) || rawOp.orderedIds.some((v) => typeof v !== 'string')) {
+        return { error: `ops[${idx}] card_script_reorder 需要字符串数组 orderedIds` };
+      }
+      const editable = extractEditableTavernHelperState(asset.card);
+      const beforeIds = getTopLevelScriptIds(editable.rawTree);
+      return {
+        item: makeItem(
+          {
+            kind: 'card_script_reorder',
+            orderedIds: [...rawOp.orderedIds],
+            expectedBeforeIds: beforeIds,
+          },
+          '调整卡内脚本排序',
+        ),
+      };
+    }
+
     default:
       return { error: `ops[${idx}] 不支持的操作类型 kind="${rawOp.kind}"` };
   }
@@ -819,6 +1018,7 @@ export function parseAssistantProtocolContent(
   mode: AuthoringMode,
   asset: BoundAssetState,
   sourceMessageId?: string,
+  options?: ParseProtocolOptions,
 ): ParsedProtocolOutput {
   const readExtracted = extractBlocks(assistantContent, 'cw_read');
   const patchExtracted = extractBlocks(assistantContent, 'cw_patch');
@@ -893,7 +1093,7 @@ export function parseAssistantProtocolContent(
         }
 
         rawOps.forEach((rawOp, idx) => {
-          const validated = validateAndBuildDiffItem(rawOp, idx, asset, sourceMessageId);
+          const validated = validateAndBuildDiffItem(rawOp, idx, asset, sourceMessageId, options);
           if (validated.error) {
             patchErrors.push(validated.error);
           } else if (validated.item) {
@@ -1067,16 +1267,19 @@ export function executeReadRequests(
       const all = req.ids.includes('*');
       const idSet = new Set(req.ids);
       const matched = all ? info.scripts : info.scripts.filter((s) => idSet.has(s.id));
-      const lines = [`### card_scripts [只读] (匹配 ${matched.length} / ${info.scripts.length} 条)`];
+      const lines = [`### card_scripts (匹配 ${matched.length} / ${info.scripts.length} 条)`];
       for (const sc of matched) {
         const folder = sc.folderPath.length > 0 ? `${sc.folderPath.join('/')}/` : '';
-        lines.push(`--- id="${sc.id}" | ${folder}${sc.name} | ${sc.enabled ? '启用' : '禁用'} ---\n${sc.content}`);
+        const lockNote = sc.isProtectedLarge ? ' | 🔒受保护大脚本' : '';
+        lines.push(
+          `--- id="${sc.id}" | ${folder}${sc.name} | ${sc.enabled ? '启用' : '禁用'}${lockNote} ---\n${sc.content}`,
+        );
       }
       if (info.variables) {
-        lines.push(`--- 初始变量(只读) ---\n${JSON.stringify(info.variables, null, 2)}`);
+        lines.push(`--- 卡级初始变量 (variables) ---\n${JSON.stringify(info.variables, null, 2)}`);
       }
       sections.push(lines.join('\n\n'));
-      summaryParts.push(`卡内脚本只读(${matched.length}条)`);
+      summaryParts.push(`卡内脚本(${matched.length}条)`);
     }
   }
 

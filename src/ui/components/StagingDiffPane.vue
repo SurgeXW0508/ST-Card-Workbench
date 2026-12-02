@@ -8,6 +8,7 @@ import {
   getCardScopedRegexes,
   getCardTextField,
 } from '@/domain/cardCatalogBuilder';
+import { normalizeCardScriptsReadOnly } from '@/domain/cardScriptsNormalizer';
 import {
   applyTextEdit,
   computeParagraphDiff,
@@ -31,6 +32,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'open-card-picker'): void;
   (e: 'open-snapshots'): void;
+  (e: 'open-preview'): void;
 }>();
 
 function runGuarded(action: () => void | Promise<void>): void {
@@ -48,6 +50,7 @@ const editKeysDraft = ref('');
 const editRegexNameDraft = ref('');
 const editRegexFindDraft = ref('');
 const editRegexReplaceDraft = ref('');
+const editScriptNameDraft = ref('');
 const editError = ref<string | null>(null);
 
 const showSaveCopyPrompt = ref(false);
@@ -60,7 +63,7 @@ const selectedPendingCount = computed(
   () => items.value.filter((i) => i.selected && i.status !== 'applied').length,
 );
 
-function getCategory(op: PatchOperation): 'card' | 'worldbook' | 'regex' {
+function getCategory(op: PatchOperation): 'card' | 'worldbook' | 'regex' | 'scripts' {
   if (
     op.kind === 'worldbook_add' ||
     op.kind === 'worldbook_update' ||
@@ -75,6 +78,15 @@ function getCategory(op: PatchOperation): 'card' | 'worldbook' | 'regex' {
   ) {
     return 'regex';
   }
+  if (
+    op.kind === 'card_script_add' ||
+    op.kind === 'card_script_update' ||
+    op.kind === 'card_script_delete' ||
+    op.kind === 'card_script_reorder' ||
+    op.kind === 'card_variables_patch'
+  ) {
+    return 'scripts';
+  }
   return 'card';
 }
 
@@ -82,16 +94,19 @@ const groupedItems = computed(() => {
   const card: StagingDiffItem[] = [];
   const worldbook: StagingDiffItem[] = [];
   const regex: StagingDiffItem[] = [];
+  const scripts: StagingDiffItem[] = [];
   for (const item of items.value) {
     const cat = getCategory(item.op);
     if (cat === 'card') card.push(item);
     else if (cat === 'worldbook') worldbook.push(item);
-    else regex.push(item);
+    else if (cat === 'regex') regex.push(item);
+    else scripts.push(item);
   }
   return [
     { key: 'card', title: '角色卡与开场白', list: card },
     { key: 'worldbook', title: '主世界书条目', list: worldbook },
     { key: 'regex', title: '卡级局部正则', list: regex },
+    { key: 'scripts', title: '卡级脚本与变量', list: scripts },
   ].filter((g) => g.list.length > 0);
 });
 
@@ -164,6 +179,33 @@ function getTextDiffPreview(item: StagingDiffItem): {
     return { before, after: '', lines: computeParagraphDiff(before, '') };
   }
 
+  if (op.kind === 'card_script_add') {
+    const content = op.script.content ?? '';
+    return { before: '', after: content, lines: computeParagraphDiff('', content) };
+  }
+
+  if (op.kind === 'card_script_update') {
+    const hasContentChange = op.contentEdit !== undefined || typeof op.patch.content === 'string';
+    if (!hasContentChange) return null;
+    let before = typeof op.expectedBefore.content === 'string' ? op.expectedBefore.content : '';
+    if (!before && asset) {
+      const sc = normalizeCardScriptsReadOnly(asset.card).scripts.find((s) => s.id === op.id);
+      if (sc) before = sc.content;
+    }
+    if (op.contentEdit) {
+      const applied = applyTextEdit(before, op.contentEdit);
+      if (!applied.ok) return { before, after: before, lines: [], error: applied.error };
+      return { before, after: applied.value, lines: computeParagraphDiff(before, applied.value) };
+    }
+    const after = typeof op.patch.content === 'string' ? op.patch.content : before;
+    return { before, after, lines: computeParagraphDiff(before, after) };
+  }
+
+  if (op.kind === 'card_script_delete') {
+    const before = op.expectedBefore.content ?? '';
+    return { before, after: '', lines: computeParagraphDiff(before, '') };
+  }
+
   return null;
 }
 
@@ -172,6 +214,7 @@ function formatMetaValue(field: string, value: unknown): string {
   if (value === null) return '默认(null)';
   if (field === 'constant') return value ? '蓝灯常驻' : '绿灯关键词';
   if (field === 'disable' || field === 'disabled') return value ? '禁用' : '启用';
+  if (field === 'enabled') return value ? '启用' : '禁用';
   if (field === 'position' && typeof value === 'number') {
     return WORLDBOOK_POSITION_LABELS[value] ?? String(value);
   }
@@ -182,6 +225,13 @@ function formatMetaValue(field: string, value: unknown): string {
     return WORLDBOOK_ROLE_LABELS[value] ?? String(value);
   }
   if (Array.isArray(value)) return value.join(', ') || '（空）';
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
   return String(value);
 }
 
@@ -228,6 +278,60 @@ function getMetadataChanges(item: StagingDiffItem): Array<{ field: string; befor
         after: '（删除）',
       });
     }
+  } else if (op.kind === 'card_script_add') {
+    rows.push({ field: 'name', before: '（新增）', after: op.script.name });
+    rows.push({
+      field: 'enabled',
+      before: '（新增）',
+      after: formatMetaValue('enabled', op.script.enabled ?? true),
+    });
+    if (op.script.info) {
+      rows.push({ field: 'info', before: '（新增）', after: op.script.info });
+    }
+  } else if (op.kind === 'card_script_update') {
+    for (const [k, v] of Object.entries(op.patch)) {
+      if (k === 'content') continue;
+      const beforeVal =
+        k === 'name'
+          ? op.expectedBefore.name
+          : k === 'enabled'
+            ? op.expectedBefore.enabled
+            : k === 'info'
+              ? op.expectedBefore.info
+              : undefined;
+      rows.push({
+        field: k,
+        before: formatMetaValue(k, beforeVal),
+        after: formatMetaValue(k, v),
+      });
+    }
+  } else if (op.kind === 'card_script_delete') {
+    rows.push({
+      field: 'script',
+      before: op.expectedBefore.name ?? op.id,
+      after: '（删除）',
+    });
+  } else if (op.kind === 'card_script_reorder') {
+    rows.push({
+      field: 'order',
+      before: op.expectedBeforeIds.join(' → '),
+      after: op.orderedIds.join(' → '),
+    });
+  } else if (op.kind === 'card_variables_patch') {
+    for (const [k, v] of Object.entries(op.set ?? {})) {
+      rows.push({
+        field: `var:${k}`,
+        before: formatMetaValue(k, op.expectedBefore[k]),
+        after: formatMetaValue(k, v),
+      });
+    }
+    for (const k of op.unsetKeys ?? []) {
+      rows.push({
+        field: `var:${k}`,
+        before: formatMetaValue(k, op.expectedBefore[k]),
+        after: '（UNSET 删除）',
+      });
+    }
   }
 
   return rows;
@@ -237,7 +341,10 @@ function canInlineTweak(op: PatchOperation): boolean {
   return (
     op.kind !== 'greeting_delete' &&
     op.kind !== 'worldbook_delete' &&
-    op.kind !== 'regex_delete'
+    op.kind !== 'regex_delete' &&
+    op.kind !== 'card_script_delete' &&
+    op.kind !== 'card_script_reorder' &&
+    op.kind !== 'card_variables_patch'
   );
 }
 
@@ -247,6 +354,7 @@ let initialEditText = '';
 let initialEditRegexName = '';
 let initialEditRegexFind = '';
 let initialEditRegexReplace = '';
+let initialEditScriptName = '';
 
 function startTweak(item: StagingDiffItem): void {
   if (props.store.isGenerating.value) return;
@@ -299,6 +407,20 @@ function startTweak(item: StagingDiffItem): void {
       typeof op.patch.replaceString === 'string'
         ? op.patch.replaceString
         : (currentRx?.replaceString ?? '');
+  } else if (op.kind === 'card_script_add') {
+    editScriptNameDraft.value = op.script.name;
+    editTextDraft.value = op.script.content;
+  } else if (op.kind === 'card_script_update') {
+    const asset = props.store.boundAsset.value;
+    const currentSc = asset
+      ? normalizeCardScriptsReadOnly(asset.card).scripts.find((s) => s.id === op.id)
+      : undefined;
+    editScriptNameDraft.value =
+      typeof op.patch.name === 'string'
+        ? op.patch.name
+        : op.expectedBefore.name ?? currentSc?.name ?? '';
+    const preview = getTextDiffPreview(item);
+    editTextDraft.value = preview ? preview.after : (currentSc?.content ?? '');
   }
 
   initialEditComment = editCommentDraft.value;
@@ -307,6 +429,7 @@ function startTweak(item: StagingDiffItem): void {
   initialEditRegexName = editRegexNameDraft.value;
   initialEditRegexFind = editRegexFindDraft.value;
   initialEditRegexReplace = editRegexReplaceDraft.value;
+  initialEditScriptName = editScriptNameDraft.value;
 }
 
 function saveTweak(item: StagingDiffItem): void {
@@ -361,6 +484,17 @@ function saveTweak(item: StagingDiffItem): void {
       }
       if (editRegexReplaceDraft.value !== initialEditRegexReplace) {
         op.patch.replaceString = editRegexReplaceDraft.value;
+      }
+    } else if (op.kind === 'card_script_add') {
+      op.script.name = editScriptNameDraft.value.trim() || op.script.name;
+      op.script.content = editTextDraft.value;
+    } else if (op.kind === 'card_script_update') {
+      if (editScriptNameDraft.value !== initialEditScriptName) {
+        op.patch.name = editScriptNameDraft.value.trim();
+      }
+      if (editTextDraft.value !== initialEditText) {
+        op.contentEdit = { mode: 'full', value: editTextDraft.value };
+        delete op.patch.content;
       }
     }
     return clone;
@@ -475,6 +609,16 @@ function getKindLabel(op: PatchOperation): string {
       return '修改正则';
     case 'regex_delete':
       return '删除正则';
+    case 'card_script_add':
+      return '新增卡内脚本';
+    case 'card_script_update':
+      return '修改卡内脚本';
+    case 'card_script_delete':
+      return '删除卡内脚本';
+    case 'card_script_reorder':
+      return '排序卡内脚本';
+    case 'card_variables_patch':
+      return '卡级初始变量';
   }
 }
 </script>
@@ -516,6 +660,15 @@ function getKindLabel(op: PatchOperation): string {
         </div>
 
         <div class="st-cw-toolbar-row">
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :disabled="!store.boundAsset.value"
+            title="在隔离沙盒中叠加当前已勾选提案即时预览，无需先落盘"
+            @click="emit('open-preview')"
+          >
+            👁️ 叠加待审提案预览
+          </button>
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
@@ -777,6 +930,13 @@ function getKindLabel(op: PatchOperation): string {
                 <input v-model="editRegexFindDraft" class="st-cw-input" type="text" />
                 <label>替换内容 (replaceString)</label>
                 <textarea v-model="editRegexReplaceDraft" class="st-cw-textarea" rows="3" />
+              </template>
+
+              <template v-else-if="item.op.kind === 'card_script_add' || item.op.kind === 'card_script_update'">
+                <label>脚本名称 (name)</label>
+                <input v-model="editScriptNameDraft" class="st-cw-input" type="text" />
+                <label>脚本正文 (content)</label>
+                <textarea v-model="editTextDraft" class="st-cw-textarea st-cw-code-textarea" rows="8" />
               </template>
 
               <template v-else>

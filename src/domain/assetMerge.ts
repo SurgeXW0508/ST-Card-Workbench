@@ -306,6 +306,34 @@ export function mergeWorkbenchData(
     scratchpad: mergedScratchpad,
   };
 
+  // Preserve union of seededBuiltinPackIds so deleted built-in packs never resurrect across merge/restore
+  const hasExistingSeeded = Array.isArray(existingConfig?.seededBuiltinPackIds);
+  const hasIncomingSeeded = Array.isArray(incoming.config.seededBuiltinPackIds);
+  if (hasExistingSeeded || hasIncomingSeeded) {
+    const unionSeeded = new Set<string>();
+    for (const id of existingConfig?.seededBuiltinPackIds ?? []) {
+      if (typeof id === 'string' && id.trim()) unionSeeded.add(id.trim());
+    }
+    for (const id of incoming.config.seededBuiltinPackIds ?? []) {
+      if (typeof id === 'string' && id.trim()) unionSeeded.add(id.trim());
+    }
+    mergedConfig.seededBuiltinPackIds = Array.from(unionSeeded);
+  }
+
+  // Carry MVU CDN preference (incoming takes precedence if defined, else existing)
+  const prefSource = incoming.config.mvuCdnPreference ?? existingConfig?.mvuCdnPreference;
+  if (prefSource && typeof prefSource.cdnHost === 'string' && prefSource.cdnHost.trim()) {
+    mergedConfig.mvuCdnPreference = {
+      cdnHost: prefSource.cdnHost.trim(),
+      ...(typeof prefSource.customPrefix === 'string' && prefSource.customPrefix.trim()
+        ? { customPrefix: prefSource.customPrefix.trim() }
+        : {}),
+      ...(typeof prefSource.allowSandboxCdn === 'boolean'
+        ? { allowSandboxCdn: prefSource.allowSandboxCdn }
+        : {}),
+    };
+  }
+
   const mergedIndex: ThreadsIndexDocument = {
     schemaVersion: 1,
     activeThreadId,

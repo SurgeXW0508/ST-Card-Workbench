@@ -6,6 +6,8 @@ import type {
   RegexScriptData,
 } from '@/types';
 import { normalizeCardScriptsReadOnly } from './cardScriptsNormalizer';
+import { parseCardInitVar } from './initVarParser';
+import { collectSchemaPathIndex, parseMvuZodScript } from './mvuZodParser';
 import { WORLDBOOK_POSITION_LABELS } from './worldbookDefaults';
 
 export interface CatalogBuildOptions {
@@ -19,6 +21,7 @@ export interface ResidentCatalogResult {
 }
 
 const DEFAULT_CATALOG_MAX_CHARS = 4800;
+const MVU_SUMMARY_MAX_CHARS = 800;
 
 export function getCardTextField(
   card: RawCharacterCard,
@@ -61,6 +64,60 @@ function previewHeadTail(text: string, head = 45, tail = 25): string {
   if (!compact) return '（空）';
   if (compact.length <= head + tail + 6) return compact;
   return `${compact.slice(0, head)} … ${compact.slice(-tail)}`;
+}
+
+function buildCompactMvuCatalogLines(
+  asset: BoundAssetState,
+  scripts: ReturnType<typeof normalizeCardScriptsReadOnly>['scripts'],
+  budgetChars: number,
+): string[] {
+  if (budgetChars < 120) return [];
+
+  const schemaScript = scripts.find(
+    (s) =>
+      /\bregisterMvuSchema\s*\(/.test(s.content) ||
+      /\b(?:export\s+)?const\s+Schema\s*=\s*z\./.test(s.content),
+  );
+  const parsedZod = schemaScript ? parseMvuZodScript(schemaScript.content) : null;
+  const initVar = parseCardInitVar(asset);
+
+  const tree = parsedZod?.ok ? parsedZod.root : initVar.inferredTree;
+  if (!tree) return [];
+
+  const modeLabel = parsedZod?.ok
+    ? `MVU_ZOD (脚本 id="${schemaScript!.id}")`
+    : initVar.format === 'legacy_json'
+      ? `旧版 [InitVar] (世界书 uid=${initVar.entryUid ?? '?'}, 可升级为 MVU_ZOD)`
+      : `现代 [InitVar] (世界书 uid=${initVar.entryUid ?? '?'})`;
+
+  const paths = collectSchemaPathIndex(tree);
+  const out: string[] = [`- MVU 变量体系摘要: ${modeLabel} | 共 ${paths.length} 个路径节点`];
+  let used = out[0].length;
+
+  const formattedItems: string[] = [];
+  let omitted = 0;
+  for (let i = 0; i < paths.length; i++) {
+    const p = paths[i];
+    const range =
+      typeof p.min === 'number' || typeof p.max === 'number'
+        ? `[${p.min ?? ''}..${p.max ?? ''}]`
+        : '';
+    const item = `stat_data.${p.path}(${p.kind}${range})`;
+    if (used + item.length + 36 > budgetChars) {
+      omitted = paths.length - i;
+      break;
+    }
+    formattedItems.push(item);
+    used += item.length + 2;
+  }
+
+  if (formattedItems.length > 0) {
+    out.push(
+      `  * 路径: ${formattedItems.join(', ')}${omitted > 0 ? ` (+${omitted} 项省略，可用 <cw_read> 查阅完整 Schema)` : ''}`,
+    );
+  }
+
+  return out;
 }
 
 /**
@@ -125,14 +182,23 @@ export function buildResidentCardCatalog(
     );
   }
 
-  // Card-scoped scripts summary (read-only)
+  // Card-scoped scripts summary
   const scriptsInfo = normalizeCardScriptsReadOnly(card);
-  lines.push(`- 卡级酒馆助手脚本(只读): 共 ${scriptsInfo.scripts.length} 条`);
+  lines.push(`- 卡级酒馆助手脚本(card_scripts): 共 ${scriptsInfo.scripts.length} 条`);
   for (const sc of scriptsInfo.scripts) {
     const folderPrefix = sc.folderPath.length > 0 ? `${sc.folderPath.join('/')}/` : '';
+    const lockTag = sc.isProtectedLarge ? ' | 🔒受保护大脚本' : '';
     lines.push(
-      `  * id="${sc.id}" | ${folderPrefix}${sc.name} | ${sc.enabled ? '启用' : '禁用'} | ${sc.content.length} 字`,
+      `  * id="${sc.id}" | ${folderPrefix}${sc.name} | ${sc.enabled ? '启用' : '禁用'} | ${sc.content.length} 字${lockTag}`,
     );
+  }
+
+  // Compact MVU variable path summary (bounded by both MVU sub-budget and overall maxChars)
+  const currentCharsBeforeMvu = lines.join('\n').length;
+  const mvuBudget = Math.min(MVU_SUMMARY_MAX_CHARS, Math.max(0, maxChars - currentCharsBeforeMvu - 180));
+  const mvuLines = buildCompactMvuCatalogLines(asset, scriptsInfo.scripts, mvuBudget);
+  if (mvuLines.length > 0) {
+    lines.push(...mvuLines);
   }
 
   // Append worldbook entry directory lines respecting character budget
@@ -202,11 +268,14 @@ const PATCH_PROTOCOL_GUIDE = [
   '  {"kind":"worldbook_update","uid":0,"fields":{"comment":"...","key":["..."]},"contentEdit":{"mode":"anchor","find":"唯一片段","replace":"替换片段"},"summary":"..."},',
   '  {"kind":"worldbook_delete","uid":0,"summary":"..."},',
   '  {"kind":"regex_add","script":{"scriptName":"名称","findRegex":"/pattern/g","replaceString":"...","placement":[2],"markdownOnly":true,"promptOnly":false},"summary":"..."},',
-  '  {"kind":"regex_update","id":"脚本id","patch":{"scriptName":"...","findRegex":"...","replaceString":"..."},"summary":"..."},',
-  '  {"kind":"regex_delete","id":"脚本id","summary":"..."}',
+  '  {"kind":"regex_update","id":"正则id","patch":{"scriptName":"...","findRegex":"...","replaceString":"..."},"summary":"..."},',
+  '  {"kind":"regex_delete","id":"正则id","summary":"..."},',
+  '  {"kind":"card_script_add","script":{"name":"脚本名称","enabled":true,"content":"...","info":"可选说明"},"summary":"..."},',
+  '  {"kind":"card_script_update","id":"脚本id","patch":{"name":"...","enabled":true},"contentEdit":{"mode":"anchor","find":"唯一片段","replace":"替换片段"},"summary":"..."},',
+  '  {"kind":"card_script_delete","id":"脚本id","summary":"..."}',
   ']}',
   '</cw_patch>',
-  '约束：长文本局部改动优先使用 mode="anchor" 并确保 find 在原文中唯一命中；严禁提议修改 tavern_helper 脚本、遗留高级字段（personality/scenario/mes_example/system_prompt/post_history_instructions/depth_prompt/tags）、附加世界书或全局/预设正则。',
+  '约束：长文本与长脚本局部改动优先使用 mode="anchor" 并确保 find 在原文中唯一命中；严禁提议修改未解锁的受保护大脚本、遗留高级字段（personality/scenario/mes_example/system_prompt/post_history_instructions/depth_prompt/tags）、附加世界书或全局/预设脚本与正则。',
 ].join('\n');
 
 export function getBuiltInProtocolGuide(mode: AuthoringMode): string {

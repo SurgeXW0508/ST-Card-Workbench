@@ -149,8 +149,15 @@ describe('Protocol Parser, History Compression & Bounded Read Continuation', () 
     expect(parsed.stagedItems).toHaveLength(0);
   });
 
-  it('rejects forbidden scopes (tavern_helper, legacy fields, additional worldbooks, global regexes), invalid regexes, anchor 0/multi-hit, and greeting index drift', () => {
+  it('rejects forbidden scopes (raw tavern_helper, global/preset scripts, locked large scripts, legacy fields, additional worldbooks, global regexes), invalid regexes, anchor 0/multi-hit, and greeting index drift', () => {
     const asset = makeBoundAsset();
+    const hugeContent = `// bundled runtime\n${'a'.repeat(26_000)}`;
+    (asset.card.data!.extensions!.tavern_helper as { scripts: Array<Record<string, unknown>> }).scripts.push({
+      id: 'sc_huge',
+      name: 'BundledLargeScript',
+      enabled: true,
+      content: hugeContent,
+    });
 
     const maliciousAndInvalid = [
       '<cw_patch>',
@@ -159,8 +166,10 @@ describe('Protocol Parser, History Compression & Bounded Read Continuation', () 
         ops: [
           // Forbidden legacy field
           { kind: 'card_field_update', field: 'system_prompt', edit: { mode: 'full', value: 'hack' } },
-          // Forbidden tavern_helper / script write
-          { kind: 'card_script_update', id: 'sc_1', content: 'evil()' },
+          // Forbidden global script scope
+          { kind: 'card_script_update', scope: 'global', id: 'sc_1', content: 'evil()' },
+          // Forbidden locked protected large script (> 25 KB)
+          { kind: 'card_script_update', id: 'sc_huge', contentEdit: { mode: 'full', value: 'overwrite()' } },
           // Forbidden additional worldbook
           { kind: 'worldbook_add', worldbookName: 'Extra_WB', fields: { content: 'x' } },
           // Forbidden global regex
@@ -186,13 +195,69 @@ describe('Protocol Parser, History Compression & Bounded Read Continuation', () 
     const parsed = parseAssistantProtocolContent(maliciousAndInvalid, 'patch', asset, 'msg_2');
     expect(parsed.stagedItems).toHaveLength(1);
     expect(parsed.stagedItems[0].op.kind).toBe('card_field_update');
-    expect(parsed.patchErrors.length).toBe(9);
+    expect(parsed.patchErrors.length).toBe(10);
     expect(parsed.patchErrors.some((e) => e.includes('system_prompt'))).toBe(true);
     expect(parsed.patchErrors.some((e) => e.includes('安全拦截'))).toBe(true);
+    expect(parsed.patchErrors.some((e) => e.includes('受保护大脚本'))).toBe(true);
     expect(parsed.patchErrors.some((e) => e.includes('未在原文中命中'))).toBe(true);
     expect(parsed.patchErrors.some((e) => e.includes('命中多处'))).toBe(true);
     expect(parsed.patchErrors.some((e) => e.includes('越界'))).toBe(true);
     expect(parsed.patchErrors.some((e) => e.includes('漂移'))).toBe(true);
+  });
+
+  it('supports Phase 3 card_script_add, unique-anchor card_script_update, card_script_delete, and session unlock for large scripts', () => {
+    const asset = makeBoundAsset();
+    const hugeContent = `// huge bundle\n${'x'.repeat(26_000)}`;
+    (asset.card.data!.extensions!.tavern_helper as { scripts: Array<Record<string, unknown>> }).scripts.push({
+      id: 'sc_huge',
+      name: 'HugeBundle',
+      enabled: true,
+      content: hugeContent,
+    });
+
+    const patchOutput = `<cw_patch>${JSON.stringify({
+      ops: [
+        {
+          kind: 'card_script_add',
+          script: { name: 'MVU Loader', enabled: true, content: 'console.log("loaded");' },
+        },
+        {
+          kind: 'card_script_update',
+          id: 'sc_1',
+          patch: { name: 'RenamedScript' },
+          contentEdit: { mode: 'anchor', find: 'return 42;', replace: 'return 99;' },
+        },
+        {
+          kind: 'card_script_update',
+          id: 'sc_huge',
+          contentEdit: { mode: 'full', value: 'console.log("unlocked edit");' },
+        },
+      ],
+    })}</cw_patch>`;
+
+    // Without unlock: sc_huge is rejected, normal script ops pass with targetAvatar stamped
+    const lockedParsed = parseAssistantProtocolContent(patchOutput, 'patch', asset, 'msg_p3_1');
+    expect(lockedParsed.stagedItems).toHaveLength(2);
+    expect(lockedParsed.stagedItems.every((i) => i.targetAvatar === 'Alice.png')).toBe(true);
+    expect(lockedParsed.patchErrors).toHaveLength(1);
+    expect(lockedParsed.patchErrors[0]).toContain('受保护大脚本');
+
+    // With session unlock: sc_huge update is accepted
+    const unlockedParsed = parseAssistantProtocolContent(patchOutput, 'patch', asset, 'msg_p3_2', {
+      unlockedScriptIds: new Set(['sc_huge']),
+    });
+    expect(unlockedParsed.patchErrors).toHaveLength(0);
+    expect(unlockedParsed.stagedItems).toHaveLength(3);
+
+    const applied = applyOpsToFresh('Alice.png', unlockedParsed.stagedItems, asset.card, asset.worldbook);
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    expect(applied.tavernHelperChanged).toBe(true);
+    const nextScripts = (applied.nextCard.data!.extensions!.tavern_helper as { scripts: Array<{ id: string; name: string; content: string }> }).scripts;
+    expect(nextScripts.find((s) => s.id === 'sc_1')?.name).toBe('RenamedScript');
+    expect(nextScripts.find((s) => s.id === 'sc_1')?.content).toBe('return 99;');
+    expect(nextScripts.find((s) => s.id === 'sc_huge')?.content).toBe('console.log("unlocked edit");');
+    expect(nextScripts.some((s) => s.name === 'MVU Loader')).toBe(true);
   });
 
   it('applies greeting updates before descending-index deletes before adds', () => {

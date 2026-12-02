@@ -27,6 +27,7 @@ export interface ExecuteOpsParams {
   avatar: string;
   items: readonly StagingDiffItem[];
   forceOverwriteConflictIds?: ReadonlySet<string>;
+  unlockedScriptIds?: ReadonlySet<string>;
   skipSnapshotOnFailure?: boolean;
   snapshotLabel?: string;
 }
@@ -184,13 +185,14 @@ export class AssetWriteTransaction {
 
       const freshAsset = freshRead.asset;
 
-      // 2. Op-level, target-avatar & primary-worldbook-identity conflict evaluation against fresh data
+      // 2. Op-level, target-avatar, protected-script & primary-worldbook-identity conflict evaluation against fresh data
       const allConflicts = evaluateOpsAgainstFresh(
         params.items,
         freshAsset.card,
         freshAsset.worldbook,
         freshAsset.primaryWorldbookName,
         freshAsset.avatar,
+        params.unlockedScriptIds,
       );
       // Preserve sticky conflict items (e.g. post-write unconfirmed read-back on non-idempotent add ops)
       // so blind retries without explicit refresh/rebaseline or forceOverwriteConflictIds never duplicate entries.
@@ -220,11 +222,13 @@ export class AssetWriteTransaction {
       }
 
       // 3. Dry-run lossless merge on top of fresh data before any side effects
+      const unsetSentinel = this.bridge.getUnsetSentinel();
       const applied = applyOpsToFresh(
         params.avatar,
         params.items,
         freshAsset.card,
         freshAsset.worldbook,
+        unsetSentinel,
       );
       if (!applied.ok) {
         return {
@@ -239,6 +243,7 @@ export class AssetWriteTransaction {
           appliedIds: params.items.map((i) => i.id),
           preWriteSnapshotId: null,
           freshAsset,
+          tavernHelperChanged: false,
         };
       }
 
@@ -300,6 +305,12 @@ export class AssetWriteTransaction {
 
       if (applied.cardChanged && applied.characterMergePayload) {
         try {
+          if (applied.preUnsetPayload) {
+            await this.bridge.mergeCharacterAttributes(
+              params.avatar,
+              applied.preUnsetPayload,
+            );
+          }
           await this.bridge.mergeCharacterAttributes(
             params.avatar,
             applied.characterMergePayload,
@@ -379,7 +390,7 @@ export class AssetWriteTransaction {
         const verified = verifyCardMatchesMergePayload(
           postRead.asset.card,
           applied.characterMergePayload,
-          this.bridge.getUnsetSentinel(),
+          unsetSentinel,
         );
         if (!verified.ok) {
           const detail = verified.mismatches.slice(0, 4).join('；');
@@ -405,6 +416,7 @@ export class AssetWriteTransaction {
         appliedIds: [...applied.worldbookOpIds, ...applied.cardOpIds],
         preWriteSnapshotId,
         freshAsset: postRead.asset,
+        tavernHelperChanged: applied.tavernHelperChanged,
       };
     });
   }

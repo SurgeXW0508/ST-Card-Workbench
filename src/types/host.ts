@@ -94,6 +94,17 @@ export interface SillyTavernExtensionSettings {
   character_attachments?: Record<string, CharacterAttachmentPointer[]>;
   character_allowed_regex?: string[];
   st_card_workbench?: LegacyHostWorkbenchSettings;
+  /** Strictly read-only inspection of TavernHelper character script enablement; NEVER mutate! */
+  tavern_helper?: {
+    script?: {
+      enabled?: {
+        characters?: string[] | Record<string, boolean>;
+        [key: string]: unknown;
+      };
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
 }
 

@@ -97,6 +97,7 @@ import {
   HostAuditionBridge,
   type AuditionActionOutcome,
   type AuditionReturnBookmark,
+  type ForeignActiveAuditionInfo,
   type HostLiveChatSummary,
 } from '@/services/hostAuditionBridge';
 import {
@@ -1790,13 +1791,23 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     return hostAuditionBridge.isInWorkbenchTestChat(avatar);
   });
 
+  const foreignActiveAudition = computed<ForeignActiveAuditionInfo | null>(() => {
+    const avatar = boundAsset.value?.avatar ?? '';
+    void hostLiveChat.value.liveAvatar;
+    void hostLiveChat.value.liveChatId;
+    void hostLiveChat.value.isGroup;
+    void hostChatRevision.value;
+    return hostAuditionBridge.findForeignActiveAudition(avatar, auditionReturnBookmark.value);
+  });
+
   async function runAuditionOperation(
     operation: (avatar: string) => Promise<AuditionActionOutcome>,
+    options: { targetAvatarOverride?: string } = {},
   ): Promise<AuditionActionOutcome> {
     if (disposed) {
       return { ok: false, error: '工作台已关闭。' };
     }
-    const avatar = boundAsset.value?.avatar;
+    const avatar = options.targetAvatarOverride ?? boundAsset.value?.avatar;
     if (!avatar) {
       const err = '请先绑定一张目标角色卡后再执行实机试演操作。';
       auditionError.value = err;
@@ -1884,6 +1895,24 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   ): Promise<AuditionActionOutcome> {
     const res = await runAuditionOperation((avatar) =>
       hostAuditionBridge.exitAuditionToOrigin(avatar, auditionReturnBookmark.value, options),
+    );
+    if (res.ok && !disposed) {
+      isMinimizedPill.value = false;
+    }
+    return res;
+  }
+
+  async function exitForeignLiveAudition(
+    options: { deleteTestChat?: boolean } = {},
+  ): Promise<AuditionActionOutcome> {
+    const foreign = foreignActiveAudition.value;
+    if (!foreign) {
+      return { ok: false, error: '当前没有其他角色的活跃试演需要退出。' };
+    }
+    const res = await runAuditionOperation(
+      (targetAvatar) =>
+        hostAuditionBridge.exitAuditionToOrigin(targetAvatar, auditionReturnBookmark.value, options),
+      { targetAvatarOverride: foreign.avatar },
     );
     if (res.ok && !disposed) {
       isMinimizedPill.value = false;
@@ -3879,6 +3908,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     assembledPreview,
     isBoundCardActiveInHost,
     isBoundCardInLiveAudition,
+    foreignActiveAudition,
 
     // Actions
     initialize,
@@ -3980,6 +4010,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     reloadAuditionScripts,
     resetAuditionTestChat,
     exitLiveAudition,
+    exitForeignLiveAudition,
   };
 }
 

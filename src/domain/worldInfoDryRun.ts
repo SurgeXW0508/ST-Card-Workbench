@@ -5,15 +5,8 @@ import type {
   RawWorldbookEntry,
   SillyTavernContext,
   TavernHelperGlobal,
-  WIActivatedEntryLike,
-  WIGlobalScanData,
-  WIPromptResult,
 } from '@/types';
-import {
-  getCardTextField,
-  getSortedWorldbookEntries,
-} from './cardCatalogBuilder';
-import { deepClone } from './diffEngine';
+import { getSortedWorldbookEntries } from './cardCatalogBuilder';
 import { estimateTokens } from './promptAssembler';
 import {
   parseHostRegexString,
@@ -22,7 +15,7 @@ import {
 } from './worldbookDefaults';
 
 export type WorldInfoDryRunSourceMode = 'live_chat' | 'custom_text';
-export type WorldInfoDryRunEngineMode = 'host_live_dry_run' | 'offline_primary_simulation';
+export type WorldInfoDryRunEngineMode = 'local_primary_dry_run';
 
 export type PrimaryWorldbookEntryStatus =
   | 'activated_constant'
@@ -51,28 +44,11 @@ export interface PrimaryWorldbookInspectItem {
   content: string;
 }
 
-export interface ExternalActivatedEntryItem {
-  world: string;
-  uid: string;
-  comment: string;
-  slotBadge: string;
-  reasonLabel: string;
-  charCount: number;
-  content: string;
-}
-
-export interface ExternalWorldbookGroup {
-  worldName: string;
-  entryCount: number;
-  totalChars: number;
-  charSharePercent: number;
-  entries: ExternalActivatedEntryItem[];
-}
-
 export interface WorldInfoDryRunReport {
   mode: WorldInfoDryRunEngineMode;
   modeNote: string;
   sourceMode: WorldInfoDryRunSourceMode;
+  isLiveHostCardMatched: boolean;
   scannedMessageCount: number;
   primaryWorldbookName: string;
   totalActivatedCount: number;
@@ -82,11 +58,7 @@ export interface WorldInfoDryRunReport {
   primaryTotalChars: number;
   mountedGlobalWorldbooks: string[];
   chatBoundWorldbook: string;
-  externalActivatedCount: number;
-  externalTotalChars: number;
   primaryItems: PrimaryWorldbookInspectItem[];
-  externalGroups: ExternalWorldbookGroup[];
-  usedFallbackMatcher: boolean;
 }
 
 /**
@@ -120,9 +92,9 @@ export function formatWorldInfoSlotBadge(
 }
 
 /**
- * Builds the exact `chatForWI` argument expected by SillyTavern's `getWorldInfoPrompt` (§2.2 item 1):
+ * Builds the reversed `string[]` scan buffer matching SillyTavern World Info scan order:
  * - Filters out `is_system` messages
- * - Maps each message to `string` (`name: mes` when includeNames is enabled and name exists)
+ * - Maps each message to `string` (`name: mes` when `includeNames` is enabled and name exists)
  * - Strictly REVERSES order so index `0` is the newest message and the tail is oldest.
  */
 export function buildReversedChatForWorldInfo(
@@ -158,29 +130,6 @@ export function buildReversedChatForWorldInfo(
   }
 
   return chronological.reverse();
-}
-
-export function buildGlobalScanDataFromAsset(
-  asset: BoundAssetState,
-  ctx?: SillyTavernContext | null,
-): WIGlobalScanData {
-  const depthPromptObj = asset.card.data?.extensions?.depth_prompt as
-    | { prompt?: unknown }
-    | undefined;
-  const personaDescription =
-    typeof ctx?.powerUserSettings?.persona_description === 'string'
-      ? ctx.powerUserSettings.persona_description
-      : '';
-
-  return {
-    trigger: 'normal',
-    personaDescription,
-    characterDescription: getCardTextField(asset.card, 'description'),
-    characterPersonality: getCardTextField(asset.card, 'personality'),
-    characterDepthPrompt: typeof depthPromptObj?.prompt === 'string' ? depthPromptObj.prompt : '',
-    scenario: getCardTextField(asset.card, 'scenario'),
-    creatorNotes: getCardTextField(asset.card, 'creator_notes'),
-  };
 }
 
 function readGlobalWorldbooksFromDom(): string[] | null {
@@ -254,9 +203,10 @@ function extractCtxWorldInfoSettings(
         : undefined;
 
   const rawDepth = wiSettings.world_info_depth ?? wiSettings.depth;
-  const depth = typeof rawDepth === 'number' && Number.isFinite(rawDepth) && rawDepth > 0
-    ? rawDepth
-    : undefined;
+  const depth =
+    typeof rawDepth === 'number' && Number.isFinite(rawDepth) && rawDepth > 0
+      ? rawDepth
+      : undefined;
 
   if (rawGlobal === null && includeNames === undefined && depth === undefined) {
     return null;
@@ -271,7 +221,7 @@ function extractCtxWorldInfoSettings(
 }
 
 /**
- * Reads mounted global & chat-bound worldbooks strictly read-only with verified priority (§2.4):
+ * Reads mounted global & chat-bound worldbooks strictly read-only with verified priority:
  * 1. Live host runtime / DOM (`TavernHelper.getGlobalWorldbookNames()` -> `<select id="world_info">`)
  * 2. Cached server `/api/settings/get` `world_info_settings` or `ctx.worldInfoSettings`
  * 3. Synthetic test fallback `ctx.extensionSettings?.world_info?.globalSelect`
@@ -331,9 +281,9 @@ function resolveHostWorldInfoScanConfig(
       ? extWi.depth
       : undefined,
   ];
-  const defaultScanDepth = depthCandidates.find(
-    (d): d is number => typeof d === 'number' && Number.isFinite(d) && d > 0,
-  ) ?? 4;
+  const defaultScanDepth =
+    depthCandidates.find((d): d is number => typeof d === 'number' && Number.isFinite(d) && d > 0) ??
+    4;
 
   return { includeNames, defaultScanDepth };
 }
@@ -395,316 +345,20 @@ function buildScanHaystack(
   return reversedChat.slice(0, Math.max(1, effectiveDepth)).join('\n');
 }
 
-interface ParsedActivatedRecord {
-  world: string;
-  uid: string;
-  comment: string;
-  slotBadge: string;
-  content: string;
-  constant?: boolean;
-  keys?: string[];
-  position?: number;
-  depth?: number;
-  role?: number;
-}
-
-function collectRecordsFromHostResult(
-  result: WIPromptResult,
-  primaryEntries: readonly RawWorldbookEntry[],
-  primaryWbName: string,
-): { records: ParsedActivatedRecord[]; usedFallbackMatcher: boolean } {
-  const activatedMetaMap = new Map<string, WIActivatedEntryLike>();
-  const rawSet = result.allActivatedEntries;
-  const activatedList: WIActivatedEntryLike[] =
-    rawSet instanceof Set
-      ? Array.from(rawSet.values())
-      : Array.isArray(rawSet)
-        ? rawSet
-        : [];
-
-  for (const item of activatedList) {
-    if (!item || typeof item !== 'object') continue;
-    const world = typeof item.world === 'string' ? item.world : String(item.world ?? '');
-    const uid = item.uid !== undefined && item.uid !== null ? String(item.uid) : '';
-    if (world || uid) {
-      activatedMetaMap.set(`${world}::${uid}`, item);
-    }
-  }
-
-  const records: ParsedActivatedRecord[] = [];
-  const seenKey = new Set<string>();
-
-  const pushRecord = (
-    world: string,
-    uidVal: number | string,
-    slotBadge: string,
-    content: string,
-  ) => {
-    const uidStr = String(uidVal ?? '');
-    const dedupeKey = `${world}::${uidStr}::${slotBadge}`;
-    if (seenKey.has(dedupeKey)) return;
-    seenKey.add(dedupeKey);
-
-    const meta = activatedMetaMap.get(`${world}::${uidStr}`);
-    const primaryMatch =
-      world === primaryWbName
-        ? primaryEntries.find((e) => String(e.uid) === uidStr)
-        : undefined;
-
-    records.push({
-      world: world || '未知世界书',
-      uid: uidStr,
-      comment:
-        (typeof meta?.comment === 'string' && meta.comment) ||
-        primaryMatch?.comment ||
-        (uidStr ? `条目 #${uidStr}` : '未命名条目'),
-      slotBadge,
-      content: content || (typeof meta?.content === 'string' ? meta.content : primaryMatch?.content ?? ''),
-      constant: meta?.constant ?? primaryMatch?.constant,
-      keys: Array.isArray(meta?.key) ? meta.key : primaryMatch?.key,
-      position: typeof meta?.position === 'number' ? meta.position : primaryMatch?.position,
-      depth: typeof meta?.depth === 'number' ? meta.depth : primaryMatch?.depth,
-      role: typeof meta?.role === 'number' ? meta.role : primaryMatch?.role,
-    });
-  };
-
-  // Path 1: Consume enhanced `promptEntrySources` (version: 1) when exposed by host
-  const sources = result.promptEntrySources;
-  if (sources && sources.version === 1) {
-    for (const s of sources.before ?? []) {
-      pushRecord(s.world, s.uid, '角色前', s.content);
-    }
-    for (const s of sources.after ?? []) {
-      pushRecord(s.world, s.uid, '角色后', s.content);
-    }
-    for (const s of sources.anBefore ?? []) {
-      pushRecord(s.world, s.uid, 'AN前', s.content);
-    }
-    for (const s of sources.anAfter ?? []) {
-      pushRecord(s.world, s.uid, 'AN后', s.content);
-    }
-    for (const s of sources.examples ?? []) {
-      pushRecord(s.world, s.uid, s.position === 0 ? '示例前' : '示例后', s.content);
-    }
-    for (const group of sources.depth ?? []) {
-      const badge = `D${group.depth ?? 4}`;
-      for (const s of group.entries ?? []) {
-        pushRecord(s.world, s.uid, badge, s.content);
-      }
-    }
-    for (const [outletName, list] of Object.entries(sources.outlets ?? {})) {
-      for (const s of list ?? []) {
-        pushRecord(s.world, s.uid, `Outlet:${outletName}`, s.content);
-      }
-    }
-    // Include any entry present in allActivatedEntries not already captured in promptEntrySources
-    for (const meta of activatedList) {
-      const world = typeof meta.world === 'string' ? meta.world : '';
-      const uidStr = meta.uid !== undefined && meta.uid !== null ? String(meta.uid) : '';
-      const alreadyPresent = records.some((r) => r.world === world && r.uid === uidStr);
-      if (!alreadyPresent && (world || uidStr)) {
-        pushRecord(
-          world,
-          uidStr,
-          formatWorldInfoSlotBadge(meta.position, meta.depth, meta.outletName),
-          typeof meta.content === 'string' ? meta.content : '',
-        );
-      }
-    }
-    return { records, usedFallbackMatcher: false };
-  }
-
-  // Path 2: `allActivatedEntries` present without `promptEntrySources`
-  if (activatedList.length > 0) {
-    for (const meta of activatedList) {
-      const world = typeof meta.world === 'string' ? meta.world : '';
-      const uidStr = meta.uid !== undefined && meta.uid !== null ? String(meta.uid) : '';
-      pushRecord(
-        world,
-        uidStr,
-        formatWorldInfoSlotBadge(meta.position, meta.depth, meta.outletName),
-        typeof meta.content === 'string' ? meta.content : '',
-      );
-    }
-    return { records, usedFallbackMatcher: true };
-  }
-
-  // Path 3: Vanilla SillyTavern fallback — match slot texts against loaded primary worldbook entries
-  const slotTexts: Array<{ slotBadge: string; text: string }> = [];
-  if (result.worldInfoBefore?.trim()) {
-    slotTexts.push({ slotBadge: '角色前', text: result.worldInfoBefore });
-  }
-  if (result.worldInfoAfter?.trim()) {
-    slotTexts.push({ slotBadge: '角色后', text: result.worldInfoAfter });
-  }
-  for (const s of result.anBefore ?? result.ANBeforeEntries ?? []) {
-    if (s?.trim()) slotTexts.push({ slotBadge: 'AN前', text: s });
-  }
-  for (const s of result.anAfter ?? result.ANAfterEntries ?? []) {
-    if (s?.trim()) slotTexts.push({ slotBadge: 'AN后', text: s });
-  }
-  for (const ex of result.worldInfoExamples ?? result.EMEntries ?? []) {
-    if (ex?.content?.trim()) {
-      slotTexts.push({ slotBadge: ex.position === 0 ? '示例前' : '示例后', text: ex.content });
-    }
-  }
-  for (const d of result.worldInfoDepth ?? result.WIDepthEntries ?? []) {
-    const badge = `D${d.depth ?? 4}`;
-    for (const entryText of d.entries ?? []) {
-      if (entryText?.trim()) slotTexts.push({ slotBadge: badge, text: entryText });
-    }
-  }
-  for (const [outletName, list] of Object.entries(result.outletEntries ?? {})) {
-    for (const t of list ?? []) {
-      if (t?.trim()) slotTexts.push({ slotBadge: `Outlet:${outletName}`, text: t });
-    }
-  }
-
-  const matchedSlotIndices = new Set<number>();
-  for (const entry of primaryEntries) {
-    if (entry.disable) continue;
-    const needle = (entry.content ?? '').trim();
-    if (!needle) continue;
-    const hitIdx = slotTexts.findIndex((st) => st.text.includes(needle));
-    if (hitIdx >= 0) {
-      matchedSlotIndices.add(hitIdx);
-      pushRecord(
-        primaryWbName || '主世界书',
-        entry.uid,
-        formatWorldInfoSlotBadge(entry.position, entry.depth),
-        entry.content ?? '',
-      );
-    }
-  }
-
-  // Surface any remaining non-primary slot text as external/global activation
-  slotTexts.forEach((st, idx) => {
-    if (matchedSlotIndices.has(idx)) return;
-    // Strip matched primary snippets to see if external text remains
-    let residual = st.text;
-    for (const entry of primaryEntries) {
-      const needle = (entry.content ?? '').trim();
-      if (needle && residual.includes(needle)) {
-        residual = residual.split(needle).join('').trim();
-      }
-    }
-    if (residual.trim()) {
-      pushRecord('外部/全局世界书', `slot_${idx}`, st.slotBadge, residual.trim());
-    }
-  });
-
-  return { records, usedFallbackMatcher: true };
-}
-
-const AUTHOR_NOTE_PROMPT_KEY = '2_floating_prompt';
-
 /**
- * Module-level FIFO single-flight lock serializing every live host `getWorldInfoPrompt` dry-run
- * so overlapping calls never read each other's mid-flight Author's Note / timedWorldInfo state (§2.3).
+ * Pure in-memory deterministic primary-worldbook dry-run simulator.
+ * Evaluates constant blue-light entries, primary keywords (including `/regex/flags`),
+ * secondary logic (`AND_ANY` / `NOT_ALL` / `NOT_ANY` / `AND_ALL`), per-entry or default
+ * `scanDepth`, and 1 bounded recursion pass honoring `preventRecursion` & `excludeRecursion`.
  */
-let hostDryRunTail: Promise<void> = Promise.resolve();
-
-async function runWithHostDryRunLock<T>(task: () => Promise<T>): Promise<T> {
-  const previous = hostDryRunTail;
-  let release!: () => void;
-  hostDryRunTail = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await previous;
-  try {
-    return await task();
-  } finally {
-    release();
-  }
-}
-
-function isHostCurrentlyGenerating(
-  ctx: SillyTavernContext | null | undefined,
-  generatingFlag?: boolean,
-): boolean {
-  if (generatingFlag) return true;
-  const sp = ctx?.streamingProcessor;
-  return Boolean(sp && !sp.isFinished && !sp.isStopped);
-}
-
-/**
- * Invokes `context.getWorldInfoPrompt(..., true, ...)` inside the FIFO single-flight lock while
- * snapshotting and unconditionally restoring upstream mutable side-effects in `finally` (§2.3):
- * 1. `context.extensionPrompts['2_floating_prompt']` (Author's Note ANTop/ANBottom accumulation)
- * 2. `context.chatMetadata.timedWorldInfo` (WorldInfoTimedEffects constructor initialization)
- */
-async function invokeIsolatedHostDryRun(
-  context: SillyTavernContext,
-  reversedChat: string[],
-  maxContext: number,
-  globalScanData: WIGlobalScanData,
-  isHostGeneratingFlag?: boolean,
-): Promise<{ skippedForGeneration: true } | { skippedForGeneration: false; result: WIPromptResult }> {
-  return runWithHostDryRunLock(async () => {
-    if (isHostCurrentlyGenerating(context, isHostGeneratingFlag)) {
-      return { skippedForGeneration: true };
-    }
-
-    const extPrompts =
-      context.extensionPrompts && typeof context.extensionPrompts === 'object'
-        ? context.extensionPrompts
-        : null;
-    const hadFloatingPrompt = Boolean(
-      extPrompts && Object.prototype.hasOwnProperty.call(extPrompts, AUTHOR_NOTE_PROMPT_KEY),
-    );
-    const rawFloatingPrompt = hadFloatingPrompt ? extPrompts![AUTHOR_NOTE_PROMPT_KEY] : undefined;
-    const savedFloatingPrompt =
-      rawFloatingPrompt && typeof rawFloatingPrompt === 'object'
-        ? { ...rawFloatingPrompt }
-        : rawFloatingPrompt;
-
-    const originChatMeta =
-      context.chatMetadata && typeof context.chatMetadata === 'object'
-        ? context.chatMetadata
-        : null;
-    const hadTimedWorldInfo = Boolean(
-      originChatMeta && Object.prototype.hasOwnProperty.call(originChatMeta, 'timedWorldInfo'),
-    );
-    const savedTimedWorldInfo = hadTimedWorldInfo
-      ? deepClone(originChatMeta!.timedWorldInfo)
-      : undefined;
-
-    try {
-      const result = await context.getWorldInfoPrompt!(
-        reversedChat,
-        maxContext,
-        true,
-        globalScanData,
-      );
-      return { skippedForGeneration: false, result };
-    } finally {
-      if (extPrompts) {
-        if (hadFloatingPrompt) {
-          extPrompts[AUTHOR_NOTE_PROMPT_KEY] = savedFloatingPrompt;
-        } else {
-          delete extPrompts[AUTHOR_NOTE_PROMPT_KEY];
-        }
-      }
-      if (originChatMeta && context.chatMetadata === originChatMeta) {
-        if (hadTimedWorldInfo) {
-          originChatMeta.timedWorldInfo = deepClone(savedTimedWorldInfo);
-        } else {
-          delete originChatMeta.timedWorldInfo;
-        }
-      }
-    }
-  });
-}
-
-/**
- * Deterministic offline simulation strictly over the bound card's primary worldbook
- * when the host is NOT currently opened to `boundAsset.avatar` (§2.2 item 2).
- */
-function runOfflinePrimarySimulation(
+function runLocalPrimarySimulation(
   primaryEntries: readonly RawWorldbookEntry[],
   reversedChat: readonly string[],
   defaultScanDepth: number,
-): Map<number, { status: 'activated_constant' | 'activated_keyword' | 'activated_recursive'; matchedKeys: string[] }> {
+): Map<
+  number,
+  { status: 'activated_constant' | 'activated_keyword' | 'activated_recursive'; matchedKeys: string[] }
+> {
   const hits = new Map<
     number,
     { status: 'activated_constant' | 'activated_keyword' | 'activated_recursive'; matchedKeys: string[] }
@@ -731,7 +385,7 @@ function runOfflinePrimarySimulation(
     hits.set(entry.uid, { status: 'activated_keyword', matchedKeys: matched });
   }
 
-  // Pass 2: One bounded recursion pass over activated entries' content (honoring preventRecursion/excludeRecursion)
+  // Pass 2: Bounded 1-round recursion over activated entries' content
   const recursionTexts: string[] = [];
   for (const entry of primaryEntries) {
     if (!hits.has(entry.uid) || entry.preventRecursion) continue;
@@ -768,18 +422,15 @@ export interface RunWorldInfoDryRunParams {
   liveHostAvatar: string | null;
   sourceMode: WorldInfoDryRunSourceMode;
   customText?: string;
-  isHostGenerating?: boolean;
   cachedWorldInfoSettings?: HostWorldInfoSettingsSnapshot | null;
 }
 
 /**
- * Executes a zero-side-effect World Info Dry-Run Inspection (§2.2 & §2.3):
- * - When `liveHostAvatar === asset.avatar` and `context.getWorldInfoPrompt` is present (and host is
- *   not currently generating an RP reply): runs host `getWorldInfoPrompt(..., true, ...)` inside
- *   the module-level FIFO lock with unconditional Author's Note & `chatMetadata.timedWorldInfo`
- *   snapshot restoration.
- * - Otherwise (offline / different host character / host generating): NEVER mutates `this_chid`,
- *   runs deterministic primary-worldbook simulation and reports read-only `globalSelect` mounts.
+ * Pure read-only, zero-host-side-effect World Info dry-run inspector (§2.1):
+ * - NEVER invokes `context.getWorldInfoPrompt` and NEVER mutates `extensionPrompts` or `chatMetadata`.
+ * - For `sourceMode === 'live_chat'`, strictly reads `context.chat` ONLY when `liveHostAvatar === asset.avatar`
+ *   (cross-card isolation: passes `[]` when host is on another character or home screen).
+ * - Reports read-only host global mounted worldbooks and chat-bound worldbook for visibility.
  */
 export async function runWorldInfoDryRun(
   params: RunWorldInfoDryRunParams,
@@ -790,226 +441,38 @@ export async function runWorldInfoDryRun(
     liveHostAvatar,
     sourceMode,
     customText,
-    isHostGenerating,
     cachedWorldInfoSettings,
   } = params;
   const primaryWbName = asset.primaryWorldbookName || '';
   const primaryEntries = getSortedWorldbookEntries(asset);
-  const { globalSelect, chatBoundWorldbook } = getGlobalMountedWorldbooks(
+  const isLiveHostCardMatched = Boolean(liveHostAvatar && liveHostAvatar === asset.avatar);
+
+  const { globalSelect, chatBoundWorldbook: rawChatBoundWb } = getGlobalMountedWorldbooks(
     context,
     cachedWorldInfoSettings,
   );
+  const chatBoundWorldbook = isLiveHostCardMatched ? rawChatBoundWb : '';
   const { includeNames, defaultScanDepth } = resolveHostWorldInfoScanConfig(
     context,
     cachedWorldInfoSettings,
   );
 
+  // Cross-card isolation invariant (§2.1 item 2): NEVER scan another character's chat messages!
   const reversedChat = buildReversedChatForWorldInfo(sourceMode, {
-    hostChat: context?.chat,
+    hostChat: isLiveHostCardMatched ? context?.chat : [],
     customText,
     includeNames,
   });
 
-  const canUseLiveHostDryRun =
-    Boolean(context) &&
-    liveHostAvatar === asset.avatar &&
-    typeof context!.getWorldInfoPrompt === 'function';
+  const hits = runLocalPrimarySimulation(primaryEntries, reversedChat, defaultScanDepth);
 
-  let fallbackModeNote =
-    '当前为离线主书模拟 · 点击进入实机试演可运行含全局书与预算的完整宿主干跑';
-
-  if (canUseLiveHostDryRun) {
-    const maxContext =
-      typeof context!.maxContext === 'number' && context!.maxContext > 0
-        ? context!.maxContext
-        : 8192;
-    const globalScanData = buildGlobalScanDataFromAsset(asset, context);
-    const isolatedOutcome = await invokeIsolatedHostDryRun(
-      context!,
-      reversedChat,
-      maxContext,
-      globalScanData,
-      isHostGenerating,
-    );
-
-    if (isolatedOutcome.skippedForGeneration) {
-      fallbackModeNote =
-        '酒馆正在生成回复，已自动切换为离线主书模拟以避免争用宿主状态';
-    } else {
-      const hostResult = isolatedOutcome.result;
-      const { records, usedFallbackMatcher } = collectRecordsFromHostResult(
-        hostResult,
-        primaryEntries,
-        primaryWbName,
-      );
-
-      const primaryActivatedByUid = new Map<number, ParsedActivatedRecord>();
-      const externalRecords: ParsedActivatedRecord[] = [];
-
-      for (const rec of records) {
-        if (primaryWbName && rec.world === primaryWbName) {
-          const uidNum = Number(rec.uid);
-        if (Number.isInteger(uidNum)) {
-          primaryActivatedByUid.set(uidNum, rec);
-          continue;
-        }
-      }
-      externalRecords.push(rec);
-    }
-
-    const primaryItems: PrimaryWorldbookInspectItem[] = primaryEntries.map((entry) => {
-      const activeRec = primaryActivatedByUid.get(entry.uid);
-      const keys = Array.isArray(entry.key) ? entry.key.filter(Boolean) : [];
-      const secondaryKeys = Array.isArray(entry.keysecondary)
-        ? entry.keysecondary.filter(Boolean)
-        : [];
-      const content = activeRec?.content ?? entry.content ?? '';
-
-      if (entry.disable) {
-        return {
-          uid: entry.uid,
-          comment: entry.comment || `条目 #${entry.uid}`,
-          status: 'disabled',
-          activated: false,
-          slotBadge: formatWorldInfoSlotBadge(entry.position, entry.depth),
-          position: entry.position,
-          depth: entry.depth,
-          role: entry.role,
-          order: entry.order,
-          constant: Boolean(entry.constant),
-          disable: true,
-          keys,
-          secondaryKeys,
-          matchedKeys: [],
-          scanDepth: entry.scanDepth ?? null,
-          charCount: content.length,
-          content,
-        };
-      }
-
-      if (activeRec) {
-        let status: PrimaryWorldbookEntryStatus = 'activated_keyword';
-        let matchedKeys: string[] = [];
-        if (entry.constant) {
-          status = 'activated_constant';
-        } else {
-          const haystack = buildScanHaystack(reversedChat, entry.scanDepth, defaultScanDepth);
-          matchedKeys = findMatchedKeywords(haystack, keys);
-          status = matchedKeys.length > 0 ? 'activated_keyword' : 'activated_recursive';
-        }
-        return {
-          uid: entry.uid,
-          comment: entry.comment || activeRec.comment || `条目 #${entry.uid}`,
-          status,
-          activated: true,
-          slotBadge: activeRec.slotBadge || formatWorldInfoSlotBadge(entry.position, entry.depth),
-          position: entry.position,
-          depth: entry.depth,
-          role: entry.role,
-          order: entry.order,
-          constant: Boolean(entry.constant),
-          disable: false,
-          keys,
-          secondaryKeys,
-          matchedKeys,
-          scanDepth: entry.scanDepth ?? null,
-          charCount: content.length,
-          content,
-        };
-      }
-
-      return {
-        uid: entry.uid,
-        comment: entry.comment || `条目 #${entry.uid}`,
-        status: 'inactive_green',
-        activated: false,
-        slotBadge: formatWorldInfoSlotBadge(entry.position, entry.depth),
-        position: entry.position,
-        depth: entry.depth,
-        role: entry.role,
-        order: entry.order,
-        constant: Boolean(entry.constant),
-        disable: false,
-        keys,
-        secondaryKeys,
-        matchedKeys: [],
-        scanDepth: entry.scanDepth ?? null,
-        charCount: content.length,
-        content,
-      };
-    });
-
-    const primaryActivatedItems = primaryItems.filter((i) => i.activated);
-    const primaryTotalChars = primaryActivatedItems.reduce((sum, i) => sum + i.charCount, 0);
-    const externalTotalChars = externalRecords.reduce((sum, r) => sum + r.content.length, 0);
-    const totalChars = primaryTotalChars + externalTotalChars;
-    const totalActivatedCount = primaryActivatedItems.length + externalRecords.length;
-
-    const extByWorld = new Map<string, ExternalActivatedEntryItem[]>();
-    for (const rec of externalRecords) {
-      const list = extByWorld.get(rec.world) ?? [];
-      list.push({
-        world: rec.world,
-        uid: rec.uid,
-        comment: rec.comment,
-        slotBadge: rec.slotBadge,
-        reasonLabel: rec.constant ? '常驻蓝灯' : '宿主命中',
-        charCount: rec.content.length,
-        content: rec.content,
-      });
-      extByWorld.set(rec.world, list);
-    }
-
-    const externalGroups: ExternalWorldbookGroup[] = Array.from(extByWorld.entries())
-      .map(([worldName, entries]) => {
-        const groupChars = entries.reduce((sum, e) => sum + e.charCount, 0);
-        return {
-          worldName,
-          entryCount: entries.length,
-          totalChars: groupChars,
-          charSharePercent: totalChars > 0 ? Math.round((groupChars / totalChars) * 100) : 0,
-          entries,
-        };
-      })
-      .sort((a, b) => b.totalChars - a.totalChars);
-
-    const liveTokenTotal =
-      primaryActivatedItems.reduce((sum, i) => sum + estimateTokens(i.content), 0) +
-      externalRecords.reduce((sum, r) => sum + estimateTokens(r.content), 0);
-
-      return {
-        mode: 'host_live_dry_run',
-        modeNote: usedFallbackMatcher
-          ? '宿主真实干跑（isDryRun=true · 槽位兼容还原）'
-          : '宿主真实干跑（isDryRun=true · 含全局书与预算）',
-        sourceMode,
-        scannedMessageCount: reversedChat.length,
-        primaryWorldbookName: primaryWbName,
-        totalActivatedCount,
-        totalChars,
-        estimatedTokens: liveTokenTotal,
-        primaryActivatedCount: primaryActivatedItems.length,
-        primaryTotalChars,
-        mountedGlobalWorldbooks: globalSelect,
-        chatBoundWorldbook,
-        externalActivatedCount: externalRecords.length,
-        externalTotalChars,
-        primaryItems,
-        externalGroups,
-        usedFallbackMatcher,
-      };
-    }
-  }
-
-  // Offline primary-worldbook deterministic simulation (never mutates host `this_chid`!)
-  const offlineHits = runOfflinePrimarySimulation(primaryEntries, reversedChat, defaultScanDepth);
   const primaryItems: PrimaryWorldbookInspectItem[] = primaryEntries.map((entry) => {
     const keys = Array.isArray(entry.key) ? entry.key.filter(Boolean) : [];
     const secondaryKeys = Array.isArray(entry.keysecondary)
       ? entry.keysecondary.filter(Boolean)
       : [];
     const content = entry.content ?? '';
-    const hit = offlineHits.get(entry.uid);
+    const hit = hits.get(entry.uid);
 
     const status: PrimaryWorldbookEntryStatus = entry.disable
       ? 'disabled'
@@ -1040,28 +503,32 @@ export async function runWorldInfoDryRun(
 
   const primaryActivatedItems = primaryItems.filter((i) => i.activated);
   const primaryTotalChars = primaryActivatedItems.reduce((sum, i) => sum + i.charCount, 0);
-  const offlineTokenTotal = primaryActivatedItems.reduce(
+  const estimatedTokenTotal = primaryActivatedItems.reduce(
     (sum, i) => sum + estimateTokens(i.content),
     0,
   );
 
+  const modeNote =
+    sourceMode === 'custom_text'
+      ? '纯只读本地主书模拟（基于自定义模拟文本 · 零宿主副作用）'
+      : isLiveHostCardMatched
+        ? '纯只读本地主书干跑（基于当前实机聊天楼层 · 零宿主副作用）'
+        : '当前未打开该卡聊天（实机上下文仅统计常驻蓝灯；可切「模拟文本」测关键词，或进入实机试演联动真实楼层上下文与 MVU 诊断）';
+
   return {
-    mode: 'offline_primary_simulation',
-    modeNote: fallbackModeNote,
+    mode: 'local_primary_dry_run',
+    modeNote,
     sourceMode,
+    isLiveHostCardMatched,
     scannedMessageCount: reversedChat.length,
     primaryWorldbookName: primaryWbName,
     totalActivatedCount: primaryActivatedItems.length,
     totalChars: primaryTotalChars,
-    estimatedTokens: offlineTokenTotal,
+    estimatedTokens: estimatedTokenTotal,
     primaryActivatedCount: primaryActivatedItems.length,
     primaryTotalChars,
     mountedGlobalWorldbooks: globalSelect,
     chatBoundWorldbook,
-    externalActivatedCount: 0,
-    externalTotalChars: 0,
     primaryItems,
-    externalGroups: [],
-    usedFallbackMatcher: false,
   };
 }

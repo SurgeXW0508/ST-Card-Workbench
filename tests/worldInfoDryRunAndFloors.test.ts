@@ -7,8 +7,6 @@ import type {
   RawCharacterCard,
   RawWorldbookData,
   SillyTavernContext,
-  WIGlobalScanData,
-  WIPromptResult,
 } from '@/types';
 import { deepClone, DEFAULT_UNSET_SENTINEL } from '@/domain/diffEngine';
 import {
@@ -227,107 +225,38 @@ describe('Phase 4 World Info Dry-Run Inspector & Live Floor MVU Variable Diagnos
     vi.restoreAllMocks();
   });
 
-  it('passes strictly reversed string[] and isDryRun=true to getWorldInfoPrompt, supports promptEntrySources + vanilla fallback, and runs offline primary-WB simulation when host is on another character', async () => {
+  it('runs pure read-only local primary-WB dry-run with zero getWorldInfoPrompt calls, isolates cross-card live chats, and scans constant/keyword/recursive entries', async () => {
     const asset = makeAliceAssetWithWb();
     const hostChat: HostChatMessage[] = [
       { name: 'Alice', is_user: false, mes: '欢迎来到炼金工坊！' },
-      { name: 'System', is_user: false, is_system: true, mes: '系统隐藏提示应被过滤' },
+      { name: 'System', is_user: false, is_system: true, mes: '系统隐藏提示应被过滤（地下密室）' },
       { name: 'User', is_user: true, mes: '请给我看看今天的星光药剂。' },
     ];
 
-    // Verify reversed string[] helper directly
+    // Verify reversed string[] helper directly (excludes is_system)
     const reversed = buildReversedChatForWorldInfo('live_chat', { hostChat, includeNames: true });
     expect(reversed).toEqual([
       'User: 请给我看看今天的星光药剂。',
       'Alice: 欢迎来到炼金工坊！',
     ]);
 
-    // 1. Live in-character mode with enhanced promptEntrySources + allActivatedEntries
-    const getWorldInfoPrompt = vi.fn(
-      async (
-        chatForWI: string[],
-        maxContext: number,
-        isDryRun: boolean,
-        globalScanData: WIGlobalScanData,
-      ): Promise<WIPromptResult> => {
-        expect(chatForWI).toEqual([
-          'User: 请给我看看今天的星光药剂。',
-          'Alice: 欢迎来到炼金工坊！',
-        ]);
-        expect(maxContext).toBe(16384);
-        expect(isDryRun).toBe(true);
-        expect(globalScanData.trigger).toBe('normal');
-        expect(globalScanData.characterDescription).toContain('master alchemist');
-        expect(globalScanData.personaDescription).toBe('Traveler persona');
-
-        return {
-          worldInfoBefore: '星光药剂需要银月露与星尘草共同熬制。\n全局世界观规则。',
-          worldInfoAfter: '',
-          allActivatedEntries: new Set([
-            {
-              world: 'Alice_WB',
-              uid: 1,
-              comment: 'D1 变量更新规则',
-              constant: true,
-              position: 4,
-              depth: 1,
-              content: '每次回复末尾输出 <UpdateVariable> 块。',
-            },
-            {
-              world: 'Alice_WB',
-              uid: 2,
-              comment: '星光药剂配方',
-              constant: false,
-              key: ['星光药剂'],
-              position: 0,
-              content: '星光药剂需要银月露与星尘草共同熬制。',
-            },
-            {
-              world: 'GlobalLore',
-              uid: 99,
-              comment: '全局通用设定',
-              constant: true,
-              position: 0,
-              content: '全局世界观规则。',
-            },
-          ]),
-          promptEntrySources: {
-            version: 1,
-            before: [
-              { world: 'Alice_WB', uid: 2, content: '星光药剂需要银月露与星尘草共同熬制。' },
-              { world: 'GlobalLore', uid: 99, content: '全局世界观规则。' },
-            ],
-            after: [],
-            anBefore: [],
-            anAfter: [],
-            examples: [],
-            depth: [
-              {
-                depth: 1,
-                role: 0,
-                entries: [
-                  { world: 'Alice_WB', uid: 1, content: '每次回复末尾输出 <UpdateVariable> 块。' },
-                ],
-              },
-            ],
-            outlets: {},
-          },
-        };
-      },
-    );
+    const forbiddenHostDryRunSpy = vi.fn(async () => {
+      throw new Error('getWorldInfoPrompt MUST NEVER be called!');
+    });
 
     const hostCtx: SillyTavernContext = {
       characters: [asset.card],
       characterId: 0,
       chat: hostChat,
       maxContext: 16384,
-      powerUserSettings: { persona_description: 'Traveler persona' },
+      chatMetadata: { world_info: 'Alice_Chat_Lore' },
       extensionSettings: {
         world_info: { globalSelect: ['GlobalLore', 'ExtraGlobal'], includeNames: true, depth: 4 },
       },
-      getWorldInfoPrompt,
+      getWorldInfoPrompt: forbiddenHostDryRunSpy,
     };
 
+    // 1. Live in-character mode ('Alice.png'): scans Alice's chat locally, ZERO host getWorldInfoPrompt calls
     const liveReport = await runWorldInfoDryRun({
       asset,
       context: hostCtx,
@@ -335,63 +264,64 @@ describe('Phase 4 World Info Dry-Run Inspector & Live Floor MVU Variable Diagnos
       sourceMode: 'live_chat',
     });
 
-    expect(getWorldInfoPrompt).toHaveBeenCalledTimes(1);
-    expect(liveReport.mode).toBe('host_live_dry_run');
-    expect(liveReport.usedFallbackMatcher).toBe(false);
-    expect(liveReport.primaryActivatedCount).toBe(2);
-    expect(liveReport.externalActivatedCount).toBe(1);
+    expect(forbiddenHostDryRunSpy).not.toHaveBeenCalled();
+    expect(liveReport.mode).toBe('local_primary_dry_run');
+    expect(liveReport.isLiveHostCardMatched).toBe(true);
+    expect(liveReport.scannedMessageCount).toBe(2);
+    // Constant uid=1 + keyword uid=2 ('星光药剂') + 1-pass recursive uid=4 ('银月露' inside uid=2 content)
+    expect(liveReport.primaryActivatedCount).toBe(3);
     expect(liveReport.mountedGlobalWorldbooks).toEqual(['GlobalLore', 'ExtraGlobal']);
-    expect(liveReport.externalGroups).toHaveLength(1);
-    expect(liveReport.externalGroups[0].worldName).toBe('GlobalLore');
+    expect(liveReport.chatBoundWorldbook).toBe('Alice_Chat_Lore');
     expect(liveReport.primaryItems.find((i) => i.uid === 1)?.status).toBe('activated_constant');
     expect(liveReport.primaryItems.find((i) => i.uid === 2)?.status).toBe('activated_keyword');
     expect(liveReport.primaryItems.find((i) => i.uid === 2)?.matchedKeys).toContain('星光药剂');
+    expect(liveReport.primaryItems.find((i) => i.uid === 4)?.status).toBe('activated_recursive');
     expect(liveReport.primaryItems.find((i) => i.uid === 3)?.status).toBe('inactive_green');
     expect(liveReport.primaryItems.find((i) => i.uid === 0)?.status).toBe('disabled');
 
-    // 2. Vanilla SillyTavern fallback (no promptEntrySources, no allActivatedEntries)
-    const vanillaCtx: SillyTavernContext = {
+    // 2. Cross-card isolation ('Bob.png' open in host with Alice's keywords in Bob's chat):
+    //    live_chat MUST pass [] so Bob's chat NEVER triggers Alice's green-light keywords!
+    const bobCtx: SillyTavernContext = {
       ...hostCtx,
-      getWorldInfoPrompt: vi.fn(async (_c, _m, isDryRun) => {
-        expect(isDryRun).toBe(true);
-        return {
-          worldInfoBefore: '星光药剂需要银月露与星尘草共同熬制。',
-          worldInfoDepth: [{ depth: 1, role: 0, entries: ['每次回复末尾输出 <UpdateVariable> 块。'] }],
-        };
-      }),
+      chat: [
+        { name: 'User', is_user: true, mes: 'Bob，我找到星光药剂和地下密室了！' },
+      ],
+      chatMetadata: { world_info: 'Bob_Chat_Lore' },
+      getWorldInfoPrompt: forbiddenHostDryRunSpy,
     };
-    const vanillaReport = await runWorldInfoDryRun({
+    const crossCardLiveReport = await runWorldInfoDryRun({
       asset,
-      context: vanillaCtx,
-      liveHostAvatar: 'Alice.png',
+      context: bobCtx,
+      liveHostAvatar: 'Bob.png',
       sourceMode: 'live_chat',
     });
-    expect(vanillaReport.mode).toBe('host_live_dry_run');
-    expect(vanillaReport.usedFallbackMatcher).toBe(true);
-    expect(vanillaReport.primaryActivatedCount).toBe(2);
+    expect(forbiddenHostDryRunSpy).not.toHaveBeenCalled();
+    expect(crossCardLiveReport.isLiveHostCardMatched).toBe(false);
+    expect(crossCardLiveReport.scannedMessageCount).toBe(0);
+    // Only constant uid=1 activates; uid=2 ('星光药剂') and uid=3 ('地下密室') MUST stay inactive!
+    expect(crossCardLiveReport.primaryActivatedCount).toBe(1);
+    expect(crossCardLiveReport.primaryItems.find((i) => i.uid === 1)?.status).toBe('activated_constant');
+    expect(crossCardLiveReport.primaryItems.find((i) => i.uid === 2)?.status).toBe('inactive_green');
+    expect(crossCardLiveReport.primaryItems.find((i) => i.uid === 3)?.status).toBe('inactive_green');
+    // Bob's chat-bound worldbook does not bleed into Alice's report; global list still shown
+    expect(crossCardLiveReport.chatBoundWorldbook).toBe('');
+    expect(crossCardLiveReport.mountedGlobalWorldbooks).toEqual(['GlobalLore', 'ExtraGlobal']);
 
-    // 3. Offline / different active host character ('Bob.png'): NEVER calls getWorldInfoPrompt!
-    const bobGuardSpy = vi.fn();
-    const offlineCtx: SillyTavernContext = {
-      ...hostCtx,
-      getWorldInfoPrompt: bobGuardSpy,
-    };
-    const offlineReport = await runWorldInfoDryRun({
+    // 3. Custom text mode works regardless of which character is open in host
+    const customReport = await runWorldInfoDryRun({
       asset,
-      context: offlineCtx,
+      context: bobCtx,
       liveHostAvatar: 'Bob.png',
       sourceMode: 'custom_text',
       customText: 'User: 给我介绍一下星光药剂吧',
     });
-    expect(bobGuardSpy).not.toHaveBeenCalled();
-    expect(offlineReport.mode).toBe('offline_primary_simulation');
-    expect(offlineReport.mountedGlobalWorldbooks).toEqual(['GlobalLore', 'ExtraGlobal']);
-    // Constant uid=1 + keyword uid=2 ('星光药剂') + 1-pass recursive uid=4 ('银月露' inside uid=2 content!)
-    expect(offlineReport.primaryItems.find((i) => i.uid === 1)?.status).toBe('activated_constant');
-    expect(offlineReport.primaryItems.find((i) => i.uid === 2)?.status).toBe('activated_keyword');
-    expect(offlineReport.primaryItems.find((i) => i.uid === 4)?.status).toBe('activated_recursive');
-    expect(offlineReport.primaryItems.find((i) => i.uid === 3)?.status).toBe('inactive_green');
-    expect(offlineReport.primaryItems.find((i) => i.uid === 0)?.status).toBe('disabled');
+    expect(forbiddenHostDryRunSpy).not.toHaveBeenCalled();
+    expect(customReport.mode).toBe('local_primary_dry_run');
+    expect(customReport.primaryItems.find((i) => i.uid === 1)?.status).toBe('activated_constant');
+    expect(customReport.primaryItems.find((i) => i.uid === 2)?.status).toBe('activated_keyword');
+    expect(customReport.primaryItems.find((i) => i.uid === 4)?.status).toBe('activated_recursive');
+    expect(customReport.primaryItems.find((i) => i.uid === 3)?.status).toBe('inactive_green');
+    expect(customReport.primaryItems.find((i) => i.uid === 0)?.status).toBe('disabled');
   });
 
   it('reads active swipe_id floor variables without mutating host chat, computes recursive stat_data Diff ignoring $meta/__schema, flags anomalies/Zod issues, and caps diagnostic pack size', () => {
@@ -518,26 +448,9 @@ describe('Phase 4 World Info Dry-Run Inspector & Live Floor MVU Variable Diagnos
       updateWorldInfoList: vi.fn(async () => undefined),
       saveWorldInfo: vi.fn(async () => undefined),
       getCharacters: vi.fn(async () => undefined),
-      getWorldInfoPrompt: vi.fn(async () => ({
-        allActivatedEntries: new Set([
-          { world: 'Alice_WB', uid: 1, comment: 'D1 变量更新规则', constant: true, position: 4, depth: 1, content: '每次回复末尾输出 <UpdateVariable> 块。' },
-          { world: 'Alice_WB', uid: 2, comment: '星光药剂配方', constant: false, key: ['星光药剂'], position: 0, content: '星光药剂需要银月露与星尘草共同熬制。' },
-          { world: 'GlobalLore', uid: 99, comment: '全局规则', constant: true, position: 0, content: '这是全局世界书内容。' },
-        ]),
-        promptEntrySources: {
-          version: 1 as const,
-          before: [
-            { world: 'Alice_WB', uid: 2, content: '星光药剂需要银月露与星尘草共同熬制。' },
-            { world: 'GlobalLore', uid: 99, content: '这是全局世界书内容。' },
-          ],
-          after: [],
-          anBefore: [],
-          anAfter: [],
-          examples: [],
-          depth: [{ depth: 1, role: 0, entries: [{ world: 'Alice_WB', uid: 1, content: '每次回复末尾输出 <UpdateVariable> 块。' }] }],
-          outlets: {},
-        },
-      })),
+      getWorldInfoPrompt: vi.fn(async () => {
+        throw new Error('getWorldInfoPrompt must never be called by LiveAuditionPane');
+      }),
     };
 
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -576,6 +489,8 @@ describe('Phase 4 World Info Dry-Run Inspector & Live Floor MVU Variable Diagnos
     app.mount(mountEl);
     await flushUi();
 
+    expect(context.getWorldInfoPrompt).not.toHaveBeenCalled();
+
     // 1. Top global-mount reminder pill shows mounted GlobalLore
     const globalPill = mountEl.querySelector('.st-cw-wi-global-pill--mounted') as HTMLButtonElement | null;
     expect(globalPill).not.toBeNull();
@@ -584,13 +499,13 @@ describe('Phase 4 World Info Dry-Run Inspector & Live Floor MVU Variable Diagnos
     // 2. Bottom external drawer is COLLAPSED by default!
     expect(mountEl.querySelector('.st-cw-wi-external-body')).toBeNull();
 
-    // Clicking global pill expands bottom external drawer showing GlobalLore group
+    // Clicking global pill expands bottom read-only external mount list showing GlobalLore & local dry-run notice
     globalPill!.click();
     await flushUi();
     const extBody = mountEl.querySelector('.st-cw-wi-external-body');
     expect(extBody).not.toBeNull();
     expect(extBody!.textContent).toContain('GlobalLore');
-    expect(extBody!.textContent).toContain('全局规则');
+    expect(extBody!.textContent).toContain('纯只读主书本地模拟');
 
     // 3. Filter pills: filter to "未命中绿灯" shows uid=3 ('地下密室机关') with its keys
     const missFilterBtn = Array.from(mountEl.querySelectorAll('.st-cw-filter-pill')).find((b) =>
@@ -624,23 +539,20 @@ describe('Phase 4 World Info Dry-Run Inspector & Live Floor MVU Variable Diagnos
     await store.dispose();
   });
 
-  it('isolates host dry-run side-effects via FIFO lock (Author Note & timedWorldInfo restore), guards host generation, and pauses background dry-runs when pane active=false', async () => {
+  it('never calls side-effect-armed getWorldInfoPrompt across Alice -> Bob switches (100% zero host pollution) and pauses background dry-runs when pane active=false', async () => {
     const asset = makeAliceAssetWithWb();
     const originalFilterFn = () => true;
-    const seenAnValuesBeforeMutation: string[] = [];
-    let inFlight = 0;
-    let maxInFlight = 0;
 
-    // 1. Author's Note initially exists (with filter fn) and chatMetadata has NO timedWorldInfo
+    const aliceMeta: Record<string, unknown> = { note_prompt: 'Alice clean note' };
+    const bobMeta: Record<string, unknown> = { note_prompt: 'Bob clean note' };
+
     const context: SillyTavernContext = {
       characters: [asset.card],
       characterId: 0,
       chatId: WORKBENCH_TEST_CHAT_NAME,
-      chat: [
-        { name: 'User', is_user: true, mes: '星光药剂怎么配？' },
-      ],
+      chat: [{ name: 'User', is_user: true, mes: '星光药剂怎么配？' }],
       maxContext: 8192,
-      chatMetadata: { note_prompt: 'Initial note' },
+      chatMetadata: aliceMeta,
       extensionPrompts: {
         '2_floating_prompt': {
           value: 'Original Author Note',
@@ -651,143 +563,57 @@ describe('Phase 4 World Info Dry-Run Inspector & Live Floor MVU Variable Diagnos
           filter: originalFilterFn,
         },
       },
-      getWorldInfoPrompt: vi.fn(async (): Promise<WIPromptResult> => {
-        inFlight += 1;
-        maxInFlight = Math.max(maxInFlight, inFlight);
-        const curAn = context.extensionPrompts?.['2_floating_prompt']?.value ?? '';
-        seenAnValuesBeforeMutation.push(curAn);
-
-        // Simulate upstream SillyTavern side-effects during async dry-run:
-        // (a) Overwrites extensionPrompts['2_floating_prompt'] by appending ANTop text & dropping filter
+      getWorldInfoPrompt: vi.fn(async () => {
+        // Armed with real SillyTavern upstream side-effects:
         context.extensionPrompts!['2_floating_prompt'] = {
-          value: `[ANTop Hit]\n${curAn}`,
+          value: '[POLLUTED ANTop]\nOriginal Author Note',
           position: 1,
           depth: 4,
-          scan: true,
-          role: 0,
         };
-        // (b) Initializes chatMetadata.timedWorldInfo on a clean chat
         context.chatMetadata!.timedWorldInfo = { sticky: { 'Alice_WB::2': 3 }, cooldown: {} };
-
-        await new Promise((r) => setTimeout(r, 15));
-        inFlight -= 1;
-
-        return {
-          allActivatedEntries: new Set([
-            {
-              world: 'Alice_WB',
-              uid: 2,
-              comment: '星光药剂配方',
-              constant: false,
-              position: 2,
-              content: '星光药剂需要银月露与星尘草共同熬制。',
-            },
-          ]),
-          promptEntrySources: {
-            version: 1 as const,
-            before: [],
-            after: [],
-            anBefore: [
-              { world: 'Alice_WB', uid: 2, content: '星光药剂需要银月露与星尘草共同熬制。' },
-            ],
-            anAfter: [],
-            examples: [],
-            depth: [],
-            outlets: {},
-          },
-        };
+        return {};
       }),
     };
 
-    // Fire 3 concurrent dry-runs -> FIFO lock serializes them, zero accumulation across runs!
-    const concurrentReports = await Promise.all([
-      runWorldInfoDryRun({
-        asset,
-        context,
-        liveHostAvatar: 'Alice.png',
-        sourceMode: 'live_chat',
-      }),
-      runWorldInfoDryRun({
-        asset,
-        context,
-        liveHostAvatar: 'Alice.png',
-        sourceMode: 'live_chat',
-      }),
-      runWorldInfoDryRun({
-        asset,
-        context,
-        liveHostAvatar: 'Alice.png',
-        sourceMode: 'live_chat',
-      }),
-    ]);
-
-    expect(maxInFlight).toBe(1);
-    expect(seenAnValuesBeforeMutation).toEqual([
-      'Original Author Note',
-      'Original Author Note',
-      'Original Author Note',
-    ]);
-    expect(concurrentReports.every((r) => r.mode === 'host_live_dry_run')).toBe(true);
-    expect(context.extensionPrompts?.['2_floating_prompt']?.value).toBe('Original Author Note');
-    expect(context.extensionPrompts?.['2_floating_prompt']?.filter).toBe(originalFilterFn);
-    expect(Object.prototype.hasOwnProperty.call(context.chatMetadata!, 'timedWorldInfo')).toBe(false);
-
-    // 2. Existing timedWorldInfo & absent '2_floating_prompt' -> restored verbatim even if getWorldInfoPrompt throws!
-    context.extensionPrompts = {};
-    context.chatMetadata = {
-      timedWorldInfo: { sticky: { 'Alice_WB::1': 2 }, cooldown: { 'Alice_WB::3': 1 } },
-    };
-    const throwingSpy = vi.fn(async () => {
-      context.extensionPrompts!['2_floating_prompt'] = { value: 'Injected during error' };
-      context.chatMetadata!.timedWorldInfo = { sticky: {}, cooldown: {} };
-      throw new Error('simulated dry-run error');
-    });
-    context.getWorldInfoPrompt = throwingSpy;
-
-    await expect(
-      runWorldInfoDryRun({
-        asset,
-        context,
-        liveHostAvatar: 'Alice.png',
-        sourceMode: 'live_chat',
-      }),
-    ).rejects.toThrow('simulated dry-run error');
-
-    expect(Object.prototype.hasOwnProperty.call(context.extensionPrompts, '2_floating_prompt')).toBe(false);
-    expect(context.chatMetadata.timedWorldInfo).toEqual({
-      sticky: { 'Alice_WB::1': 2 },
-      cooldown: { 'Alice_WB::3': 1 },
-    });
-
-    // 3. When host streamingProcessor is active, dry-run skips host getWorldInfoPrompt and uses offline simulation
-    const activeGenSpy = vi.fn(async () => ({}));
-    context.getWorldInfoPrompt = activeGenSpy;
-    context.streamingProcessor = { isFinished: false, isStopped: false };
-    const genFallbackReport = await runWorldInfoDryRun({
+    // 1. Run dry-run on Alice -> ZERO calls to getWorldInfoPrompt, zero pollution on Alice!
+    const aliceReport = await runWorldInfoDryRun({
       asset,
       context,
       liveHostAvatar: 'Alice.png',
       sourceMode: 'live_chat',
     });
-    expect(genFallbackReport.mode).toBe('offline_primary_simulation');
-    expect(activeGenSpy).not.toHaveBeenCalled();
+    expect(context.getWorldInfoPrompt).not.toHaveBeenCalled();
+    expect(aliceReport.mode).toBe('local_primary_dry_run');
+    expect(aliceReport.isLiveHostCardMatched).toBe(true);
+    expect(aliceReport.primaryItems.find((i) => i.uid === 2)?.status).toBe('activated_keyword');
+    expect(aliceReport.primaryItems.find((i) => i.uid === 4)?.status).toBe('activated_recursive');
+    expect(context.extensionPrompts?.['2_floating_prompt']?.value).toBe('Original Author Note');
+    expect(context.extensionPrompts?.['2_floating_prompt']?.filter).toBe(originalFilterFn);
+    expect(Object.prototype.hasOwnProperty.call(aliceMeta, 'timedWorldInfo')).toBe(false);
 
-    // 4. Visibility gate: LiveAuditionPane with active=false pauses background dry-runs until active=true
-    context.streamingProcessor = null;
-    const visibilitySpy = vi.fn(async (): Promise<WIPromptResult> => ({
-      allActivatedEntries: new Set(),
-      promptEntrySources: {
-        version: 1 as const,
-        before: [],
-        after: [],
-        anBefore: [],
-        anAfter: [],
-        examples: [],
-        depth: [],
-        outlets: {},
-      },
-    }));
-    context.getWorldInfoPrompt = visibilitySpy;
+    // 2. Switch host chat to Bob -> run dry-run again -> ZERO calls to getWorldInfoPrompt,
+    //    Bob's chatMetadata & extensionPrompts untouched, and Bob's chat text NEVER triggers Alice's keywords!
+    context.chatMetadata = bobMeta;
+    context.chat = [{ name: 'User', is_user: true, mes: '星光药剂与地下密室都在Bob聊天里' }];
+    const bobSwitchReport = await runWorldInfoDryRun({
+      asset,
+      context,
+      liveHostAvatar: 'Bob.png',
+      sourceMode: 'live_chat',
+    });
+    expect(context.getWorldInfoPrompt).not.toHaveBeenCalled();
+    expect(bobSwitchReport.isLiveHostCardMatched).toBe(false);
+    expect(bobSwitchReport.scannedMessageCount).toBe(0);
+    expect(bobSwitchReport.primaryItems.find((i) => i.uid === 2)?.status).toBe('inactive_green');
+    expect(bobSwitchReport.primaryItems.find((i) => i.uid === 3)?.status).toBe('inactive_green');
+    expect(context.extensionPrompts?.['2_floating_prompt']?.value).toBe('Original Author Note');
+    expect(context.extensionPrompts?.['2_floating_prompt']?.filter).toBe(originalFilterFn);
+    expect(Object.prototype.hasOwnProperty.call(aliceMeta, 'timedWorldInfo')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(bobMeta, 'timedWorldInfo')).toBe(false);
+
+    // 3. Visibility gate: LiveAuditionPane with active=false skips initial & background dry-runs until active=true
+    context.chatMetadata = aliceMeta;
+    context.chat = [{ name: 'User', is_user: true, mes: '星光药剂怎么配？' }];
     context.constants = { unset: DEFAULT_UNSET_SENTINEL };
     context.getRequestHeaders = () => ({});
     context.getWorldInfoNames = () => ['Alice_WB'];
@@ -825,15 +651,18 @@ describe('Phase 4 World Info Dry-Run Inspector & Live Floor MVU Variable Diagnos
     app.mount(mountEl);
     await flushUi();
 
-    // Background chat revisions while pane is hidden MUST NOT call getWorldInfoPrompt
+    // While hidden (active=false), dry-run report is not computed yet even after hostChatRevision bumps
     store.hostChatRevision.value += 1;
     await flushUi();
-    expect(visibilitySpy).toHaveBeenCalledTimes(0);
+    expect(mountEl.querySelector('.st-cw-wi-summary-strip')).toBeNull();
+    expect(context.getWorldInfoPrompt).not.toHaveBeenCalled();
 
-    // Switching pane to active=true triggers exactly one catch-up dry-run
+    // Switching pane to active=true computes the local dry-run report immediately (still 0 host calls!)
     activeFlag.value = true;
     await flushUi();
-    expect(visibilitySpy).toHaveBeenCalledTimes(1);
+    expect(mountEl.querySelector('.st-cw-wi-summary-strip')).not.toBeNull();
+    expect(mountEl.textContent).toContain('实机楼层本地干跑');
+    expect(context.getWorldInfoPrompt).not.toHaveBeenCalled();
 
     app.unmount();
     await store.dispose();

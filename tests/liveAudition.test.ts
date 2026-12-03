@@ -17,6 +17,7 @@ import {
 import type { WorkbenchStorageProvider } from '@/services/storage/types';
 import { createWorkbenchStore } from '@/state/workbenchStore';
 import WorkbenchApp from '@/ui/WorkbenchApp.vue';
+import LiveAuditionPane from '@/ui/components/LiveAuditionPane.vue';
 
 function createMemoryStorage(): WorkbenchStorageProvider {
   const files = new Map<string, string>();
@@ -1027,6 +1028,135 @@ describe('Phase 4 [Workbench_Test] Live Audition Lifecycle, Script Hot-Reload, E
     await flushUi();
     expect(store.assetEditorDraft.editingWbUid).toBe('new');
     expect(store.assetEditorDraft.cardDraft.description).toBe('未保存的角色描述草稿');
+
+    app.unmount();
+    await store.dispose();
+  });
+
+  it('blocks starting a second card audition before exiting the active one, preserves foreign bookmarks on non-matching exit, supports in-place exitForeignLiveAudition, and self-heals stale bookmarks', async () => {
+    const rig = createMockHostRig({
+      characterId: 1, // Start on Bob's formal chat
+      chatId: 'Bob_Main_Chat',
+      aliceChat: 'Alice_Formal_Chat',
+      bobChat: 'Bob_Main_Chat',
+    });
+    const assetBridge = new HostAssetBridge({
+      getContext: () => rig.context,
+      fetchImpl: rig.fetchImpl,
+    });
+    const auditionBridge = new HostAuditionBridge({
+      hostAssetBridge: assetBridge,
+      activityDebounceMs: 0,
+    });
+    const store = createWorkbenchStore({
+      storageFactory: () => createMemoryStorage(),
+      hostAssetBridge: assetBridge,
+      hostAuditionBridge: auditionBridge,
+    });
+    await store.initialize();
+    await store.bindActiveThreadToExistingCard('Alice.png');
+
+    // 1. From Bob's formal chat, enter Alice's [Workbench_Test] audition
+    const enterAlice = await store.enterLiveAudition();
+    expect(enterAlice.ok).toBe(true);
+    expect(rig.context.characterId).toBe(0);
+    expect(rig.context.chatId).toBe(WORKBENCH_TEST_CHAT_NAME);
+    expect(store.auditionReturnBookmark.value).toMatchObject({
+      kind: 'character',
+      originAvatar: 'Bob.png',
+      originChatId: 'Bob_Main_Chat',
+      targetAvatar: 'Alice.png',
+      targetPreviousChatId: 'Alice_Formal_Chat',
+    });
+
+    // 2. Without exiting Alice, switch workbench binding to Bob.png and try to enter Bob's audition -> MUST BE BLOCKED!
+    await store.switchToTargetCard('Bob.png');
+    expect(store.foreignActiveAudition.value).toEqual({
+      avatar: 'Alice.png',
+      name: 'Alice',
+      source: 'bookmark',
+    });
+
+    const mergeCountBefore = rig.calls.mergeAttrs.length;
+    const selectCountBefore = rig.calls.selectCharacterCalls.length;
+    const blockedBobEnter = await store.enterLiveAudition();
+    expect(blockedBobEnter.ok).toBe(false);
+    if (!blockedBobEnter.ok) {
+      expect(blockedBobEnter.error).toContain('Alice');
+    }
+    // Alice's bookmark & Bob's formal chat pointer are 100% untouched!
+    expect(rig.calls.mergeAttrs.length).toBe(mergeCountBefore);
+    expect(rig.calls.selectCharacterCalls.length).toBe(selectCountBefore);
+    expect(rig.diskCards.get('Bob.png')?.chat).toBe('Bob_Main_Chat');
+    expect(store.auditionReturnBookmark.value?.targetAvatar).toBe('Alice.png');
+    expect(JSON.parse(localStorage.getItem('st_cw_audition_bookmark_v1')!).targetAvatar).toBe('Alice.png');
+
+    // 3. Direct bridge exitAuditionToOrigin for non-matching card ('Bob.png') MUST preserve Alice's bookmark!
+    const aliceBookmarkSnapshot = deepClone(store.auditionReturnBookmark.value!);
+    const nonMatchingExit = await auditionBridge.exitAuditionToOrigin(
+      'Bob.png',
+      aliceBookmarkSnapshot,
+      { deleteTestChat: false },
+    );
+    expect(nonMatchingExit.ok).toBe(true);
+    if (nonMatchingExit.ok) {
+      expect(nonMatchingExit.bookmark).toEqual(aliceBookmarkSnapshot);
+    }
+
+    // Re-sync Alice as active in [Workbench_Test] before testing in-place UI button on Bob's LiveAuditionPane
+    rig.context.characterId = 0;
+    rig.context.chatId = WORKBENCH_TEST_CHAT_NAME;
+    rig.context.characters![0].chat = WORKBENCH_TEST_CHAT_NAME;
+    rig.emitEvent('chat_id_changed', WORKBENCH_TEST_CHAT_NAME);
+
+    // 4. Mount LiveAuditionPane while bound to Bob.png -> shows warning & one-click button to exit Alice
+    const app = createApp(LiveAuditionPane, { store });
+    app.mount(mountEl);
+    await flushUi();
+
+    const exitForeignBtn = Array.from(mountEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('先退出「Alice」试演并返回原聊天'),
+    ) as HTMLButtonElement | undefined;
+    expect(exitForeignBtn).toBeTruthy();
+
+    // Enter button for Bob is disabled while Alice is un-exited
+    const enterBobBtn = Array.from(mountEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes(`进入 / 继续 ${WORKBENCH_TEST_CHAT_NAME}`),
+    ) as HTMLButtonElement | undefined;
+    expect(enterBobBtn?.disabled).toBe(true);
+
+    // Click one-click foreign exit -> exits Alice, restores Alice's formal chat & returns to Bob_Main_Chat!
+    exitForeignBtn!.click();
+    await flushUi();
+
+    expect(rig.diskCards.get('Alice.png')?.chat).toBe('Alice_Formal_Chat');
+    expect(rig.context.characterId).toBe(1);
+    expect(rig.context.chatId).toBe('Bob_Main_Chat');
+    expect(store.auditionReturnBookmark.value).toBeNull();
+    expect(localStorage.getItem('st_cw_audition_bookmark_v1')).toBeNull();
+    expect(store.foreignActiveAudition.value).toBeNull();
+
+    // 5. Now Bob can cleanly enter [Workbench_Test]!
+    const enterBobOk = await store.enterLiveAudition();
+    expect(enterBobOk.ok).toBe(true);
+    expect(rig.context.characterId).toBe(1);
+    expect(rig.context.chatId).toBe(WORKBENCH_TEST_CHAT_NAME);
+    expect(store.auditionReturnBookmark.value?.targetAvatar).toBe('Bob.png');
+
+    // 6. Anti-deadlock self-healing: user manually switches Bob back to normal chat in native ST UI
+    //    -> old bookmark for Bob MUST NOT deadlock Alice from starting audition!
+    rig.context.characters![1].chat = 'Bob_Main_Chat';
+    rig.context.chatId = 'Bob_Main_Chat';
+    rig.emitEvent('chat_id_changed', 'Bob_Main_Chat');
+    await store.switchToTargetCard('Alice.png');
+    await flushUi();
+
+    expect(store.foreignActiveAudition.value).toBeNull();
+    const enterAliceAfterManualReturn = await store.enterLiveAudition();
+    expect(enterAliceAfterManualReturn.ok).toBe(true);
+    expect(rig.context.characterId).toBe(0);
+    expect(rig.context.chatId).toBe(WORKBENCH_TEST_CHAT_NAME);
+    expect(store.auditionReturnBookmark.value?.targetAvatar).toBe('Alice.png');
 
     app.unmount();
     await store.dispose();

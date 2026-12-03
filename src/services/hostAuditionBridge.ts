@@ -37,6 +37,12 @@ export interface AuditionReturnBookmark {
   targetPreviousChatId?: string;
 }
 
+export interface ForeignActiveAuditionInfo {
+  avatar: string;
+  name: string;
+  source: 'bookmark' | 'live_host';
+}
+
 export interface HostLiveChatSummary {
   liveAvatar: string | null;
   liveCharacterName: string;
@@ -162,6 +168,58 @@ export class HostAuditionBridge {
       summary.liveAvatar === avatar &&
       summary.liveChatId === WORKBENCH_TEST_CHAT_NAME
     );
+  }
+
+  /**
+   * Detects whether ANOTHER character card currently has an un-exited `[Workbench_Test]` audition
+   * session that would be overwritten if `targetAvatar` starts a new audition (§2.2 item 1):
+   * 1. Existing bookmark for another card whose character still exists in host AND either is
+   *    actively open in `[Workbench_Test]` OR still points `chat === '[Workbench_Test]'`
+   *    (if the previous card was deleted or already manually returned to a normal chat, treats the
+   *    bookmark as stale so it never deadlocks).
+   * 2. Or even without a matching bookmark, host is currently open inside another character's
+   *    `[Workbench_Test]` chat.
+   */
+  public findForeignActiveAudition(
+    targetAvatar: string,
+    existingBookmark?: AuditionReturnBookmark | null,
+  ): ForeignActiveAuditionInfo | null {
+    const ctx = this.getContext();
+
+    if (existingBookmark && existingBookmark.targetAvatar && existingBookmark.targetAvatar !== targetAvatar) {
+      const prevAvatar = existingBookmark.targetAvatar;
+      const prevChar = Array.isArray(ctx?.characters)
+        ? ctx.characters.find((c) => c?.avatar === prevAvatar)
+        : undefined;
+      if (prevChar) {
+        const prevPointerIsTest =
+          normalizeChatName(typeof prevChar.chat === 'string' ? prevChar.chat : '') ===
+          WORKBENCH_TEST_CHAT_NAME;
+        if (this.isInWorkbenchTestChat(prevAvatar) || prevPointerIsTest) {
+          const name =
+            typeof prevChar.name === 'string' && prevChar.name.trim()
+              ? prevChar.name.trim()
+              : prevAvatar;
+          return { avatar: prevAvatar, name, source: 'bookmark' };
+        }
+      }
+    }
+
+    const summary = this.getLiveChatSummary();
+    if (
+      !summary.isGroup &&
+      summary.liveAvatar &&
+      summary.liveAvatar !== targetAvatar &&
+      summary.liveChatId === WORKBENCH_TEST_CHAT_NAME
+    ) {
+      return {
+        avatar: summary.liveAvatar,
+        name: summary.liveCharacterName || summary.liveAvatar,
+        source: 'live_host',
+      };
+    }
+
+    return null;
   }
 
   public captureReturnBookmark(
@@ -505,6 +563,14 @@ export class HostAuditionBridge {
       return { ok: false, error: `宿主角色列表中未找到「${targetAvatar}」，请先刷新。` };
     }
 
+    const foreignActive = this.findForeignActiveAudition(targetAvatar, existingBookmark);
+    if (foreignActive) {
+      return {
+        ok: false,
+        error: `角色「${foreignActive.name}」仍处于 ${WORKBENCH_TEST_CHAT_NAME} 试演中尚未退出。请先退出「${foreignActive.name}」试演并恢复原聊天，再开启当前角色的试演。`,
+      };
+    }
+
     const bookmark = this.captureReturnBookmark(targetAvatar, existingBookmark);
 
     if (this.isInWorkbenchTestChat(targetAvatar)) {
@@ -669,6 +735,8 @@ export class HostAuditionBridge {
     }
 
     const matchingBookmark = bookmark && bookmark.targetAvatar === targetAvatar ? bookmark : null;
+    const nextBookmark: AuditionReturnBookmark | null =
+      bookmark && bookmark.targetAvatar !== targetAvatar ? { ...bookmark } : null;
 
     const restoreTargetChat = await this.resolveFallbackNonTestChat(
       targetAvatar,
@@ -688,7 +756,7 @@ export class HostAuditionBridge {
       await this.closeHostChatViaSlash();
       return {
         ok: true,
-        bookmark: null,
+        bookmark: nextBookmark,
         message: options.deleteTestChat
           ? '已删除测试档、恢复角色聊天指针并返回酒馆主页。'
           : '已保留测试档进度、恢复角色聊天指针并返回酒馆主页。',
@@ -704,7 +772,7 @@ export class HostAuditionBridge {
       }
       return {
         ok: true,
-        bookmark: null,
+        bookmark: nextBookmark,
         message: options.deleteTestChat
           ? '已删除测试档并切回原群聊。'
           : '已保留测试档进度并切回原群聊。',
@@ -715,7 +783,7 @@ export class HostAuditionBridge {
       const originIdx = await this.findCharacterIndex(matchingBookmark.originAvatar);
       if (originIdx < 0) {
         await this.closeHostChatViaSlash();
-        return { ok: true, bookmark: null, message: '已退出试演并返回主页。' };
+        return { ok: true, bookmark: nextBookmark, message: '已退出试演并返回主页。' };
       }
 
       if (matchingBookmark.originAvatar === targetAvatar) {
@@ -723,7 +791,7 @@ export class HostAuditionBridge {
           await this.closeHostChatViaSlash();
           return {
             ok: true,
-            bookmark: null,
+            bookmark: nextBookmark,
             message: options.deleteTestChat
               ? '已删除测试档（该卡此前无正式聊天记录，已返回主页）。'
               : '已保留测试档进度（该卡此前无正式聊天记录，已返回主页）。',
@@ -755,7 +823,7 @@ export class HostAuditionBridge {
 
       return {
         ok: true,
-        bookmark: null,
+        bookmark: nextBookmark,
         message: options.deleteTestChat
           ? '已删除测试档并恢复切回原聊天。'
           : '已保留测试档进度并恢复切回原聊天。',
@@ -763,7 +831,7 @@ export class HostAuditionBridge {
     }
 
     await this.closeHostChatViaSlash();
-    return { ok: true, bookmark: null, message: '已退出试演。' };
+    return { ok: true, bookmark: nextBookmark, message: '已退出试演。' };
   }
 
   /**

@@ -66,6 +66,7 @@ const mvuState = computed(() => resolveCardMvuState(boundAsset.value));
 const liveChat = computed(() => props.store.hostLiveChat.value);
 const isInAudition = computed(() => props.store.isBoundCardInLiveAudition.value);
 const isBoundActiveInHost = computed(() => props.store.isBoundCardActiveInHost.value);
+const foreignAudition = computed(() => props.store.foreignActiveAudition.value);
 
 const auditionStatusMeta = computed(() => {
   if (!boundAsset.value) {
@@ -135,6 +136,14 @@ function handleExitAudition(deleteTestChat = false): void {
   });
 }
 
+function handleExitForeignAudition(): void {
+  pendingConfirmAction.value = null;
+  runGuarded(async () => {
+    await props.store.exitForeignLiveAudition({ deleteTestChat: false });
+    refreshFloorSnapshots(true);
+  });
+}
+
 function handleConfirmResetOrDelete(): void {
   const act = pendingConfirmAction.value;
   pendingConfirmAction.value = null;
@@ -181,7 +190,6 @@ async function executeDryRun(): Promise<void> {
       liveHostAvatar: liveChat.value.liveAvatar,
       sourceMode: wiSourceMode.value,
       customText: customScanText.value,
-      isHostGenerating: liveChat.value.isHostGenerating,
       cachedWorldInfoSettings: props.store.getCachedHostWorldInfoSettings(),
     });
   } catch (err) {
@@ -303,8 +311,8 @@ function handleForwardDiagnostics(autoSend: boolean): void {
   }
 }
 
-// Sync when bound card changes, host chat activity fires, or pane becomes visible (§2.3 item 2).
-// Never auto-runs `getWorldInfoPrompt` while hidden in another tab, minimized to pill, or during generation.
+// Sync when bound card changes, host chat activity fires, or pane becomes visible.
+// Pauses background local dry-runs while hidden in another tab, minimized to pill, or during generation.
 watch(
   () => [
     boundAsset.value?.avatar,
@@ -418,7 +426,17 @@ watch(
             v-if="!isInAudition"
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-            :disabled="store.isWritingAsset.value || store.isGenerating.value || liveChat.isHostGenerating"
+            :disabled="
+              store.isWritingAsset.value ||
+              store.isGenerating.value ||
+              liveChat.isHostGenerating ||
+              Boolean(foreignAudition)
+            "
+            :title="
+              foreignAudition
+                ? `请先退出「${foreignAudition.name}」的试演，再进入当前角色试演`
+                : `无损进入隔离试演聊天 ${WORKBENCH_TEST_CHAT_NAME}`
+            "
             @click="handleEnterAudition"
           >
             🚀 进入 / 继续 {{ WORKBENCH_TEST_CHAT_NAME }} 试演
@@ -462,6 +480,21 @@ watch(
               🗑️ 删除测试档
             </button>
           </template>
+        </div>
+
+        <!-- Foreign Active Audition Mutex Warning & In-Place One-Click Exit (§2.2 item 3) -->
+        <div v-if="foreignAudition" class="st-cw-banner st-cw-banner--warn">
+          <span>
+            ⚠️ 角色「{{ foreignAudition.name }}」仍处于 <code>{{ WORKBENCH_TEST_CHAT_NAME }}</code> 试演中尚未退出。为防止覆盖原聊天返回书签，请先退出前卡试演。
+          </span>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+            :disabled="store.isWritingAsset.value || store.isGenerating.value || liveChat.isHostGenerating"
+            @click="handleExitForeignAudition"
+          >
+            ↩ 先退出「{{ foreignAudition.name }}」试演并返回原聊天
+          </button>
         </div>
 
         <!-- Inline 2-step confirmation for Reset / Delete (hard-locked to [Workbench_Test].jsonl) -->
@@ -571,35 +604,41 @@ watch(
           <div class="st-cw-wi-summary-strip">
             <div class="st-cw-wi-kpi-group">
               <span class="st-cw-wi-kpi">
-                总命中 <strong>{{ wiReport.totalActivatedCount }}</strong> 条
+                主书命中 <strong>{{ wiReport.primaryActivatedCount }}</strong> 条
               </span>
               <span class="st-cw-wi-kpi">
-                注入 <strong>{{ wiReport.totalChars.toLocaleString() }}</strong> 字
+                注入 <strong>{{ wiReport.primaryTotalChars.toLocaleString() }}</strong> 字
                 <small>(~{{ wiReport.estimatedTokens }} tok)</small>
               </span>
               <span
                 class="st-cw-badge"
                 :class="
-                  wiReport.mode === 'host_live_dry_run'
+                  wiReport.isLiveHostCardMatched && wiReport.sourceMode === 'live_chat'
                     ? 'st-cw-badge--success'
                     : 'st-cw-badge--accent'
                 "
               >
-                {{ wiReport.mode === 'host_live_dry_run' ? '宿主真实干跑' : '离线主书模拟' }}
+                {{
+                  wiReport.sourceMode === 'custom_text'
+                    ? '模拟文本干跑'
+                    : wiReport.isLiveHostCardMatched
+                      ? '实机楼层本地干跑'
+                      : '纯只读主书模拟'
+                }}
               </span>
             </div>
 
             <!-- Global Worldbook Mount Reminder Capsule -->
             <button
-              v-if="wiReport.mountedGlobalWorldbooks.length > 0 || wiReport.externalActivatedCount > 0"
+              v-if="wiReport.mountedGlobalWorldbooks.length > 0 || Boolean(wiReport.chatBoundWorldbook)"
               type="button"
               class="st-cw-wi-global-pill st-cw-wi-global-pill--mounted"
-              :title="`已挂载全局世界书：${wiReport.mountedGlobalWorldbooks.join('、') || '（聊天/其他书）'}。点击查看底部明细`"
+              :title="`已挂载全局世界书：${wiReport.mountedGlobalWorldbooks.join('、') || '（仅聊天书）'}。点击查看底部清单`"
               @click="jumpToExternalDrawer"
             >
               🌐 已挂载 {{ wiReport.mountedGlobalWorldbooks.length }} 本全局书
-              <template v-if="wiReport.externalActivatedCount > 0">
-                · 命中 {{ wiReport.externalActivatedCount }} 条 ({{ wiReport.externalTotalChars.toLocaleString() }} 字)
+              <template v-if="wiReport.chatBoundWorldbook">
+                · 聊天书：{{ wiReport.chatBoundWorldbook }}
               </template>
               <span class="st-cw-wi-global-arrow">↓</span>
             </button>
@@ -608,13 +647,10 @@ watch(
             </span>
           </div>
 
-          <div
-            v-if="wiReport.mode === 'offline_primary_simulation'"
-            class="st-cw-wi-offline-hint"
-          >
+          <div class="st-cw-wi-offline-hint">
             <span>{{ wiReport.modeNote }}</span>
             <button
-              v-if="!isInAudition"
+              v-if="!isInAudition && !wiReport.isLiveHostCardMatched && !foreignAudition"
               type="button"
               class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
               :disabled="store.isWritingAsset.value || liveChat.isHostGenerating"
@@ -735,7 +771,7 @@ watch(
             </div>
           </div>
 
-          <!-- Layer 3: Bottom Default-Collapsed Section (Global / Chat / Other Worldbook Hits) -->
+          <!-- Layer 3: Bottom Default-Collapsed Section (Read-Only Global & Chat Worldbook Mounts) -->
           <div ref="externalDrawerRef" class="st-cw-wi-external-drawer">
             <button
               type="button"
@@ -745,9 +781,9 @@ watch(
             >
               <span>
                 {{ externalDrawerOpen ? '▾' : '▸' }}
-                全局 / 聊天 / 其他世界书命中明细
+                全局 / 聊天世界书挂载清单
                 <small>
-                  ({{ wiReport.externalGroups.length }} 本命中 · {{ wiReport.externalActivatedCount }} 条 · {{ wiReport.externalTotalChars.toLocaleString() }} 字)
+                  (全局 {{ wiReport.mountedGlobalWorldbooks.length }} 本{{ wiReport.chatBoundWorldbook ? ' · 聊天书 1 本' : '' }})
                 </small>
               </span>
               <span v-if="wiReport.mountedGlobalWorldbooks.length > 0" class="st-cw-wi-drawer-mounts">
@@ -756,38 +792,30 @@ watch(
             </button>
 
             <div v-if="externalDrawerOpen" class="st-cw-wi-external-body">
-              <div v-if="wiReport.externalGroups.length === 0" class="st-cw-wi-empty">
-                {{
-                  wiReport.mode === 'offline_primary_simulation'
-                    ? '离线模拟模式不扫描全局世界书正文；进入实机试演即可查看全部外部世界书的真实命中与字数占比。'
-                    : '本次干跑无全局/聊天/其他世界书条目命中。'
-                }}
+              <div
+                v-if="wiReport.mountedGlobalWorldbooks.length === 0 && !wiReport.chatBoundWorldbook"
+                class="st-cw-wi-empty"
+              >
+                当前酒馆未挂载任何全局世界书或聊天绑定世界书。
               </div>
 
-              <div
-                v-for="group in wiReport.externalGroups"
-                :key="group.worldName"
-                class="st-cw-wi-ext-group"
-              >
-                <div class="st-cw-wi-ext-group-head">
-                  <strong>📚 {{ group.worldName }}</strong>
-                  <span>
-                    命中 {{ group.entryCount }} 条 · {{ group.totalChars.toLocaleString() }} 字
-                    ({{ group.charSharePercent }}%)
-                  </span>
+              <div v-else class="st-cw-wi-ext-entries">
+                <div
+                  v-for="worldName in wiReport.mountedGlobalWorldbooks"
+                  :key="`global-${worldName}`"
+                  class="st-cw-wi-ext-row"
+                >
+                  <span class="st-cw-wi-slot">全局书</span>
+                  <span class="st-cw-wi-title">📚 {{ worldName }}</span>
                 </div>
-                <div class="st-cw-wi-ext-entries">
-                  <div
-                    v-for="entry in group.entries"
-                    :key="`${group.worldName}-${entry.uid}-${entry.slotBadge}`"
-                    class="st-cw-wi-ext-row"
-                  >
-                    <span class="st-cw-wi-slot">{{ entry.slotBadge }}</span>
-                    <span class="st-cw-wi-title">{{ entry.comment }}</span>
-                    <span class="st-cw-wi-uid">#{{ entry.uid }}</span>
-                    <span class="st-cw-wi-chars">{{ entry.charCount }} 字</span>
-                  </div>
+                <div v-if="wiReport.chatBoundWorldbook" class="st-cw-wi-ext-row">
+                  <span class="st-cw-wi-slot">聊天书</span>
+                  <span class="st-cw-wi-title">💬 {{ wiReport.chatBoundWorldbook }}</span>
                 </div>
+              </div>
+
+              <div class="st-cw-wi-empty" style="text-align: left; padding-top: 6px;">
+                工作台采用纯只读主书本地模拟，不调用宿主扫描接口，避免写回污染作者注记与定时世界书状态。
               </div>
             </div>
           </div>

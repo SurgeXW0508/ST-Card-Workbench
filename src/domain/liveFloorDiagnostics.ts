@@ -421,8 +421,14 @@ export function formatLiveAuditionDiagnosticsForChat(
   if (dryRunReport) {
     const primaryHits = dryRunReport.primaryItems.filter((i) => i.activated);
     const primaryMissed = dryRunReport.primaryItems.filter((i) => i.status === 'inactive_green');
+    const modeLabel =
+      dryRunReport.sourceMode === 'custom_text'
+        ? '纯只读本地模拟·模拟文本'
+        : dryRunReport.isLiveHostCardMatched
+          ? '纯只读本地干跑·实机楼层'
+          : '纯只读本地主书模拟';
     lines.push(
-      `- 最近一次世界书干跑摘要（${dryRunReport.mode === 'host_live_dry_run' ? '真实宿主干跑' : '离线主书模拟'}）：总命中 ${dryRunReport.totalActivatedCount} 条 / ${dryRunReport.totalChars} 字（主书「${dryRunReport.primaryWorldbookName || '未绑定'}」命中 ${primaryHits.length} 条，全局挂载 ${dryRunReport.mountedGlobalWorldbooks.length} 本${dryRunReport.externalActivatedCount > 0 ? `、外部命中 ${dryRunReport.externalActivatedCount} 条` : ''}）`,
+      `- 最近一次世界书干跑摘要（${modeLabel}）：主书「${dryRunReport.primaryWorldbookName || '未绑定'}」命中 ${primaryHits.length} 条 / ${dryRunReport.primaryTotalChars} 字（宿主已挂载全局世界书 ${dryRunReport.mountedGlobalWorldbooks.length} 本${dryRunReport.chatBoundWorldbook ? `，聊天绑定书：${dryRunReport.chatBoundWorldbook}` : ''}）`,
     );
     if (primaryHits.length > 0) {
       const hitNames = primaryHits

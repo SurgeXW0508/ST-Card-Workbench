@@ -91,8 +91,10 @@ interface MockHostRig {
     openCharacterChatCalls: number;
     selectCharacterCalls: Array<{ id: number | string; switchMenu?: boolean }>;
     reloadCurrentChatCalls: number;
+    openGroupChatCalls: Array<{ groupId: string; chatId: string }>;
     slashCommands: string[];
     saveChatCalls: number;
+    savedChatIds: string[];
     getOneCharacterCalls: string[];
     sequence: string[];
   };
@@ -101,6 +103,7 @@ interface MockHostRig {
 
 function createMockHostRig(initial: {
   characterId?: number | string;
+  groupId?: string | null;
   chatId?: string;
   aliceChat?: string;
   bobChat?: string;
@@ -141,8 +144,10 @@ function createMockHostRig(initial: {
     openCharacterChatCalls: 0,
     selectCharacterCalls: [],
     reloadCurrentChatCalls: 0,
+    openGroupChatCalls: [],
     slashCommands: [],
     saveChatCalls: 0,
+    savedChatIds: [],
     getOneCharacterCalls: [],
     sequence: [],
   };
@@ -150,10 +155,14 @@ function createMockHostRig(initial: {
   const context: SillyTavernContext & { openCharacterChat?: () => void } = {
     characters: [alice, bob],
     characterId: initial.characterId,
-    groupId: null,
+    groupId: initial.groupId ?? null,
+    groups: initial.groupId
+      ? [{ id: initial.groupId, chat_id: initial.chatId ?? 'Group_Chat_1' }]
+      : [],
     chatId: initial.chatId ?? '',
+    getCurrentChatId: () => (typeof context.chatId === 'string' ? context.chatId : ''),
     chat:
-      initial.characterId !== undefined
+      initial.characterId !== undefined || initial.groupId
         ? [
             { name: 'Alice', is_user: false, mes: 'Floor 0 greeting' },
             { name: 'User', is_user: true, mes: 'Hi Alice' },
@@ -206,6 +215,7 @@ function createMockHostRig(initial: {
     }),
     saveChat: vi.fn(async () => {
       calls.saveChatCalls += 1;
+      calls.savedChatIds.push(typeof context.chatId === 'string' ? context.chatId : '');
       calls.sequence.push('saveChat');
       if (typeof initial.saveChatReturn === 'function') {
         return await initial.saveChatReturn();
@@ -218,6 +228,17 @@ function createMockHostRig(initial: {
     selectCharacterById: vi.fn(async (id: number | string, opts?: { switchMenu?: boolean }) => {
       calls.selectCharacterCalls.push({ id, switchMenu: opts?.switchMenu });
       calls.sequence.push(`selectCharacterById:${id}`);
+      // Mirror real SillyTavern public/script.js: when the target single character is ALREADY
+      // selected (!selected_group && String(this_chid) === String(id)), selectCharacterById does
+      // NOT call getChat() or reload chatId/chat messages! Only reloadCurrentChat() reloads.
+      if (
+        !context.groupId &&
+        context.characterId !== undefined &&
+        context.characterId !== null &&
+        String(context.characterId) === String(id)
+      ) {
+        return;
+      }
       const numId = Number(id);
       context.characterId = numId;
       context.groupId = null;
@@ -237,6 +258,14 @@ function createMockHostRig(initial: {
       context.chat = [
         { name: ch?.name || 'AI', is_user: false, mes: `Reloaded ${context.chatId}` },
       ];
+      emitEvent('chat_id_changed', context.chatId);
+    }),
+    openGroupChat: vi.fn(async (groupId: string, chatId: string) => {
+      calls.openGroupChatCalls.push({ groupId, chatId });
+      calls.sequence.push(`openGroupChat:${groupId}:${chatId}`);
+      context.groupId = groupId;
+      context.chatId = chatId;
+      context.chat = [{ name: 'Group', is_user: false, mes: `Group messages for ${chatId}` }];
       emitEvent('chat_id_changed', context.chatId);
     }),
     executeSlashCommandsWithOptions: vi.fn(async (cmd: string) => {
@@ -1160,5 +1189,208 @@ describe('Phase 4 [Workbench_Test] Live Audition Lifecycle, Script Hot-Reload, E
 
     app.unmount();
     await store.dispose();
+  });
+
+  it('reloads screen messages via reloadCurrentChat when exiting foreign audition back to an already-selected character, preserves bookmark if reloadCurrentChat is missing, and clears characterId before openGroupChat', async () => {
+    // Part A: Full P1 regression sequence:
+    // Host starts on Bob (Bob_Chat_1) -> enter Alice [Workbench_Test] -> user manually switches
+    // back to Bob and opens Bob_Chat_2 in native ST UI -> click in-place exit Alice audition!
+    const rig = createMockHostRig({
+      characterId: 1,
+      chatId: 'Bob_Chat_1',
+      aliceChat: 'Alice_Formal_Chat',
+      bobChat: 'Bob_Chat_1',
+    });
+    const assetBridge = new HostAssetBridge({
+      getContext: () => rig.context,
+      fetchImpl: rig.fetchImpl,
+    });
+    const auditionBridge = new HostAuditionBridge({
+      hostAssetBridge: assetBridge,
+      activityDebounceMs: 0,
+    });
+    const store = createWorkbenchStore({
+      storageFactory: () => createMemoryStorage(),
+      hostAssetBridge: assetBridge,
+      hostAuditionBridge: auditionBridge,
+    });
+    await store.initialize();
+    await store.bindActiveThreadToExistingCard('Alice.png');
+
+    // 1. Enter Alice [Workbench_Test] from Bob's Bob_Chat_1
+    const enterAlice = await store.enterLiveAudition();
+    expect(enterAlice.ok).toBe(true);
+    expect(rig.context.characterId).toBe(0);
+    expect(rig.context.getCurrentChatId?.()).toBe(WORKBENCH_TEST_CHAT_NAME);
+    expect(store.auditionReturnBookmark.value).toMatchObject({
+      kind: 'character',
+      originAvatar: 'Bob.png',
+      originChatId: 'Bob_Chat_1',
+      targetAvatar: 'Alice.png',
+      targetPreviousChatId: 'Alice_Formal_Chat',
+    });
+
+    // 2. Simulate user manually switching in native SillyTavern UI back to Bob and opening Bob_Chat_2
+    //    (while Alice.png's saved pointer still points to [Workbench_Test]!)
+    rig.context.characterId = 1;
+    rig.context.groupId = null;
+    rig.context.characters![1].chat = 'Bob_Chat_2';
+    rig.diskCards.get('Bob.png')!.chat = 'Bob_Chat_2';
+    rig.context.chatId = 'Bob_Chat_2';
+    rig.context.chat = [{ name: 'Bob', is_user: false, mes: 'Active conversation in Bob_Chat_2' }];
+    rig.emitEvent('chat_id_changed', 'Bob_Chat_2');
+
+    // Switch workbench binding to Bob.png and mount LiveAuditionPane to click the in-place exit button
+    await store.switchToTargetCard('Bob.png');
+    expect(store.foreignActiveAudition.value).toEqual({
+      avatar: 'Alice.png',
+      name: 'Alice',
+      source: 'bookmark',
+    });
+
+    const app = createApp(LiveAuditionPane, { store });
+    app.mount(mountEl);
+    await flushUi();
+
+    const exitForeignBtn = Array.from(mountEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('先退出「Alice」试演并返回原聊天'),
+    ) as HTMLButtonElement | undefined;
+    expect(exitForeignBtn).toBeTruthy();
+
+    // Reset call counters right before clicking so assertions target this exact exit cleanly
+    rig.calls.sequence.length = 0;
+    rig.calls.savedChatIds.length = 0;
+    rig.calls.selectCharacterCalls.length = 0;
+    const reloadCountBefore = rig.calls.reloadCurrentChatCalls;
+
+    exitForeignBtn!.click();
+    await flushUi();
+
+    // Must save Bob_Chat_2 FIRST, restore Alice -> Alice_Formal_Chat and Bob -> Bob_Chat_1,
+    // and call reloadCurrentChat() (NEVER ineffective same-character selectCharacterById!)
+    expect(rig.calls.savedChatIds).toEqual(['Bob_Chat_2']);
+    expect(rig.calls.sequence).toEqual([
+      'saveChat',
+      'merge:Alice.png:Alice_Formal_Chat',
+      'merge:Bob.png:Bob_Chat_1',
+      'reloadCurrentChat',
+    ]);
+    expect(rig.calls.reloadCurrentChatCalls).toBe(reloadCountBefore + 1);
+    expect(rig.calls.selectCharacterCalls).toHaveLength(0);
+    expect(rig.diskCards.get('Alice.png')?.chat).toBe('Alice_Formal_Chat');
+    expect(rig.diskCards.get('Bob.png')?.chat).toBe('Bob_Chat_1');
+    // Screen chatId AND chat messages MUST genuinely reflect Bob_Chat_1 (no stale Bob_Chat_2!)
+    expect(rig.context.characterId).toBe(1);
+    expect(rig.context.getCurrentChatId?.()).toBe('Bob_Chat_1');
+    expect(rig.context.chat?.[0]?.mes).toBe('Reloaded Bob_Chat_1');
+    expect(store.auditionReturnBookmark.value).toBeNull();
+    expect(localStorage.getItem('st_cw_audition_bookmark_v1')).toBeNull();
+
+    app.unmount();
+    await store.dispose();
+
+    // Part B: When host is already on the returning character (Bob) and reloadCurrentChat is missing,
+    // exitAuditionToOrigin MUST return { ok: false } without falling back to no-op selectCharacterById
+    // and MUST preserve auditionReturnBookmark intact in memory & localStorage!
+    const rigNoReload = createMockHostRig({
+      characterId: 1,
+      chatId: 'Bob_Chat_1',
+      aliceChat: 'Alice_Formal_Chat',
+      bobChat: 'Bob_Chat_1',
+    });
+    const assetBridgeB = new HostAssetBridge({
+      getContext: () => rigNoReload.context,
+      fetchImpl: rigNoReload.fetchImpl,
+    });
+    const auditionBridgeB = new HostAuditionBridge({
+      hostAssetBridge: assetBridgeB,
+      activityDebounceMs: 0,
+    });
+    const storeB = createWorkbenchStore({
+      storageFactory: () => createMemoryStorage(),
+      hostAssetBridge: assetBridgeB,
+      hostAuditionBridge: auditionBridgeB,
+    });
+    await storeB.initialize();
+    await storeB.bindActiveThreadToExistingCard('Alice.png');
+
+    const enterB = await storeB.enterLiveAudition();
+    expect(enterB.ok).toBe(true);
+    const savedBookmarkBefore = deepClone(storeB.auditionReturnBookmark.value!);
+
+    // Simulate user switching back to Bob_Chat_2 AND host missing reloadCurrentChat
+    rigNoReload.context.characterId = 1;
+    rigNoReload.context.groupId = null;
+    rigNoReload.context.characters![1].chat = 'Bob_Chat_2';
+    rigNoReload.context.chatId = 'Bob_Chat_2';
+    rigNoReload.context.chat = [{ name: 'Bob', is_user: false, mes: 'Still on Bob_Chat_2' }];
+    rigNoReload.context.reloadCurrentChat = undefined;
+    rigNoReload.emitEvent('chat_id_changed', 'Bob_Chat_2');
+
+    await storeB.switchToTargetCard('Bob.png');
+    rigNoReload.calls.selectCharacterCalls.length = 0;
+
+    const failedExit = await storeB.exitForeignLiveAudition();
+    expect(failedExit.ok).toBe(false);
+    if (!failedExit.ok) {
+      expect(failedExit.error).toContain('reloadCurrentChat');
+    }
+    expect(rigNoReload.calls.selectCharacterCalls).toHaveLength(0);
+    // Bookmark MUST remain preserved in both store and localStorage!
+    expect(storeB.auditionReturnBookmark.value).toEqual(savedBookmarkBefore);
+    expect(JSON.parse(localStorage.getItem('st_cw_audition_bookmark_v1')!)).toEqual(
+      savedBookmarkBefore,
+    );
+    await storeB.dispose();
+
+    // Part C: Returning to a group bookmark while in single-character state clears residual
+    // characterId via /closechat before calling openGroupChat(groupId, chatId)
+    const rigGroup = createMockHostRig({
+      characterId: undefined,
+      groupId: 'grp_alpha',
+      chatId: 'Group_Chat_1',
+      aliceChat: 'Alice_Formal_Chat',
+    });
+    let charIdSeenByOpenGroup: number | string | undefined = 999;
+    const origOpenGroup = rigGroup.context.openGroupChat!;
+    rigGroup.context.openGroupChat = vi.fn(async (groupId: string, chatId: string) => {
+      charIdSeenByOpenGroup = rigGroup.context.characterId;
+      await origOpenGroup(groupId, chatId);
+    });
+    const assetBridgeC = new HostAssetBridge({
+      getContext: () => rigGroup.context,
+      fetchImpl: rigGroup.fetchImpl,
+    });
+    const auditionBridgeC = new HostAuditionBridge({
+      hostAssetBridge: assetBridgeC,
+      activityDebounceMs: 0,
+    });
+
+    const enterFromGroup = await auditionBridgeC.enterWorkbenchTestChat('Alice.png');
+    expect(enterFromGroup.ok).toBe(true);
+    if (!enterFromGroup.ok) return;
+    expect(enterFromGroup.bookmark).toMatchObject({
+      kind: 'group',
+      originGroupId: 'grp_alpha',
+      originGroupChatId: 'Group_Chat_1',
+    });
+    expect(rigGroup.context.characterId).toBe(0);
+    expect(rigGroup.context.groupId).toBeNull();
+
+    rigGroup.calls.sequence.length = 0;
+    const exitToGroup = await auditionBridgeC.exitAuditionToOrigin(
+      'Alice.png',
+      enterFromGroup.bookmark ?? null,
+    );
+    expect(exitToGroup.ok).toBe(true);
+    expect(rigGroup.calls.sequence).toEqual([
+      'saveChat',
+      'merge:Alice.png:Alice_Formal_Chat',
+      'slash:/closechat',
+      'openGroupChat:grp_alpha:Group_Chat_1',
+    ]);
+    expect(charIdSeenByOpenGroup).toBeUndefined();
+    expect(rigGroup.context.groupId).toBe('grp_alpha');
+    expect(rigGroup.context.getCurrentChatId?.()).toBe('Group_Chat_1');
   });
 });

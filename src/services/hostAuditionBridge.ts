@@ -533,10 +533,64 @@ export class HostAuditionBridge {
   }
 
   /**
+   * Single unified character chat activation exit shared by `enterWorkbenchTestChat` and
+   * `exitAuditionToOrigin` (both same-card and foreign-card returns):
+   * - SillyTavern's `selectCharacterById(id)` does not call `getChat()` when
+   *   `!selected_group && String(this_chid) === String(id)`, so already-selected single characters
+   *   MUST reload via `reloadCurrentChat()` after `character.chat` is updated.
+   * - Never silently skips missing navigation APIs with optional chaining; returns `{ ok: false }`
+   *   on missing method or runtime error so callers never falsely report success or clear bookmarks.
+   */
+  private async activateCharacterLoadedChat(
+    charIdx: number,
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    const liveCtx = this.getContext();
+    if (!liveCtx) {
+      return { ok: false, error: '未检测到 SillyTavern 宿主上下文，无法加载角色聊天。' };
+    }
+
+    const isAlreadySelectedChar =
+      !liveCtx.groupId &&
+      liveCtx.characterId !== undefined &&
+      liveCtx.characterId !== null &&
+      String(liveCtx.characterId) === String(charIdx);
+
+    if (isAlreadySelectedChar) {
+      if (typeof liveCtx.reloadCurrentChat !== 'function') {
+        return {
+          ok: false,
+          error: '宿主上下文缺少 reloadCurrentChat，无法重载当前已选中角色的聊天消息。',
+        };
+      }
+      try {
+        await liveCtx.reloadCurrentChat();
+        return { ok: true };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return { ok: false, error: `重载角色聊天失败：${detail}` };
+      }
+    }
+
+    if (typeof liveCtx.selectCharacterById !== 'function') {
+      return {
+        ok: false,
+        error: '宿主上下文缺少 selectCharacterById，无法切换加载目标角色聊天。',
+      };
+    }
+    try {
+      await liveCtx.selectCharacterById(String(charIdx), { switchMenu: false });
+      return { ok: true };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: `切换加载角色聊天失败：${detail}` };
+    }
+  }
+
+  /**
    * Losslessly enters or resumes `[Workbench_Test]` for `targetAvatar` (§2.1 item 1):
    * - Guards active host RP generation and enforces pre-switch `saveChat()` check.
-   * - Merges `{ avatar, chat: '[Workbench_Test]' }`, then switches via
-   *   `selectCharacterById(idx, { switchMenu: false })` or `reloadCurrentChat()`.
+   * - Merges `{ avatar, chat: '[Workbench_Test]' }`, then switches via unified
+   *   `activateCharacterLoadedChat(targetIdx)` (`reloadCurrentChat()` or `selectCharacterById()`).
    * - NEVER calls `openCharacterChat` or `/api/characters/edit`.
    */
   public async enterWorkbenchTestChat(
@@ -584,24 +638,9 @@ export class HostAuditionBridge {
 
     await this.hostAssetBridge.updateCharacterChatPointer(targetAvatar, WORKBENCH_TEST_CHAT_NAME);
 
-    const liveCtx = this.getContext();
-    const isAlreadyOnTargetChar =
-      Boolean(liveCtx) &&
-      !liveCtx!.groupId &&
-      liveCtx!.characterId !== undefined &&
-      liveCtx!.characterId !== null &&
-      String(liveCtx!.characterId) === String(targetIdx);
-
-    if (isAlreadyOnTargetChar) {
-      if (typeof liveCtx?.reloadCurrentChat !== 'function') {
-        return { ok: false, error: '宿主上下文缺少 reloadCurrentChat，无法原地切入测试档。' };
-      }
-      await liveCtx.reloadCurrentChat();
-    } else {
-      if (typeof liveCtx?.selectCharacterById !== 'function') {
-        return { ok: false, error: '宿主上下文缺少 selectCharacterById，无法切入试演角色。' };
-      }
-      await liveCtx.selectCharacterById(String(targetIdx), { switchMenu: false });
+    const navResult = await this.activateCharacterLoadedChat(targetIdx);
+    if (!navResult.ok) {
+      return navResult;
     }
 
     return { ok: true, bookmark, message: `已进入隔离试演聊天「${WORKBENCH_TEST_CHAT_NAME}」。` };
@@ -705,7 +744,8 @@ export class HostAuditionBridge {
   /**
    * Exits `[Workbench_Test]` (retaining the test file by default unless `deleteTestChat: true`),
    * restores `targetAvatar`'s original non-test `chat` pointer via `merge-attributes`, and returns
-   * host UI cleanly to the origin bookmark (character / group / home) (§2.1 item 3).
+   * host UI cleanly to the origin bookmark (character / group / home) via unified
+   * `activateCharacterLoadedChat` / group-clean exit.
    */
   public async exitAuditionToOrigin(
     targetAvatar: string,
@@ -766,16 +806,44 @@ export class HostAuditionBridge {
     if (matchingBookmark.kind === 'group' && matchingBookmark.originGroupId) {
       const liveCtx = this.getContext();
       if (typeof liveCtx?.openGroupChat === 'function' && matchingBookmark.originGroupChatId) {
-        await liveCtx.openGroupChat(matchingBookmark.originGroupId, matchingBookmark.originGroupChatId);
-      } else {
-        await this.closeHostChatViaSlash();
+        if (!liveCtx.groupId) {
+          await this.closeHostChatViaSlash();
+        }
+        const postCloseCtx = this.getContext();
+        if (typeof postCloseCtx?.openGroupChat !== 'function') {
+          await this.closeHostChatViaSlash();
+          return {
+            ok: true,
+            bookmark: nextBookmark,
+            message: options.deleteTestChat
+              ? '已删除测试档并返回主页（宿主缺少 openGroupChat）。'
+              : '已保留测试档进度并返回主页（宿主缺少 openGroupChat）。',
+          };
+        }
+        try {
+          await postCloseCtx.openGroupChat(
+            matchingBookmark.originGroupId,
+            matchingBookmark.originGroupChatId,
+          );
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          return { ok: false, error: `切回原群聊失败：${detail}` };
+        }
+        return {
+          ok: true,
+          bookmark: nextBookmark,
+          message: options.deleteTestChat
+            ? '已删除测试档并切回原群聊。'
+            : '已保留测试档进度并切回原群聊。',
+        };
       }
+      await this.closeHostChatViaSlash();
       return {
         ok: true,
         bookmark: nextBookmark,
         message: options.deleteTestChat
-          ? '已删除测试档并切回原群聊。'
-          : '已保留测试档进度并切回原群聊。',
+          ? '已删除测试档并返回主页（原群聊入口不可用）。'
+          : '已保留测试档进度并返回主页（原群聊入口不可用）。',
       };
     }
 
@@ -786,39 +854,36 @@ export class HostAuditionBridge {
         return { ok: true, bookmark: nextBookmark, message: '已退出试演并返回主页。' };
       }
 
+      let restoreOriginChat: string;
       if (matchingBookmark.originAvatar === targetAvatar) {
-        if (!restoreTargetChat) {
-          await this.closeHostChatViaSlash();
-          return {
-            ok: true,
-            bookmark: nextBookmark,
-            message: options.deleteTestChat
-              ? '已删除测试档（该卡此前无正式聊天记录，已返回主页）。'
-              : '已保留测试档进度（该卡此前无正式聊天记录，已返回主页）。',
-          };
-        }
-        const liveCtx = this.getContext();
-        const stillOnTarget =
-          !options.deleteTestChat &&
-          Boolean(liveCtx) &&
-          !liveCtx!.groupId &&
-          liveCtx!.characterId !== undefined &&
-          liveCtx!.characterId !== null &&
-          String(liveCtx!.characterId) === String(originIdx);
-        if (stillOnTarget && typeof liveCtx?.reloadCurrentChat === 'function') {
-          await liveCtx.reloadCurrentChat();
-        } else {
-          await liveCtx?.selectCharacterById?.(String(originIdx), { switchMenu: false });
-        }
+        restoreOriginChat = restoreTargetChat;
       } else {
-        const originChat = normalizeChatName(matchingBookmark.originChatId);
-        if (originChat && originChat !== WORKBENCH_TEST_CHAT_NAME) {
+        restoreOriginChat = await this.resolveFallbackNonTestChat(
+          matchingBookmark.originAvatar,
+          matchingBookmark.originChatId,
+        );
+        if (restoreOriginChat) {
           await this.hostAssetBridge.updateCharacterChatPointer(
             matchingBookmark.originAvatar,
-            originChat,
+            restoreOriginChat,
           );
         }
-        await this.getContext()?.selectCharacterById?.(String(originIdx), { switchMenu: false });
+      }
+
+      if (!restoreOriginChat) {
+        await this.closeHostChatViaSlash();
+        return {
+          ok: true,
+          bookmark: nextBookmark,
+          message: options.deleteTestChat
+            ? '已删除测试档（该卡此前无正式聊天记录，已返回主页）。'
+            : '已保留测试档进度（该卡此前无正式聊天记录，已返回主页）。',
+        };
+      }
+
+      const navResult = await this.activateCharacterLoadedChat(originIdx);
+      if (!navResult.ok) {
+        return navResult;
       }
 
       return {

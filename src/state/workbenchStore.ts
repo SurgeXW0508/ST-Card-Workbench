@@ -273,25 +273,23 @@ function parseStoredAuditionBookmark(raw: string | null): AuditionReturnBookmark
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const obj = parsed as Record<string, unknown>;
-    const kind = obj.kind;
-    if (kind !== 'home' && kind !== 'character' && kind !== 'group') return null;
+    const rawKind = obj.kind;
+    if (rawKind !== 'home' && rawKind !== 'character' && rawKind !== 'group') return null;
     if (typeof obj.targetAvatar !== 'string' || !obj.targetAvatar.trim()) return null;
 
+    // Legacy 'group' bookmarks normalize safely to 'home' while preserving targetPreviousChatId.
+    const kind: AuditionReturnBookmark['kind'] = rawKind === 'character' ? 'character' : 'home';
     const bookmark: AuditionReturnBookmark = {
       kind,
       targetAvatar: obj.targetAvatar,
     };
-    if (typeof obj.originAvatar === 'string' && obj.originAvatar) {
-      bookmark.originAvatar = obj.originAvatar;
-    }
-    if (typeof obj.originChatId === 'string' && obj.originChatId) {
-      bookmark.originChatId = obj.originChatId;
-    }
-    if (typeof obj.originGroupId === 'string' && obj.originGroupId) {
-      bookmark.originGroupId = obj.originGroupId;
-    }
-    if (typeof obj.originGroupChatId === 'string' && obj.originGroupChatId) {
-      bookmark.originGroupChatId = obj.originGroupChatId;
+    if (kind === 'character') {
+      if (typeof obj.originAvatar === 'string' && obj.originAvatar) {
+        bookmark.originAvatar = obj.originAvatar;
+      }
+      if (typeof obj.originChatId === 'string' && obj.originChatId) {
+        bookmark.originChatId = obj.originChatId;
+      }
     }
     if (typeof obj.targetPreviousChatId === 'string' && obj.targetPreviousChatId) {
       bookmark.targetPreviousChatId = obj.targetPreviousChatId;

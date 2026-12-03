@@ -28,11 +28,9 @@ export function assertWorkbenchTestChatFile(chatFile: string): void {
 }
 
 export interface AuditionReturnBookmark {
-  kind: 'home' | 'character' | 'group';
+  kind: 'home' | 'character';
   originAvatar?: string;
   originChatId?: string;
-  originGroupId?: string;
-  originGroupChatId?: string;
   targetAvatar: string;
   targetPreviousChatId?: string;
 }
@@ -245,29 +243,8 @@ export class HostAuditionBridge {
           ? existing.targetPreviousChatId
           : undefined;
 
-    if (!ctx) {
+    if (!ctx || ctx.groupId) {
       return { kind: 'home', targetAvatar, targetPreviousChatId };
-    }
-
-    if (ctx.groupId) {
-      const groupId = String(ctx.groupId);
-      const groupObj = Array.isArray(ctx.groups)
-        ? ctx.groups.find((g) => String(g?.id) === groupId)
-        : undefined;
-      const originGroupChatId = normalizeChatName(
-        typeof ctx.chatId === 'string' && ctx.chatId
-          ? ctx.chatId
-          : typeof groupObj?.chat_id === 'string'
-            ? groupObj.chat_id
-            : '',
-      );
-      return {
-        kind: 'group',
-        originGroupId: groupId,
-        originGroupChatId: originGroupChatId || undefined,
-        targetAvatar,
-        targetPreviousChatId,
-      };
     }
 
     const activeChar = this.hostAssetBridge.getActiveHostCharacter();
@@ -744,8 +721,8 @@ export class HostAuditionBridge {
   /**
    * Exits `[Workbench_Test]` (retaining the test file by default unless `deleteTestChat: true`),
    * restores `targetAvatar`'s original non-test `chat` pointer via `merge-attributes`, and returns
-   * host UI cleanly to the origin bookmark (character / group / home) via unified
-   * `activateCharacterLoadedChat` / group-clean exit.
+   * host UI cleanly to the origin bookmark (character via unified `activateCharacterLoadedChat`,
+   * or safe `/closechat` home exit for home/group origins).
    */
   public async exitAuditionToOrigin(
     targetAvatar: string,
@@ -792,7 +769,7 @@ export class HostAuditionBridge {
 
     await this.hostAssetBridge.updateCharacterChatPointer(targetAvatar, restoreTargetChat);
 
-    if (!matchingBookmark || matchingBookmark.kind === 'home') {
+    if (!matchingBookmark || matchingBookmark.kind !== 'character') {
       await this.closeHostChatViaSlash();
       return {
         ok: true,
@@ -800,50 +777,6 @@ export class HostAuditionBridge {
         message: options.deleteTestChat
           ? '已删除测试档、恢复角色聊天指针并返回酒馆主页。'
           : '已保留测试档进度、恢复角色聊天指针并返回酒馆主页。',
-      };
-    }
-
-    if (matchingBookmark.kind === 'group' && matchingBookmark.originGroupId) {
-      const liveCtx = this.getContext();
-      if (typeof liveCtx?.openGroupChat === 'function' && matchingBookmark.originGroupChatId) {
-        if (!liveCtx.groupId) {
-          await this.closeHostChatViaSlash();
-        }
-        const postCloseCtx = this.getContext();
-        if (typeof postCloseCtx?.openGroupChat !== 'function') {
-          await this.closeHostChatViaSlash();
-          return {
-            ok: true,
-            bookmark: nextBookmark,
-            message: options.deleteTestChat
-              ? '已删除测试档并返回主页（宿主缺少 openGroupChat）。'
-              : '已保留测试档进度并返回主页（宿主缺少 openGroupChat）。',
-          };
-        }
-        try {
-          await postCloseCtx.openGroupChat(
-            matchingBookmark.originGroupId,
-            matchingBookmark.originGroupChatId,
-          );
-        } catch (err) {
-          const detail = err instanceof Error ? err.message : String(err);
-          return { ok: false, error: `切回原群聊失败：${detail}` };
-        }
-        return {
-          ok: true,
-          bookmark: nextBookmark,
-          message: options.deleteTestChat
-            ? '已删除测试档并切回原群聊。'
-            : '已保留测试档进度并切回原群聊。',
-        };
-      }
-      await this.closeHostChatViaSlash();
-      return {
-        ok: true,
-        bookmark: nextBookmark,
-        message: options.deleteTestChat
-          ? '已删除测试档并返回主页（原群聊入口不可用）。'
-          : '已保留测试档进度并返回主页（原群聊入口不可用）。',
       };
     }
 

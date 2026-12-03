@@ -256,7 +256,6 @@ export interface SillyTavernContext {
   selectCharacterById?: (id: number | string, options?: { switchMenu?: boolean }) => Promise<void>;
   reloadCurrentChat?: () => Promise<void>;
   saveChat?: () => Promise<boolean | void>;
-  openGroupChat?: (groupId: string, chatId: string) => Promise<void>;
   executeSlashCommandsWithOptions?: (
     command: string,
     options?: Record<string, unknown>,

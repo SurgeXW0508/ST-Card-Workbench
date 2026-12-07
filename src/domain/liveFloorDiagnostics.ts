@@ -49,6 +49,8 @@ export interface LiveAuditionDiagnosticPackParams {
   dryRunReport?: WorldInfoDryRunReport | null;
   userNote?: string;
   maxChars?: number;
+  /** Phase 5A: when true, disables diagnostic summary truncation */
+  unlimited?: boolean;
 }
 
 const UPDATE_VAR_BLOCK_RE = /<UpdateVariable\b[^>]*>([\s\S]*?)<\/UpdateVariable>/gi;
@@ -363,10 +365,18 @@ export function analyzeLiveFloor(
  * Formats a strictly character-budgeted diagnostic summary from live audition floor + World Info
  * dry-run results ready to insert/send into the authoring chat (§1.2 item 4 & §2.3 item 2).
  */
+export const DEFAULT_DIAGNOSTICS_MAX_CHARS = 6000;
+
 export function formatLiveAuditionDiagnosticsForChat(
   params: LiveAuditionDiagnosticPackParams,
 ): string {
-  const maxChars = Math.max(600, params.maxChars ?? 2400);
+  const isUnlimited =
+    Boolean(params.unlimited) ||
+    params.maxChars === 0 ||
+    params.maxChars === Infinity;
+  const maxChars = isUnlimited
+    ? Number.POSITIVE_INFINITY
+    : Math.max(600, params.maxChars ?? DEFAULT_DIAGNOSTICS_MAX_CHARS);
   const { analysis, dryRunReport } = params;
   const lines: string[] = [
     '我在实机试演现场抓取到以下运行诊断，请帮我定位原因并给出最小 `<cw_patch>` 修复提案：',
@@ -381,7 +391,8 @@ export function formatLiveAuditionDiagnosticsForChat(
 
     if (f.updateVariableBlocks.length > 0) {
       const joined = f.updateVariableBlocks.join('\n').trim();
-      const clipped = joined.length > 520 ? `${joined.slice(0, 520)}\n…(已截断)` : joined;
+      const blockCap = isUnlimited ? Number.POSITIVE_INFINITY : Math.max(520, Math.floor(maxChars * 0.35));
+      const clipped = joined.length > blockCap ? `${joined.slice(0, blockCap)}\n…(已截断)` : joined;
       lines.push('- 本楼 `<UpdateVariable>` 原文：');
       lines.push('```xml');
       lines.push(clipped);
@@ -396,11 +407,12 @@ export function formatLiveAuditionDiagnosticsForChat(
           ? `对比第 #${analysis.previousVarFloorIndex} 楼`
           : '初始楼层状态';
       lines.push(`- 楼层变量变化 Diff（${baseLabel}，共 ${analysis.varDiffs.length} 项）：`);
-      for (const d of analysis.varDiffs.slice(0, 14)) {
+      const diffLimit = isUnlimited ? analysis.varDiffs.length : 30;
+      for (const d of analysis.varDiffs.slice(0, diffLimit)) {
         lines.push(`  * ${d.summaryLine}`);
       }
-      if (analysis.varDiffs.length > 14) {
-        lines.push(`  * …其余 ${analysis.varDiffs.length - 14} 项已省略`);
+      if (analysis.varDiffs.length > diffLimit) {
+        lines.push(`  * …其余 ${analysis.varDiffs.length - diffLimit} 项已省略`);
       }
     } else if (f.statData) {
       lines.push('- 楼层变量变化 Diff：相对上一有效楼层无变化');
@@ -410,7 +422,8 @@ export function formatLiveAuditionDiagnosticsForChat(
 
     if (analysis.anomalies.length > 0) {
       lines.push('- 检测到的异常与 Schema 校验告警：');
-      for (const a of analysis.anomalies.slice(0, 8)) {
+      const anomalyLimit = isUnlimited ? analysis.anomalies.length : 16;
+      for (const a of analysis.anomalies.slice(0, anomalyLimit)) {
         lines.push(`  * ${a}`);
       }
     }
@@ -430,27 +443,30 @@ export function formatLiveAuditionDiagnosticsForChat(
     lines.push(
       `- 最近一次世界书干跑摘要（${modeLabel}）：主书「${dryRunReport.primaryWorldbookName || '未绑定'}」命中 ${primaryHits.length} 条 / ${dryRunReport.primaryTotalChars} 字（宿主已挂载全局世界书 ${dryRunReport.mountedGlobalWorldbooks.length} 本${dryRunReport.chatBoundWorldbook ? `，聊天绑定书：${dryRunReport.chatBoundWorldbook}` : ''}）`,
     );
+    const hitLimit = isUnlimited ? primaryHits.length : 20;
     if (primaryHits.length > 0) {
       const hitNames = primaryHits
-        .slice(0, 8)
+        .slice(0, hitLimit)
         .map((i) => `[${i.slotBadge}] ${i.comment}(#${i.uid})`)
         .join('、');
-      lines.push(`  * 主书命中：${hitNames}${primaryHits.length > 8 ? ` 等共 ${primaryHits.length} 条` : ''}`);
+      lines.push(`  * 主书命中：${hitNames}${primaryHits.length > hitLimit ? ` 等共 ${primaryHits.length} 条` : ''}`);
     }
+    const missLimit = isUnlimited ? primaryMissed.length : 12;
     if (primaryMissed.length > 0) {
       const missNames = primaryMissed
-        .slice(0, 5)
+        .slice(0, missLimit)
         .map((i) => `${i.comment}(#${i.uid})`)
         .join('、');
-      lines.push(`  * 主书未命中绿灯：${missNames}${primaryMissed.length > 5 ? ` 等共 ${primaryMissed.length} 条` : ''}`);
+      lines.push(`  * 主书未命中绿灯：${missNames}${primaryMissed.length > missLimit ? ` 等共 ${primaryMissed.length} 条` : ''}`);
     }
   }
 
   if (params.userNote?.trim()) {
-    lines.push(`- 作者补充说明：${params.userNote.trim().slice(0, 300)}`);
+    const noteLimit = isUnlimited ? Number.POSITIVE_INFINITY : 600;
+    lines.push(`- 作者补充说明：${params.userNote.trim().slice(0, noteLimit)}`);
   }
 
   const full = lines.join('\n');
-  if (full.length <= maxChars) return full;
+  if (isUnlimited || full.length <= maxChars) return full;
   return `${full.slice(0, maxChars - 18)}\n…（诊断摘要已按上限裁剪）`;
 }

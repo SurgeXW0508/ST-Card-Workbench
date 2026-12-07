@@ -1,6 +1,8 @@
 import type {
   AuthoringMode,
   CardBinding,
+  ReferenceDocAttachment,
+  ReferenceDocFileType,
   StagingDiffItem,
   ThreadDocument,
   ThreadsIndexDocument,
@@ -94,10 +96,44 @@ export function backfillPendingDiffTargetAvatar(
   }
 }
 
+const VALID_ATTACHMENT_TYPES = new Set<ReferenceDocFileType>(['txt', 'md', 'csv', 'docx']);
+
+export function normalizeMessageAttachments(
+  raw: unknown,
+): ReferenceDocAttachment[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: ReferenceDocAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== 'string' || !rec.id.trim()) continue;
+    if (typeof rec.fileName !== 'string' || !rec.fileName.trim()) continue;
+    if (typeof rec.content !== 'string') continue;
+    const ft = typeof rec.fileType === 'string' && VALID_ATTACHMENT_TYPES.has(rec.fileType as ReferenceDocFileType)
+      ? (rec.fileType as ReferenceDocFileType)
+      : 'txt';
+    const att: ReferenceDocAttachment = {
+      id: rec.id.trim(),
+      fileName: rec.fileName.trim(),
+      fileType: ft,
+      charCount: typeof rec.charCount === 'number' && Number.isFinite(rec.charCount) ? rec.charCount : rec.content.length,
+      content: rec.content,
+    };
+    if (typeof rec.encoding === 'string' && rec.encoding.trim()) {
+      att.encoding = rec.encoding.trim();
+    }
+    if (typeof rec.collapsed === 'boolean') {
+      att.collapsed = rec.collapsed;
+    }
+    out.push(att);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 /**
  * Pure normalization applied on every load and import path:
  * converts any stale `'streaming'` message status to `'stopped'` while carrying through
- * all Phase 2 optional fields (`kind`, `readSummary`, `readTurnRootId`, `patchSummary`, `protocolNotice`).
+ * all Phase 2 & Phase 5A optional fields.
  */
 export function normalizeThreadMessages(
   messages: readonly WorkbenchMessage[],
@@ -119,6 +155,11 @@ export function normalizeThreadMessages(
     if (typeof msg.readTurnRootId === 'string') out.readTurnRootId = msg.readTurnRootId;
     if (typeof msg.patchSummary === 'string') out.patchSummary = msg.patchSummary;
     if (typeof msg.protocolNotice === 'string') out.protocolNotice = msg.protocolNotice;
+    if (typeof msg.collapsedInContext === 'boolean') out.collapsedInContext = msg.collapsedInContext;
+    if (typeof msg.finishReason === 'string' && msg.finishReason.trim()) out.finishReason = msg.finishReason.trim();
+    if (msg.truncatedByLength === true) out.truncatedByLength = true;
+    const attachments = normalizeMessageAttachments(msg.attachments);
+    if (attachments) out.attachments = attachments;
     return out;
   });
 }
@@ -150,6 +191,12 @@ export function normalizeThreadDocument(raw: ThreadDocument): ThreadDocument {
   if (stagingDiff !== undefined) {
     backfillPendingDiffTargetAvatar(stagingDiff, boundCard?.avatar);
     normalized.stagingDiff = stagingDiff;
+  }
+
+  if (raw.activeBlueprintId === null) {
+    normalized.activeBlueprintId = null;
+  } else if (typeof raw.activeBlueprintId === 'string' && raw.activeBlueprintId.trim()) {
+    normalized.activeBlueprintId = raw.activeBlueprintId.trim();
   }
 
   return normalized;

@@ -1,15 +1,19 @@
 import type {
   AssembledPromptItem,
   AssembledPromptResult,
+  AuthoringBlueprint,
   PresetLensProfile,
   PresetSnapshot,
   PromptPack,
   PromptPlacement,
+  ReferenceDocAttachment,
   RolePrompt,
   WorkbenchMessage,
 } from '@/types';
 import { classifyPresetPrompts } from './presetLens';
 import { compressHistoricalPatchBlocks } from './protocolParser';
+
+export const DEFAULT_RETAIN_RECENT_READ_TURNS = 4;
 
 export interface AssemblePromptInput {
   presetSnapshot: PresetSnapshot | null | undefined;
@@ -17,12 +21,26 @@ export interface AssemblePromptInput {
   promptPacks: readonly PromptPack[];
   threadHistory: readonly WorkbenchMessage[];
   currentUserInput?: string;
-  /** Phase 2: resident read-only card catalog text (injected only when bound) */
-  residentCardCatalog?: string;
-  /** Phase 2: built-in read/patch protocol guide (injected only when bound) */
+  /** Phase 5A: pending reference documents attached to the current unsent user input */
+  currentAttachments?: readonly ReferenceDocAttachment[];
+  /** Slot 3: static built-in read/patch protocol guide (placed BEFORE Slot 4 for Prefix Cache hit) */
   protocolGuide?: string;
-  /** Phase 2: root user message ID of the currently running read continuation chain */
+  /** Slot 4a: optional Confirmed Scratchpad consensus block */
+  confirmedScratchpad?: string;
+  /** Slot 4b: resident read-only card catalog text (injected only when bound) */
+  residentCardCatalog?: string;
+  /** Slot 6a: optional thread-mounted Authoring Blueprint (injected before after_history packs) */
+  activeBlueprint?: Pick<AuthoringBlueprint, 'name' | 'content'> | null;
+  /** Root user message ID of the currently running read continuation chain */
   activeReadChainRootId?: string;
+  /**
+   * Phase 5A: Number of recent user turns whose `<cw_read>` bodies stay expanded by default.
+   * `null` / `Infinity` retains all non-manually-folded `<cw_read>` bodies; `0` folds all non-active ones.
+   * Defaults to `4` (never silently folding the immediately previous turn).
+   */
+  retainRecentReadTurns?: number | null;
+  /** Phase 5A: Message ID whose raw `<cw_patch>` should NOT be compressed (used during one-click continue) */
+  preservePatchMessageId?: string;
 }
 
 const CJK_REGEX = /[\u3000-\u9fff\uac00-\ud7af\uf900-\ufaff]/g;
@@ -71,15 +89,108 @@ function pushItem(
 }
 
 /**
- * Deterministically assembles ordered Chat Completion messages for `ChatCompletionService`:
- * 1. Preset Pre-History Prompts
- * 2. `before_history` Prompt Packs (sorted by `order` asc)
- * 3. Resident Card Catalog & Protocol Guide (when active thread is bound to a card)
- * 4. Completed Thread History messages (compressing historical `read_result` and `<cw_patch>` blocks)
- * 5. `after_history` Prompt Packs (sorted by `order` asc)
- * 6. Current User Input (when non-empty)
- * 7. Preset Post-History / Tail Prompts (`after chatHistory` + `in_chat` sorted by depth desc, order asc)
- * 8. `post_user` Prompt Packs (sorted by `order` asc)
+ * Formats a user message with its optional local reference document attachments.
+ */
+export function formatMessageWithAttachments(
+  baseText: string,
+  attachments?: readonly ReferenceDocAttachment[],
+): string {
+  if (!Array.isArray(attachments) || attachments.length === 0) {
+    return baseText;
+  }
+  const blocks: string[] = [];
+  if (baseText.trim().length > 0) {
+    blocks.push(baseText);
+  }
+  for (const att of attachments) {
+    if (!att || typeof att.content !== 'string') continue;
+    const encLabel = att.encoding ? `, ${att.encoding}` : '';
+    if (att.collapsed) {
+      blocks.push(
+        `[参考文档附件已折叠: ${att.fileName} (${att.charCount} 字${encLabel})；如需全文请展开附件或调 <cw_read> target="archived_history" 回查]`,
+      );
+    } else {
+      blocks.push(
+        `[参考文档附件: ${att.fileName} (${att.charCount} 字${encLabel})]\n${att.content}\n[/参考文档附件]`,
+      );
+    }
+  }
+  return blocks.join('\n\n');
+}
+
+/**
+ * Computes the message index cutoff for retaining recent `<cw_read>` turns.
+ * Any `read_result` at index >= cutoff stays expanded by default unless manually folded.
+ */
+export function computeReadRetentionCutoffIndex(
+  threadHistory: readonly WorkbenchMessage[],
+  retainRecentReadTurns: number | null | undefined,
+): number {
+  if (retainRecentReadTurns === null || retainRecentReadTurns === Infinity) {
+    return 0;
+  }
+  const keepTurns =
+    typeof retainRecentReadTurns === 'number' && Number.isFinite(retainRecentReadTurns)
+      ? Math.max(0, Math.floor(retainRecentReadTurns))
+      : DEFAULT_RETAIN_RECENT_READ_TURNS;
+
+  if (keepTurns === 0) {
+    return threadHistory.length;
+  }
+
+  const userTurnIndices: number[] = [];
+  for (let i = 0; i < threadHistory.length; i++) {
+    const m = threadHistory[i];
+    if (m && m.role === 'user' && m.kind !== 'read_result') {
+      userTurnIndices.push(i);
+    }
+  }
+
+  if (userTurnIndices.length <= keepTurns) {
+    return 0;
+  }
+  return userTurnIndices[userTurnIndices.length - keepTurns];
+}
+
+/**
+ * Determines whether a specific `read_result` message at `index` is currently folded in prompt context.
+ * Shared by `assembleOrderedPrompts` and `MessageItem.vue` for 100% UI/prompt parity.
+ */
+export function isReadResultFoldedInContext(
+  threadHistory: readonly WorkbenchMessage[],
+  index: number,
+  options: {
+    activeReadChainRootId?: string;
+    retainRecentReadTurns?: number | null;
+  } = {},
+): boolean {
+  const msg = threadHistory[index];
+  if (!msg || msg.kind !== 'read_result') return false;
+
+  const inActiveChain =
+    Boolean(options.activeReadChainRootId) &&
+    msg.readTurnRootId === options.activeReadChainRootId;
+  if (inActiveChain) return false;
+
+  // Explicit user toggle overrides automatic window
+  if (msg.collapsedInContext === true) return true;
+  if (msg.collapsedInContext === false) return false;
+
+  const cutoff = computeReadRetentionCutoffIndex(threadHistory, options.retainRecentReadTurns);
+  return index < cutoff;
+}
+
+/**
+ * Deterministically assembles ordered Chat Completion messages in strict 7-layer ascending volatility
+ * order (Phase 5A §2.1) to maximize API Prefix Cache hit rate:
+ *
+ * - Slot 1: Preset Pre-History Prompts
+ * - Slot 2: `before_history` Prompt Packs (sorted by `order` asc)
+ * - Slot 3: Static Built-in Protocol Guide (moved BEFORE Slot 4 to lock Prefix Cache on Slots 1+2+3)
+ * - Slot 4: Dynamic Workspace Anchor — Confirmed Scratchpad (optional) + Resident Card Catalog
+ * - Slot 5: Completed Thread History (retaining recent `<cw_read>` turns + manual fold/expand + reference doc attachments)
+ * - Slot 6: Task & Experience Layer — Active Authoring Blueprint + `after_history` Prompt Packs
+ * - Slot 7: Tail Control — Current User Input (+ attachments) → Preset Post-History/in_chat → `post_user` Prompt Packs
  */
 export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPromptResult {
   const {
@@ -88,16 +199,21 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
     promptPacks,
     threadHistory,
     currentUserInput = '',
-    residentCardCatalog,
+    currentAttachments,
     protocolGuide,
+    confirmedScratchpad,
+    residentCardCatalog,
+    activeBlueprint,
     activeReadChainRootId,
+    retainRecentReadTurns = DEFAULT_RETAIN_RECENT_READ_TURNS,
+    preservePatchMessageId,
   } = input;
 
   const items: AssembledPromptItem[] = [];
   const selectedIds = new Set<string>(lensProfile?.selectedPromptIds ?? []);
   const classifiedPreset = classifyPresetPrompts(presetSnapshot);
 
-  // 1. Preset Pre-History Prompts
+  // Slot 1: Preset Pre-History Prompts
   for (const entry of classifiedPreset.preHistory) {
     if (!selectedIds.has(entry.id)) continue;
     if (entry.content.trim().length === 0) continue;
@@ -111,7 +227,7 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
     });
   }
 
-  // 2. `before_history` Prompt Packs
+  // Slot 2: `before_history` Prompt Packs
   for (const pack of getSortedActivePacks(promptPacks, 'before_history')) {
     pushItem(items, {
       role: pack.role,
@@ -119,11 +235,35 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       source: 'pack_before_history',
       sourceBadge: 'Pack',
       sourceName: pack.name,
-      placementLabel: 'Before History',
+      placementLabel: 'Slot 2 · Before History',
     });
   }
 
-  // 2.5 Resident Card Catalog & Built-in Protocol Guide (card-bound threads only)
+  // Slot 3: Static Built-in Protocol Guide (locked before dynamic Slot 4 for Prefix Cache!)
+  if (typeof protocolGuide === 'string' && protocolGuide.trim().length > 0) {
+    pushItem(items, {
+      role: 'system',
+      content: protocolGuide,
+      source: 'protocol_guide',
+      sourceBadge: 'Protocol',
+      sourceName: '工作台读写协议与手册目录',
+      placementLabel: 'Slot 3 · Static Protocol',
+    });
+  }
+
+  // Slot 4a: Optional Confirmed Scratchpad
+  if (typeof confirmedScratchpad === 'string' && confirmedScratchpad.trim().length > 0) {
+    pushItem(items, {
+      role: 'system',
+      content: confirmedScratchpad,
+      source: 'confirmed_scratchpad',
+      sourceBadge: 'Scratchpad',
+      sourceName: '草稿本 · 已拍板共识 (Confirmed)',
+      placementLabel: 'Slot 4 · Confirmed',
+    });
+  }
+
+  // Slot 4b: Resident Card Catalog (card-bound threads only)
   if (typeof residentCardCatalog === 'string' && residentCardCatalog.trim().length > 0) {
     pushItem(items, {
       role: 'system',
@@ -131,26 +271,18 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       source: 'card_catalog',
       sourceBadge: 'Card',
       sourceName: '绑定角色卡常驻目录',
-      placementLabel: 'Card Catalog',
+      placementLabel: 'Slot 4 · Card Catalog',
     });
   }
 
-  if (typeof protocolGuide === 'string' && protocolGuide.trim().length > 0) {
-    pushItem(items, {
-      role: 'system',
-      content: protocolGuide,
-      source: 'protocol_guide',
-      sourceBadge: 'Protocol',
-      sourceName: '工作台读写协议说明',
-      placementLabel: 'Protocol Guide',
-    });
-  }
+  // Slot 5: Thread History (completed non-empty messages only)
+  const retentionCutoff = computeReadRetentionCutoffIndex(threadHistory, retainRecentReadTurns);
 
-  // 3. Thread History (completed non-empty messages only, with Phase 2 history compression)
   threadHistory.forEach((msg, index) => {
     if (!msg || typeof msg.content !== 'string') return;
     if (msg.status === 'error' || msg.status === 'streaming') return;
-    if (msg.content.trim().length === 0) return;
+    const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
+    if (msg.content.trim().length === 0 && !hasAttachments) return;
 
     let effectiveContent = msg.content;
     let sourceName = `消息 #${index + 1}`;
@@ -159,14 +291,26 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       const inActiveChain =
         Boolean(activeReadChainRootId) &&
         msg.readTurnRootId === activeReadChainRootId;
-      if (!inActiveChain) {
-        effectiveContent = `[历史按需查阅已折叠：${msg.readSummary || '曾查阅绑定角色卡正文'}；如需最新内容请重新发起 <cw_read>]`;
+      const shouldFold =
+        !inActiveChain &&
+        (msg.collapsedInContext === true ||
+          (msg.collapsedInContext !== false && index < retentionCutoff));
+
+      if (shouldFold) {
+        effectiveContent = `[历史按需查阅已折叠：${msg.readSummary || '曾查阅绑定角色卡正文'}；如需回查可展开消息或调 <cw_read> archived_history / 重新查阅]`;
         sourceName = `查阅记录(已折叠) #${index + 1}`;
       } else {
-        sourceName = `查阅回填(本轮) #${index + 1}`;
+        sourceName = inActiveChain
+          ? `查阅回填(本轮) #${index + 1}`
+          : `查阅回填(保留) #${index + 1}`;
       }
     } else if (msg.role === 'assistant') {
-      effectiveContent = compressHistoricalPatchBlocks(msg.content, msg.patchSummary);
+      effectiveContent =
+        preservePatchMessageId && msg.id === preservePatchMessageId
+          ? msg.content
+          : compressHistoricalPatchBlocks(msg.content, msg.patchSummary);
+    } else if (msg.role === 'user' && hasAttachments) {
+      effectiveContent = formatMessageWithAttachments(msg.content, msg.attachments);
     }
 
     pushItem(items, {
@@ -175,11 +319,23 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       source: 'history',
       sourceBadge: 'History',
       sourceName,
-      placementLabel: 'History',
+      placementLabel: 'Slot 5 · History',
     });
   });
 
-  // 4. `after_history` Prompt Packs
+  // Slot 6a: Active Authoring Blueprint (thread-mounted)
+  if (activeBlueprint && typeof activeBlueprint.content === 'string' && activeBlueprint.content.trim().length > 0) {
+    pushItem(items, {
+      role: 'system',
+      content: `[当前挂载制卡经验配方 — ${activeBlueprint.name}]\n${activeBlueprint.content}`,
+      source: 'blueprint',
+      sourceBadge: 'Blueprint',
+      sourceName: activeBlueprint.name,
+      placementLabel: 'Slot 6 · Blueprint',
+    });
+  }
+
+  // Slot 6b: `after_history` Prompt Packs
   for (const pack of getSortedActivePacks(promptPacks, 'after_history')) {
     pushItem(items, {
       role: pack.role,
@@ -187,23 +343,24 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       source: 'pack_after_history',
       sourceBadge: 'Pack',
       sourceName: pack.name,
-      placementLabel: 'After History',
+      placementLabel: 'Slot 6 · After History',
     });
   }
 
-  // 5. Current User Input
-  if (currentUserInput.trim().length > 0) {
+  // Slot 7a: Current User Input (+ pending reference attachments)
+  const effectiveUserTurn = formatMessageWithAttachments(currentUserInput, currentAttachments);
+  if (effectiveUserTurn.trim().length > 0) {
     pushItem(items, {
       role: 'user',
-      content: currentUserInput,
+      content: effectiveUserTurn,
       source: 'user_input',
       sourceBadge: 'User',
       sourceName: '当前用户输入',
-      placementLabel: 'Current Turn',
+      placementLabel: 'Slot 7 · Current Turn',
     });
   }
 
-  // 6. Preset Post-History / Tail Prompts
+  // Slot 7b: Preset Post-History / Tail Prompts
   for (const entry of classifiedPreset.postHistory) {
     if (!selectedIds.has(entry.id)) continue;
     if (entry.content.trim().length === 0) continue;
@@ -217,7 +374,7 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
     });
   }
 
-  // 7. `post_user` Prompt Packs
+  // Slot 7c: `post_user` Prompt Packs
   for (const pack of getSortedActivePacks(promptPacks, 'post_user')) {
     pushItem(items, {
       role: pack.role,
@@ -225,7 +382,7 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       source: 'pack_post_user',
       sourceBadge: 'Pack',
       sourceName: pack.name,
-      placementLabel: 'Post User',
+      placementLabel: 'Slot 7 · Post User',
     });
   }
 

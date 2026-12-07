@@ -8,16 +8,29 @@ const props = defineProps<{
   message: WorkbenchMessage;
   isBusy: boolean;
   hasBoundCard?: boolean;
+  isReadFolded?: boolean;
+  linkedDiff?: {
+    totalCount: number;
+    pendingCount: number;
+    appliedCount: number;
+    conflictCount: number;
+    hasShrinkWarning: boolean;
+  } | null;
+  bubbleApplyStatus?: { type: 'info' | 'warn' | 'danger'; text: string } | null;
 }>();
 
 const emit = defineEmits<{
   (e: 'edit', messageId: string, content: string): void;
   (e: 'delete', messageId: string): void;
   (e: 'regenerate', messageId: string): void;
+  (e: 'continue', messageId: string): void;
   (e: 'pin', message: WorkbenchMessage): void;
   (e: 'organize-patch', content: string): void;
   (e: 'quick-fill', target: 'description' | 'greeting_new' | 'worldbook_new', content: string): void;
   (e: 'open-diff-tab'): void;
+  (e: 'toggle-read-collapse', messageId: string): void;
+  (e: 'toggle-attachment-collapse', messageId: string, attachmentId: string): void;
+  (e: 'quick-apply-diff', messageId: string): void;
 }>();
 
 const isEditing = ref(false);
@@ -106,12 +119,31 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
 </script>
 
 <template>
-  <!-- Collapsed Read-Result Record (§2.3 item 4) -->
+  <!-- Collapsed Read-Result Record (§2.3 item 4 & Phase 5A context collapse toggle) -->
   <article v-if="isReadResult" class="st-cw-msg st-cw-msg--read-result">
     <details class="st-cw-read-accordion">
       <summary class="st-cw-read-summary">
         <span class="st-cw-badge st-cw-badge--accent">📖 查阅记录</span>
+        <span
+          class="st-cw-badge"
+          :class="isReadFolded ? '' : 'st-cw-badge--success'"
+          :title="
+            isReadFolded
+              ? '当前在后续请求中仅发简短占位摘要；点击右侧按钮可展开全文进上下文'
+              : '当前完整保留在后续请求的上下文中；点击右侧按钮可手动折叠省 Token'
+          "
+        >
+          {{ isReadFolded ? '上下文: 已折叠' : '上下文: 完整保留' }}
+        </span>
         <span style="flex: 1 1 auto;">{{ message.readSummary || '已回填只读角色卡数据' }}</span>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+          :disabled="isBusy"
+          @click.stop.prevent="emit('toggle-read-collapse', message.id)"
+        >
+          {{ isReadFolded ? '📖 展开进上下文' : '📥 折叠出上下文' }}
+        </button>
         <button
           type="button"
           class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
@@ -288,6 +320,37 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
         </div>
       </div>
 
+      <!-- Reference Document Attachments (Phase 5A §3.1 item 5) -->
+      <div v-if="message.attachments && message.attachments.length > 0" class="st-cw-attachments-list">
+        <details
+          v-for="att in message.attachments"
+          :key="att.id"
+          class="st-cw-attachment-card"
+        >
+          <summary class="st-cw-read-summary">
+            <span class="st-cw-badge st-cw-badge--accent">📄 {{ att.fileName }}</span>
+            <span class="st-cw-badge">{{ att.fileType.toUpperCase() }}</span>
+            <span class="st-cw-badge">{{ att.charCount.toLocaleString() }} 字</span>
+            <span v-if="att.encoding" class="st-cw-badge">{{ att.encoding }}</span>
+            <span
+              class="st-cw-badge"
+              :class="att.collapsed ? '' : 'st-cw-badge--success'"
+            >
+              {{ att.collapsed ? '已折叠出上下文' : '上下文已注入' }}
+            </span>
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+              :disabled="isBusy"
+              @click.stop.prevent="emit('toggle-attachment-collapse', message.id, att.id)"
+            >
+              {{ att.collapsed ? '展开进上下文' : '折叠出上下文' }}
+            </button>
+          </summary>
+          <pre class="st-cw-preview-item-body" style="max-height: 240px;">{{ att.content }}</pre>
+        </details>
+      </div>
+
       <template v-if="segments.length > 0">
         <template v-for="(seg, idx) in segments" :key="idx">
           <p v-if="seg.type === 'text'" class="st-cw-text-block">{{ seg.content }}</p>
@@ -314,6 +377,80 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
       >
         正在等待模型响应…
       </p>
+
+      <!-- Length Truncation Guard & One-Click Continue (Phase 5A §3.1 item 1) -->
+      <div
+        v-if="message.role === 'assistant' && message.truncatedByLength"
+        class="st-cw-banner st-cw-banner--warn st-cw-truncation-banner"
+      >
+        <span>
+          ⚠️ 本条回复达到单次最大输出上限（<code>{{ message.finishReason || 'length' }}</code>）已被截断。建议在上方摘要抽屉提高「输出 max_tokens 覆写」，或直接续写剩余内容：
+        </span>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+          :disabled="isBusy"
+          @click="emit('continue', message.id)"
+        >
+          ▶️ 一键续写
+        </button>
+      </div>
+
+      <!-- Bubble One-Click Write to SillyTavern Bar (Phase 5A §3.1 item 4) -->
+      <div
+        v-if="message.role === 'assistant' && linkedDiff && linkedDiff.totalCount > 0"
+        class="st-cw-bubble-apply-wrap"
+      >
+        <div class="st-cw-bubble-apply-bar">
+          <div class="st-cw-toolbar-row">
+            <button
+              v-if="linkedDiff.pendingCount > 0"
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+              :disabled="isBusy || !hasBoundCard"
+              title="复用双向互斥锁、新鲜读冲突校验与写前滚动快照，安全写入宿主酒馆（可随时一键回滚）"
+              @click="emit('quick-apply-diff', message.id)"
+            >
+              ⚡ 一键写入酒馆 ({{ linkedDiff.pendingCount }}项)
+            </button>
+            <span
+              v-else-if="linkedDiff.appliedCount > 0"
+              class="st-cw-badge st-cw-badge--success"
+            >
+              ✅ 已写入酒馆 ({{ linkedDiff.appliedCount }}项)
+            </span>
+            <span
+              v-if="linkedDiff.pendingCount > 0 && linkedDiff.hasShrinkWarning"
+              class="st-cw-badge st-cw-badge--danger"
+              title="本批提案含字数大幅缩水（跌破原长 65%）条目，建议先审阅 Diff"
+            >
+              ⚠️ 含字数大幅缩水项
+            </span>
+            <span
+              v-if="linkedDiff.conflictCount > 0"
+              class="st-cw-badge st-cw-badge--warn"
+            >
+              ⚠️ {{ linkedDiff.conflictCount }} 项基线冲突
+            </span>
+          </div>
+
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            @click="emit('open-diff-tab')"
+          >
+            🔍 审阅 Diff
+          </button>
+        </div>
+
+        <div
+          v-if="bubbleApplyStatus"
+          class="st-cw-banner"
+          :class="`st-cw-banner--${bubbleApplyStatus.type}`"
+        >
+          <span>{{ bubbleApplyStatus.text }}</span>
+        </div>
+      </div>
     </div>
   </article>
 </template>

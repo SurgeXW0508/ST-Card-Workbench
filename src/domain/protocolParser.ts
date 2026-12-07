@@ -2,16 +2,24 @@ import type {
   AuthoringMode,
   BoundAssetState,
   CardScriptPatchFields,
+  DepthPromptMetaPatch,
   EditableCardField,
   PatchOperation,
   RawWorldbookEntry,
   RegexScriptData,
   StagingDiffItem,
   TextEditSpec,
+  WorkbenchMessage,
 } from '@/types';
 import {
+  ALL_BUILTIN_MANUAL_IDS,
+  getEffectiveManualContent,
+} from './builtinManuals';
+import {
+  formatWorldbookCatalogLine,
   getCardAlternateGreetings,
   getCardScopedRegexes,
+  getCardTags,
   getCardTextField,
   getSortedWorldbookEntries,
 } from './cardCatalogBuilder';
@@ -29,7 +37,6 @@ import { generateNonceHex, generateSafeId } from './fingerprint';
 import {
   parseHostRegexString,
   splitWorldbookKeywords,
-  WORLDBOOK_POSITION_LABELS,
 } from './worldbookDefaults';
 
 // --- Tag Extraction & Fault-Tolerant JSON Repair ---
@@ -38,26 +45,26 @@ const CW_READ_REGEX = /<cw_read\b[^>]*>([\s\S]*?)<\/cw_read>/gi;
 const CW_PATCH_REGEX = /<cw_patch\b[^>]*>([\s\S]*?)<\/cw_patch>/gi;
 
 const ALLOWED_CARD_FIELDS = new Set<EditableCardField>([
+  'name',
   'description',
-  'creator_notes',
-  'creator',
-  'character_version',
-]);
-
-const FORBIDDEN_CARD_FIELDS = new Set<string>([
   'personality',
   'scenario',
   'mes_example',
   'system_prompt',
   'post_history_instructions',
   'depth_prompt',
+  'creator_notes',
+  'creator',
+  'character_version',
   'tags',
+]);
+
+const FORBIDDEN_CARD_FIELDS = new Set<string>([
   'tavern_helper',
   'TavernHelper_scripts',
   'TavernHelper_characterScriptVariables',
   'character_book',
   'avatar',
-  'name',
   'fav',
 ]);
 
@@ -95,7 +102,45 @@ const ALLOWED_WORLDBOOK_FIELDS = new Set<string>([
   'cooldown',
   'delay',
   'triggers',
+  'matchPersonaDescription',
+  'matchCharacterDescription',
+  'matchCharacterPersonality',
+  'matchCharacterDepthPrompt',
+  'matchScenario',
+  'matchCreatorNotes',
 ]);
+
+/**
+ * Maps SillyTavern / Character Card V2 snake_case & common alias keys to canonical World Info fields.
+ */
+const WORLDBOOK_FIELD_ALIASES: Record<string, string> = {
+  keys: 'key',
+  secondary_keys: 'keysecondary',
+  key_secondary: 'keysecondary',
+  selective_logic: 'selectiveLogic',
+  insertion_order: 'order',
+  disabled: 'disable',
+  scan_depth: 'scanDepth',
+  exclude_recursion: 'excludeRecursion',
+  prevent_recursion: 'preventRecursion',
+  delay_until_recursion: 'delayUntilRecursion',
+  use_probability: 'useProbability',
+  ignore_budget: 'ignoreBudget',
+  add_memo: 'addMemo',
+  outlet_name: 'outletName',
+  group_override: 'groupOverride',
+  group_weight: 'groupWeight',
+  case_sensitive: 'caseSensitive',
+  match_whole_words: 'matchWholeWords',
+  use_group_scoring: 'useGroupScoring',
+  automation_id: 'automationId',
+  match_persona_description: 'matchPersonaDescription',
+  match_character_description: 'matchCharacterDescription',
+  match_character_personality: 'matchCharacterPersonality',
+  match_character_depth_prompt: 'matchCharacterDepthPrompt',
+  match_scenario: 'matchScenario',
+  match_creator_notes: 'matchCreatorNotes',
+};
 
 const ALLOWED_REGEX_FIELDS = new Set<string>([
   'scriptName',
@@ -134,6 +179,14 @@ export type CwReadRequest =
   | {
       target: 'card_scripts';
       ids: string[];
+    }
+  | {
+      target: 'manual';
+      ids: string[];
+    }
+  | {
+      target: 'archived_history';
+      turnRange: [number, number];
     };
 
 export interface ParsedProtocolOutput {
@@ -148,6 +201,12 @@ export interface ParsedProtocolOutput {
 
 export interface ExecuteReadOptions {
   maxChars?: number;
+  /** Phase 5A: when true, disables soft truncation while preserving nonce boundaries */
+  unlimited?: boolean;
+  /** Phase 5A: user custom overrides for built-in manuals (`manualId -> content`) */
+  manualOverrides?: Readonly<Record<string, string>> | null;
+  /** Phase 5A: thread messages snapshot for `target="archived_history"` */
+  threadMessages?: readonly WorkbenchMessage[];
 }
 
 export interface ExecuteReadOutcome {
@@ -156,6 +215,19 @@ export interface ExecuteReadOutcome {
   readSummary: string;
   truncated: boolean;
   errors: string[];
+}
+
+/**
+ * Strips accidental outer Markdown code fences (` ```ts ... ``` ` / ` ```js ... ``` `)
+ * wrapped around full card script bodies in `<cw_patch>` proposals (§3.1 item 5).
+ */
+export function stripOuterMarkdownCodeFence(rawCode: string): string {
+  if (typeof rawCode !== 'string') return '';
+  const match = rawCode.match(/^\s*```[a-zA-Z0-9_-]*[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```\s*$/);
+  if (match) {
+    return match[1];
+  }
+  return rawCode;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -377,6 +449,41 @@ function parseReadRequestItem(raw: unknown, idx: number): { request?: CwReadRequ
       return { request: { target: 'card_scripts', ids: ids.length > 0 ? ids : ['*'] } };
     }
 
+    case 'manual': {
+      const ids = Array.isArray(raw.ids)
+        ? raw.ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        : typeof raw.id === 'string' && raw.id.trim()
+          ? [raw.id.trim()]
+          : [];
+      if (ids.length === 0) {
+        return { error: `requests[${idx}] manual 需要至少一个手册 ID（可选：${ALL_BUILTIN_MANUAL_IDS.join(', ')}）` };
+      }
+      return { request: { target: 'manual', ids: Array.from(new Set(ids)) } };
+    }
+
+    case 'archived_history': {
+      let start = 1;
+      let end = 10;
+      if (Array.isArray(raw.turnRange) && raw.turnRange.length >= 2) {
+        const s = Number(raw.turnRange[0]);
+        const e = Number(raw.turnRange[1]);
+        if (!Number.isInteger(s) || !Number.isInteger(e) || s < 1 || e < s) {
+          return { error: `requests[${idx}] archived_history 的 turnRange 必须为 [start, end] 正整数闭区间且 start <= end` };
+        }
+        start = s;
+        end = e;
+      } else if (typeof raw.startTurn === 'number' || typeof raw.endTurn === 'number') {
+        const s = typeof raw.startTurn === 'number' ? raw.startTurn : 1;
+        const e = typeof raw.endTurn === 'number' ? raw.endTurn : s + 9;
+        if (!Number.isInteger(s) || !Number.isInteger(e) || s < 1 || e < s) {
+          return { error: `requests[${idx}] archived_history 的轮次范围无效` };
+        }
+        start = s;
+        end = e;
+      }
+      return { request: { target: 'archived_history', turnRange: [start, end] } };
+    }
+
     default:
       return { error: `requests[${idx}] 不支持的查阅目标 target="${raw.target}"` };
   }
@@ -386,10 +493,21 @@ function sanitizeWorldbookFields(
   rawFields: Record<string, unknown>,
 ): { fields: Partial<RawWorldbookEntry>; error?: string } {
   const fields: Partial<RawWorldbookEntry> = {};
-  for (const [k, v] of Object.entries(rawFields)) {
-    if (k === 'uid') continue;
+  for (const [rawKey, v] of Object.entries(rawFields)) {
+    if (rawKey === 'uid') continue;
+
+    // Handle V2 `enabled` boolean alias (inverted to SillyTavern `disable`)
+    if (rawKey === 'enabled') {
+      if (typeof v !== 'boolean') {
+        return { fields, error: '世界书字段「enabled」必须为布尔值' };
+      }
+      fields.disable = !v;
+      continue;
+    }
+
+    const k = WORLDBOOK_FIELD_ALIASES[rawKey] ?? rawKey;
     if (!ALLOWED_WORLDBOOK_FIELDS.has(k)) {
-      return { fields, error: `世界书条目包含不允许的字段「${k}」` };
+      return { fields, error: `世界书条目包含不允许的字段「${rawKey}」` };
     }
     if (k === 'key' || k === 'keysecondary' || k === 'triggers') {
       if (Array.isArray(v)) {
@@ -485,29 +603,75 @@ function validateAndBuildDiffItem(
         return { error: `ops[${idx}] 缺少 field` };
       }
       if (FORBIDDEN_CARD_FIELDS.has(field)) {
-        return { error: `ops[${idx}] 安全拦截：禁止修改只读/遗留/脚本字段「${field}」` };
+        return { error: `ops[${idx}] 安全拦截：禁止修改受保护/内部字段「${field}」` };
       }
       if (!ALLOWED_CARD_FIELDS.has(field as EditableCardField)) {
         return { error: `ops[${idx}] 不允许修改角色卡字段「${field}」` };
       }
-      const parsedEdit = parseTextEdit(rawOp.edit ?? rawOp.value);
+      const typedField = field as EditableCardField;
+
+      // Support tags array shorthand (`value: ["tag1", "tag2"]`) and depth_prompt object shorthand (`{ prompt, depth, role }`)
+      let rawEditInput: unknown = rawOp.edit ?? rawOp.value;
+      let depthPromptMeta: DepthPromptMetaPatch | undefined;
+
+      if (typedField === 'tags' && Array.isArray(rawEditInput)) {
+        rawEditInput = {
+          mode: 'full',
+          value: rawEditInput.map((t) => String(t).trim()).filter(Boolean).join(', '),
+        };
+      } else if (typedField === 'depth_prompt') {
+        const meta: DepthPromptMetaPatch = {};
+        if (isRecord(rawEditInput) && !('mode' in rawEditInput) && typeof rawEditInput.prompt === 'string') {
+          if (typeof rawEditInput.depth === 'number' && Number.isInteger(rawEditInput.depth) && rawEditInput.depth >= 0) {
+            meta.depth = rawEditInput.depth;
+          }
+          if (typeof rawEditInput.role === 'string' && rawEditInput.role.trim()) {
+            meta.role = rawEditInput.role.trim();
+          }
+          rawEditInput = { mode: 'full', value: rawEditInput.prompt };
+        }
+        if (isRecord(rawOp.depthPromptMeta)) {
+          if (
+            typeof rawOp.depthPromptMeta.depth === 'number' &&
+            Number.isInteger(rawOp.depthPromptMeta.depth) &&
+            rawOp.depthPromptMeta.depth >= 0
+          ) {
+            meta.depth = rawOp.depthPromptMeta.depth;
+          }
+          if (typeof rawOp.depthPromptMeta.role === 'string' && rawOp.depthPromptMeta.role.trim()) {
+            meta.role = rawOp.depthPromptMeta.role.trim();
+          }
+        }
+        if (typeof rawOp.depth === 'number' && Number.isInteger(rawOp.depth) && rawOp.depth >= 0) {
+          meta.depth = rawOp.depth;
+        }
+        if (typeof rawOp.role === 'string' && rawOp.role.trim()) {
+          meta.role = rawOp.role.trim();
+        }
+        if (meta.depth !== undefined || meta.role !== undefined) {
+          depthPromptMeta = meta;
+        }
+      }
+
+      const parsedEdit = parseTextEdit(rawEditInput);
       if (!parsedEdit.ok) {
         return { error: `ops[${idx}] ${parsedEdit.error}` };
       }
-      const current = getCardTextField(asset.card, field as EditableCardField);
+      const current = getCardTextField(asset.card, typedField);
       const preview = applyTextEdit(current, parsedEdit.edit);
       if (!preview.ok) {
-        return { error: `ops[${idx}] 字段「${field}」${preview.error}` };
+        return { error: `ops[${idx}] 字段「${typedField}」${preview.error}` };
       }
       return {
         item: makeItem(
           {
             kind: 'card_field_update',
-            field: field as EditableCardField,
+            field: typedField,
             edit: parsedEdit.edit,
             expectedBefore: current,
+            ...(depthPromptMeta ? { depthPromptMeta } : {}),
           },
-          `更新角色卡字段「${field}」`,
+          `更新角色卡字段「${typedField}」`,
         ),
       };
     }
@@ -606,8 +770,8 @@ function validateAndBuildDiffItem(
     }
 
     case 'worldbook_add': {
-      if (asset.primaryWorldbookStatus !== 'loaded' || !asset.worldbook) {
-        return { error: `ops[${idx}] 当前角色卡未绑定可用主世界书，无法新增条目` };
+      if (asset.primaryWorldbookStatus === 'missing') {
+        return { error: `ops[${idx}] 当前角色卡绑定的主世界书「${asset.primaryWorldbookName}」文件缺失，请先恢复或重新绑定世界书` };
       }
       if (!isRecord(rawOp.fields) || typeof rawOp.fields.content !== 'string') {
         return { error: `ops[${idx}] worldbook_add 的 fields 必须是包含字符串 content 的对象` };
@@ -619,17 +783,23 @@ function validateAndBuildDiffItem(
       const title = typeof sanitized.fields.comment === 'string' && sanitized.fields.comment.trim()
         ? sanitized.fields.comment.trim()
         : '未命名条目';
+      const lockedWbName =
+        asset.primaryWorldbookStatus === 'loaded' && asset.primaryWorldbookName
+          ? asset.primaryWorldbookName
+          : undefined;
       return {
         item: makeItem(
           {
             kind: 'worldbook_add',
-            worldbookName: asset.primaryWorldbookName,
+            ...(lockedWbName !== undefined ? { worldbookName: lockedWbName } : {}),
             fields: {
               ...sanitized.fields,
               content: rawOp.fields.content,
             },
           },
-          `新增世界书条目「${title}」`,
+          lockedWbName
+            ? `新增世界书条目「${title}」`
+            : `新增世界书条目「${title}」（写入时自动创建并绑定同名主世界书）`,
         ),
       };
     }
@@ -839,13 +1009,14 @@ function validateAndBuildDiffItem(
     case 'card_script_add': {
       const scriptSource = isRecord(rawOp.script) ? rawOp.script : rawOp;
       const name = typeof scriptSource.name === 'string' ? scriptSource.name.trim() : '';
-      const content = typeof scriptSource.content === 'string' ? scriptSource.content : null;
+      const rawContent = typeof scriptSource.content === 'string' ? scriptSource.content : null;
       if (!name) {
         return { error: `ops[${idx}] card_script_add 缺少非空脚本名称 name` };
       }
-      if (content === null) {
+      if (rawContent === null) {
         return { error: `ops[${idx}] card_script_add 缺少字符串正文 content` };
       }
+      const content = stripOuterMarkdownCodeFence(rawContent);
       const enabled = typeof scriptSource.enabled === 'boolean' ? scriptSource.enabled : true;
       const info = typeof scriptSource.info === 'string' ? scriptSource.info : undefined;
       const insertIndex =
@@ -899,7 +1070,7 @@ function validateAndBuildDiffItem(
           patch.info = rawOp.patch.info;
         }
         if (typeof rawOp.patch.content === 'string') {
-          patch.content = rawOp.patch.content;
+          patch.content = stripOuterMarkdownCodeFence(rawOp.patch.content);
         } else if (isRecord(rawOp.patch.content) && contentEditRaw === undefined) {
           contentEditRaw = rawOp.patch.content;
         }
@@ -914,7 +1085,7 @@ function validateAndBuildDiffItem(
           patch.info = rawOp.info;
         }
         if (typeof rawOp.content === 'string' && contentEditRaw === undefined) {
-          patch.content = rawOp.content;
+          patch.content = stripOuterMarkdownCodeFence(rawOp.content);
         }
       }
 
@@ -924,11 +1095,15 @@ function validateAndBuildDiffItem(
         if (!parsedEdit.ok) {
           return { error: `ops[${idx}] card_script_update contentEdit: ${parsedEdit.error}` };
         }
-        const preview = applyTextEdit(existing.content, parsedEdit.edit);
+        const sanitizedEdit: TextEditSpec =
+          parsedEdit.edit.mode === 'full'
+            ? { mode: 'full', value: stripOuterMarkdownCodeFence(parsedEdit.edit.value) }
+            : parsedEdit.edit;
+        const preview = applyTextEdit(existing.content, sanitizedEdit);
         if (!preview.ok) {
           return { error: `ops[${idx}] 卡内脚本「${existing.name}」正文${preview.error}` };
         }
-        contentEdit = parsedEdit.edit;
+        contentEdit = sanitizedEdit;
         delete patch.content;
       }
 
@@ -1004,6 +1179,41 @@ function validateAndBuildDiffItem(
       };
     }
 
+    case 'card_variables_patch': {
+      const setSource = isRecord(rawOp.patch)
+        ? rawOp.patch
+        : isRecord(rawOp.set)
+          ? rawOp.set
+          : {};
+      const unsetKeys = Array.isArray(rawOp.unsetKeys)
+        ? rawOp.unsetKeys.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+        : [];
+      const setObj: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(setSource)) {
+        if (v === undefined) continue;
+        setObj[k] = deepClone(v);
+      }
+      if (Object.keys(setObj).length === 0 && unsetKeys.length === 0) {
+        return { error: `ops[${idx}] card_variables_patch 未包含有效的 patch/set 或 unsetKeys` };
+      }
+      const editable = extractEditableTavernHelperState(asset.card);
+      const expectedBefore: Record<string, unknown> = {};
+      for (const k of [...Object.keys(setObj), ...unsetKeys]) {
+        expectedBefore[k] = deepClone(editable.variables[k]);
+      }
+      return {
+        item: makeItem(
+          {
+            kind: 'card_variables_patch',
+            set: setObj,
+            unsetKeys,
+            expectedBefore,
+          },
+          `更新卡级脚本初始变量 (${Object.keys(setObj).length} 设 / ${unsetKeys.length} 删)`,
+        ),
+      };
+    }
+
     default:
       return { error: `ops[${idx}] 不支持的操作类型 kind="${rawOp.kind}"` };
   }
@@ -1012,11 +1222,12 @@ function validateAndBuildDiffItem(
 /**
  * Parses `<cw_read>` and `<cw_patch>` blocks STRICTLY from assistant final `content`
  * (NEVER call on `reasoning`, user messages, or `read_result`).
+ * Accepts `asset: BoundAssetState | null` so `manual` / `archived_history` reads also work on unbound threads.
  */
 export function parseAssistantProtocolContent(
   assistantContent: string,
   mode: AuthoringMode,
-  asset: BoundAssetState,
+  asset: BoundAssetState | null,
   sourceMessageId?: string,
   options?: ParseProtocolOptions,
 ): ParsedProtocolOutput {
@@ -1066,7 +1277,7 @@ export function parseAssistantProtocolContent(
   const hasAnyPatch = patchExtracted.blocks.length > 0 || patchExtracted.unclosed;
 
   if (hasAnyPatch) {
-    if (mode !== 'patch') {
+    if (!asset || mode !== 'patch') {
       brainstormPatchBlocked = true;
     } else {
       if (patchExtracted.unclosed) {
@@ -1117,49 +1328,162 @@ export function parseAssistantProtocolContent(
 
 // --- Local Execution of <cw_read> ---
 
-const DEFAULT_READ_MAX_CHARS = 12000;
+export const DEFAULT_READ_MAX_CHARS = 48000;
+
+function extractArchivedHistorySection(
+  messages: readonly WorkbenchMessage[] | undefined,
+  turnRange: [number, number],
+): { text: string; matchedTurns: number } {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return { text: '### archived_history\n（当前对话尚无历史消息）', matchedTurns: 0 };
+  }
+
+  const [startTurn, endTurn] = turnRange;
+  // Group messages into 1-based turns bounded by non-read user messages
+  const turns: Array<{ turnNumber: number; items: WorkbenchMessage[] }> = [];
+  let current: { turnNumber: number; items: WorkbenchMessage[] } | null = null;
+
+  for (const msg of messages) {
+    if (!msg || msg.status === 'streaming') continue;
+    if (msg.role === 'user' && msg.kind !== 'read_result') {
+      current = { turnNumber: turns.length + 1, items: [msg] };
+      turns.push(current);
+    } else {
+      if (!current) {
+        current = { turnNumber: turns.length + 1, items: [] };
+        turns.push(current);
+      }
+      current.items.push(msg);
+    }
+  }
+
+  const selected = turns.filter((t) => t.turnNumber >= startTurn && t.turnNumber <= endTurn);
+  const lines: string[] = [
+    `### archived_history turnRange=[${startTurn}, ${endTurn}] (共 ${turns.length} 轮，命中 ${selected.length} 轮)`,
+  ];
+
+  if (selected.length === 0) {
+    lines.push('（指定轮次范围内无历史消息）');
+    return { text: lines.join('\n'), matchedTurns: 0 };
+  }
+
+  for (const turn of selected) {
+    lines.push(`--- 第 ${turn.turnNumber} 轮 ---`);
+    for (const msg of turn.items) {
+      const roleTag =
+        msg.kind === 'read_result'
+          ? `[查阅回填: ${msg.readSummary || '只读数据'}]`
+          : msg.role === 'user'
+            ? '[用户]'
+            : '[写卡助手]';
+      lines.push(`${roleTag}\n${msg.content}`);
+      if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+        for (const att of msg.attachments) {
+          lines.push(`[附件: ${att.fileName} (${att.charCount} 字)]\n${att.content}`);
+        }
+      }
+    }
+  }
+
+  return { text: lines.join('\n\n'), matchedTurns: selected.length };
+}
 
 /**
  * Executes validated `<cw_read>` requests locally against the current `BoundAssetState`,
- * enforces per-hop character truncation, and wraps the output in an unforgeable random-nonce
- * data boundary declaring that the content is read-only card data, not instructions.
+ * built-in manuals, or archived conversation history.
+ * Respects configurable soft character caps OR unlimited pass-through mode (`options.unlimited`),
+ * and ALWAYS wraps the output in an unforgeable random-nonce data boundary.
  */
 export function executeReadRequests(
   requests: readonly CwReadRequest[],
-  asset: BoundAssetState,
+  asset: BoundAssetState | null,
   options: ExecuteReadOptions = {},
 ): ExecuteReadOutcome {
-  const maxChars = options.maxChars ?? DEFAULT_READ_MAX_CHARS;
+  const isUnlimited =
+    Boolean(options.unlimited) ||
+    options.maxChars === 0 ||
+    options.maxChars === Infinity;
+  const maxChars = isUnlimited
+    ? Number.POSITIVE_INFINITY
+    : Math.max(120, options.maxChars ?? DEFAULT_READ_MAX_CHARS);
   const sections: string[] = [];
   const summaryParts: string[] = [];
   const errors: string[] = [];
 
   for (const req of requests) {
+    if (req.target === 'manual') {
+      const ids = req.ids.includes('*') ? [...ALL_BUILTIN_MANUAL_IDS] : req.ids;
+      const loadedIds: string[] = [];
+      for (const id of ids) {
+        const manual = getEffectiveManualContent(id, options.manualOverrides);
+        if (!manual) {
+          errors.push(`未知内置手册 id="${id}"（可选：${ALL_BUILTIN_MANUAL_IDS.join(', ')}）`);
+          sections.push(`### manual.${id}\n（未找到该手册；可用手册 ID：${ALL_BUILTIN_MANUAL_IDS.join(', ')}）`);
+          continue;
+        }
+        loadedIds.push(id);
+        const tag = manual.isOverridden ? '（用户自定义覆写版）' : '（官方版）';
+        sections.push(`### manual.${id} — ${manual.title} ${tag}\n${manual.content}`);
+      }
+      if (loadedIds.length > 0) {
+        summaryParts.push(`内置手册(${loadedIds.join(', ')})`);
+      }
+      continue;
+    }
+
+    if (req.target === 'archived_history') {
+      const archived = extractArchivedHistorySection(options.threadMessages, req.turnRange);
+      sections.push(archived.text);
+      summaryParts.push(`归档历史(第${req.turnRange[0]}~${req.turnRange[1]}轮)`);
+      continue;
+    }
+
+    if (!asset) {
+      errors.push(`当前会话未绑定角色卡，无法查阅 ${req.target}`);
+      sections.push(`### ${req.target}\n（当前会话未绑定角色卡）`);
+      continue;
+    }
+
     if (req.target === 'card_fields') {
       const card = asset.card;
       const requested = new Set(req.fields);
       const readLabels: string[] = [];
 
-      if (requested.has('description')) {
-        sections.push(`### card.description\n${getCardTextField(card, 'description')}`);
-        readLabels.push('description');
+      const directTextFields = [
+        'name',
+        'description',
+        'first_mes',
+        'personality',
+        'scenario',
+        'mes_example',
+        'system_prompt',
+        'post_history_instructions',
+        'creator_notes',
+        'creator',
+        'character_version',
+      ] as const;
+
+      for (const f of directTextFields) {
+        if (requested.has(f)) {
+          sections.push(`### card.${f}\n${getCardTextField(card, f)}`);
+          readLabels.push(f);
+        }
       }
-      if (requested.has('first_mes')) {
-        sections.push(`### card.first_mes\n${getCardTextField(card, 'first_mes')}`);
-        readLabels.push('first_mes');
+
+      if (requested.has('depth_prompt')) {
+        const dp = card.data?.extensions?.depth_prompt;
+        sections.push(
+          `### card.depth_prompt (depth=${dp?.depth ?? 4}, role=${dp?.role ?? 'system'})\n${dp?.prompt ?? ''}`,
+        );
+        readLabels.push('depth_prompt');
       }
-      if (requested.has('creator_notes')) {
-        sections.push(`### card.creator_notes\n${getCardTextField(card, 'creator_notes')}`);
-        readLabels.push('creator_notes');
+
+      if (requested.has('tags')) {
+        const tags = getCardTags(card);
+        sections.push(`### card.tags\n${JSON.stringify(tags)}`);
+        readLabels.push('tags');
       }
-      if (requested.has('creator')) {
-        sections.push(`### card.creator\n${getCardTextField(card, 'creator')}`);
-        readLabels.push('creator');
-      }
-      if (requested.has('character_version')) {
-        sections.push(`### card.character_version\n${getCardTextField(card, 'character_version')}`);
-        readLabels.push('character_version');
-      }
+
       if (requested.has('alternate_greetings')) {
         const alts = getCardAlternateGreetings(card);
         const indices = req.greetingIndices && req.greetingIndices.length > 0
@@ -1176,8 +1500,9 @@ export function executeReadRequests(
         sections.push(lines.join('\n\n'));
         readLabels.push(`alternate_greetings(${indices.length})`);
       }
+
       if (requested.has('legacy')) {
-        const legacyLines: string[] = ['### card.legacy_readonly'];
+        const legacyLines: string[] = ['### card.extra_fields'];
         for (const lf of ['personality', 'scenario', 'mes_example', 'system_prompt', 'post_history_instructions'] as const) {
           const val = getCardTextField(card, lf);
           if (val.trim()) {
@@ -1200,16 +1525,14 @@ export function executeReadRequests(
         errors.push('主世界书未绑定或缺失，无法读取条目');
         sections.push('### worldbook_entries\n（主世界书未绑定或文件缺失）');
       } else {
-        const foundUids: number[] = [];
         for (const uid of req.uids) {
           const key = findWorldbookEntryKey(asset.worldbook, uid);
           if (!key) {
             sections.push(`### worldbook.entry uid=${uid}\n（条目不存在）`);
             continue;
           }
-          foundUids.push(uid);
           const e = asset.worldbook.entries[key];
-          const meta = {
+          const meta: Record<string, unknown> = {
             uid: e.uid,
             comment: e.comment,
             constant: e.constant,
@@ -1226,6 +1549,25 @@ export function executeReadRequests(
             excludeRecursion: e.excludeRecursion,
             preventRecursion: e.preventRecursion,
             delayUntilRecursion: e.delayUntilRecursion,
+            sticky: e.sticky ?? null,
+            cooldown: e.cooldown ?? null,
+            delay: e.delay ?? null,
+            probability: e.probability ?? 100,
+            useProbability: e.useProbability ?? true,
+            group: e.group ?? '',
+            groupOverride: e.groupOverride ?? false,
+            groupWeight: e.groupWeight ?? 100,
+            outletName: e.outletName ?? '',
+            caseSensitive: e.caseSensitive ?? null,
+            matchWholeWords: e.matchWholeWords ?? null,
+            useGroupScoring: e.useGroupScoring ?? null,
+            matchPersonaDescription: Boolean(e.matchPersonaDescription),
+            matchCharacterDescription: Boolean(e.matchCharacterDescription),
+            matchCharacterPersonality: Boolean(e.matchCharacterPersonality),
+            matchCharacterDepthPrompt: Boolean(e.matchCharacterDepthPrompt),
+            matchScenario: Boolean(e.matchScenario),
+            matchCreatorNotes: Boolean(e.matchCreatorNotes),
+            triggers: Array.isArray(e.triggers) ? e.triggers : [],
           };
           sections.push(
             `### worldbook.entry uid=${uid}\nMETA: ${JSON.stringify(meta)}\nCONTENT:\n${e.content ?? ''}`,
@@ -1244,11 +1586,7 @@ export function executeReadRequests(
           `### worldbook_catalog page=${req.page} pageSize=${req.pageSize} (共 ${entries.length} 条，显示 ${slice.length} 条)`,
         ];
         for (const e of slice) {
-          const strategy = e.constant ? '蓝灯常驻' : '绿灯触发';
-          const posLabel = WORLDBOOK_POSITION_LABELS[e.position] ?? `pos=${e.position}`;
-          lines.push(
-            `* uid=${e.uid} | ${e.comment || '未命名'} | ${strategy} | keys:[${(e.key ?? []).join(', ')}] | ${posLabel}${e.position === 4 ? `@D${e.depth ?? 4}` : ''} | ${e.disable ? '禁用' : '启用'} | ${(e.content ?? '').length}字`,
-          );
+          lines.push(formatWorldbookCatalogLine(e).trim());
         }
         sections.push(lines.join('\n'));
         summaryParts.push(`世界书目录(第${req.page}页)`);
@@ -1285,10 +1623,10 @@ export function executeReadRequests(
 
   let body = sections.join('\n\n');
   let truncated = false;
-  if (body.length > maxChars) {
+  if (!isUnlimited && body.length > maxChars) {
     truncated = true;
     const omitted = body.length - maxChars;
-    body = `${body.slice(0, maxChars)}\n\n... [查阅正文超出单轮上限 ${maxChars} 字，已截断省略约 ${omitted} 字；请缩小读取范围分批查阅]`;
+    body = `${body.slice(0, maxChars)}\n\n... [查阅正文超出软上限 ${maxChars} 字，已截断省略约 ${omitted} 字；可缩小读取范围分批查阅，或在顶部抽屉开启「无上限透传模式」]`;
   }
 
   // Generate an unforgeable boundary nonce that cannot appear inside `body`

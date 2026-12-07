@@ -14,6 +14,7 @@ import type {
 import {
   getCardAlternateGreetings,
   getCardScopedRegexes,
+  getCardTags,
   getCardTextField,
 } from './cardCatalogBuilder';
 import {
@@ -37,6 +38,55 @@ import {
 } from './worldbookDefaults';
 
 export const DEFAULT_UNSET_SENTINEL = '__@@UNSET@@__';
+
+// --- Anti-Lazy-Abbreviation Diff Shrink Warning (§3.1 item 5) ---
+
+export const SHRINK_WARNING_MIN_BEFORE_CHARS = 200;
+export const SHRINK_WARNING_RATIO = 0.65;
+
+export interface DiffShrinkWarningInfo {
+  isShrunk: boolean;
+  beforeChars: number;
+  afterChars: number;
+  ratioPercent: number;
+}
+
+/**
+ * Flags long-text updates (`before.length >= 200`) whose resulting text shrinks below 65%
+ * of the original length so creators catch lazy LLM abbreviations before applying to disk.
+ */
+export function computeDiffShrinkWarning(before: string, after: string): DiffShrinkWarningInfo {
+  const beforeChars = before.length;
+  const afterChars = after.length;
+  if (beforeChars < SHRINK_WARNING_MIN_BEFORE_CHARS) {
+    return {
+      isShrunk: false,
+      beforeChars,
+      afterChars,
+      ratioPercent: beforeChars > 0 ? Math.round((afterChars / beforeChars) * 100) : 100,
+    };
+  }
+  const ratio = afterChars / beforeChars;
+  return {
+    isShrunk: ratio < SHRINK_WARNING_RATIO,
+    beforeChars,
+    afterChars,
+    ratioPercent: Math.round(ratio * 100),
+  };
+}
+
+function parseTagsString(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,，\n]/)) {
+    const t = part.trim();
+    if (t && !seen.has(t)) {
+      seen.add(t);
+      out.push(t);
+    }
+  }
+  return out;
+}
 
 // --- Lightweight Paragraph + Inline Character Diff ---
 
@@ -514,11 +564,19 @@ export function evaluateSingleOpAgainstFresh(
           actualValue: actualWorldbookName || '（未绑定）',
         };
       }
+      // Phase 5A (§3.1 item 4): when card has NO primary worldbook bound yet (`!actualWorldbookName`)
+      // and the op was staged without a locked worldbookName, allow `AssetWriteTransaction` to auto-create
+      // and bind `<cardName>_WB` cleanly inside the write transaction.
       if (!freshWorldbook) {
+        if (!op.worldbookName && !actualWorldbookName) {
+          return null;
+        }
         return {
           diffId: item.id,
           summary: item.summary,
-          reason: '当前角色卡未绑定可用主世界书，无法新增世界书条目',
+          reason: actualWorldbookName
+            ? `当前角色卡绑定的主世界书「${actualWorldbookName}」文件缺失，无法新增世界书条目`
+            : '当前角色卡未绑定可用主世界书，无法新增世界书条目',
         };
       }
       return null;
@@ -976,11 +1034,45 @@ export function applyOpsToFresh(
         if (!edited.ok) {
           return { ok: false, error: `字段「${op.field}」应用失败：${edited.error}`, diffId: item.id };
         }
-        nextCard.data[op.field] = edited.value;
-        if (op.field === 'description') {
-          nextCard.description = edited.value;
-        } else if (op.field === 'creator_notes') {
-          nextCard.creatorcomment = edited.value;
+        if (op.field === 'tags') {
+          const parsedTags = parseTagsString(edited.value);
+          nextCard.tags = [...parsedTags];
+          nextCard.data.tags = [...parsedTags];
+        } else if (op.field === 'depth_prompt') {
+          const prevDp = isPlainObject(nextCard.data.extensions.depth_prompt)
+            ? deepClone(nextCard.data.extensions.depth_prompt as Record<string, unknown>)
+            : {};
+          nextCard.data.extensions.depth_prompt = {
+            ...prevDp,
+            prompt: edited.value,
+            depth:
+              op.depthPromptMeta?.depth !== undefined
+                ? op.depthPromptMeta.depth
+                : typeof prevDp.depth === 'number'
+                  ? prevDp.depth
+                  : 4,
+            role:
+              op.depthPromptMeta?.role !== undefined
+                ? op.depthPromptMeta.role
+                : typeof prevDp.role === 'string' && prevDp.role
+                  ? prevDp.role
+                  : 'system',
+          };
+        } else {
+          nextCard.data[op.field] = edited.value;
+          if (op.field === 'name') {
+            nextCard.name = edited.value;
+          } else if (op.field === 'description') {
+            nextCard.description = edited.value;
+          } else if (op.field === 'personality') {
+            nextCard.personality = edited.value;
+          } else if (op.field === 'scenario') {
+            nextCard.scenario = edited.value;
+          } else if (op.field === 'mes_example') {
+            nextCard.mes_example = edited.value;
+          } else if (op.field === 'creator_notes') {
+            nextCard.creatorcomment = edited.value;
+          }
         }
         touchedCardFields.add(op.field);
         cardOpIds.push(item.id);
@@ -1231,10 +1323,44 @@ export function applyOpsToFresh(
     const dataPatch: Record<string, unknown> = {};
     const extPatch: Record<string, unknown> = {};
 
+    if (touchedCardFields.has('name')) {
+      const val = getCardTextField(nextCard, 'name');
+      payload.name = val;
+      dataPatch.name = val;
+    }
     if (touchedCardFields.has('description')) {
       const val = getCardTextField(nextCard, 'description');
       payload.description = val;
       dataPatch.description = val;
+    }
+    if (touchedCardFields.has('personality')) {
+      const val = getCardTextField(nextCard, 'personality');
+      payload.personality = val;
+      dataPatch.personality = val;
+    }
+    if (touchedCardFields.has('scenario')) {
+      const val = getCardTextField(nextCard, 'scenario');
+      payload.scenario = val;
+      dataPatch.scenario = val;
+    }
+    if (touchedCardFields.has('mes_example')) {
+      const val = getCardTextField(nextCard, 'mes_example');
+      payload.mes_example = val;
+      dataPatch.mes_example = val;
+    }
+    if (touchedCardFields.has('system_prompt')) {
+      dataPatch.system_prompt = getCardTextField(nextCard, 'system_prompt');
+    }
+    if (touchedCardFields.has('post_history_instructions')) {
+      dataPatch.post_history_instructions = getCardTextField(nextCard, 'post_history_instructions');
+    }
+    if (touchedCardFields.has('depth_prompt')) {
+      extPatch.depth_prompt = deepClone(nextCard.data.extensions.depth_prompt);
+    }
+    if (touchedCardFields.has('tags')) {
+      const nextTags = getCardTags(nextCard);
+      payload.tags = [...nextTags];
+      dataPatch.tags = [...nextTags];
     }
     if (touchedCardFields.has('first_mes')) {
       const val = getCardTextField(nextCard, 'first_mes');
@@ -1431,9 +1557,11 @@ const HOST_RUNTIME_TOP_KEYS = new Set<string>([
 
 /**
  * Operational identity keys preserved verbatim during in-place rollback (`executeRollback`).
+ * Phase 5A (§3.1 item 4): `name` and `tags` are now editable via `<cw_patch>` and restored
+ * cleanly on rollback; only operational `fav` (and runtime `chat`) stay untouched.
  */
-const ROLLBACK_EXCLUDED_TOP_KEYS = new Set<string>(['name', 'fav', 'tags']);
-const ROLLBACK_EXCLUDED_DATA_KEYS = new Set<string>(['name', 'tags']);
+const ROLLBACK_EXCLUDED_TOP_KEYS = new Set<string>(['fav']);
+const ROLLBACK_EXCLUDED_DATA_KEYS = new Set<string>([]);
 const ROLLBACK_EXCLUDED_EXT_KEYS = new Set<string>(['fav']);
 
 export interface CardRestorePayloadParams {
@@ -1589,6 +1717,18 @@ export function buildCardRestoreMergePayload(
       if (curExt) delete curExt[key];
       delete targetExt[key];
     }
+    const restoredName = getCardTextField(params.sourceCard, 'name');
+    if (restoredName) {
+      targetObj.name = restoredName;
+      targetData.name = restoredName;
+    }
+    const sourceTags = Array.isArray(srcDataOrig?.tags)
+      ? deepClone(srcDataOrig.tags)
+      : Array.isArray(params.sourceCard?.tags)
+        ? deepClone(params.sourceCard.tags)
+        : [];
+    targetObj.tags = deepClone(sourceTags);
+    targetData.tags = deepClone(sourceTags);
   } else {
     const copyName = (params.newName ?? getCardTextField(params.sourceCard, 'name')).trim();
     targetObj.name = copyName;

@@ -5,7 +5,11 @@ import type {
   PromptPlacement,
   QuickPromptCapsule,
 } from '@/types';
-import { isBuiltinPackId } from '@/domain/builtinPacks';
+import {
+  getBuiltinPromptPackById,
+  isBuiltinPackId,
+  isBuiltinPackOutdatedOrCustomized,
+} from '@/domain/builtinPacks';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 import { downloadJsonFile, readFileAsUtf8Text } from '../utils/browserIo';
 
@@ -16,6 +20,7 @@ const props = defineProps<{
 const searchQuery = ref('');
 const placementFilter = ref<'all' | PromptPlacement>('all');
 const editingPack = ref<PromptPack | null>(null);
+const previewOfficialPackId = ref<string | null>(null);
 const feedbackMessage = ref<{ type: 'info' | 'danger'; text: string } | null>(null);
 const fileInputEl = ref<HTMLInputElement | null>(null);
 let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -193,8 +198,15 @@ async function handleImportFile(event: Event): Promise<void> {
 
 function handleResetBuiltin(packId: string): void {
   if (props.store.resetBuiltinPack(packId)) {
-    setFeedback('info', '已恢复该内置积木的默认模板。');
+    if (previewOfficialPackId.value === packId) {
+      previewOfficialPackId.value = null;
+    }
+    setFeedback('info', '已同步重置为最新官方封版内置积木。');
   }
+}
+
+function toggleOfficialPreview(packId: string): void {
+  previewOfficialPackId.value = previewOfficialPackId.value === packId ? null : packId;
 }
 </script>
 
@@ -482,9 +494,57 @@ function handleResetBuiltin(packId: string): void {
               胶囊 {{ pack.quickPrompts.length }}
             </span>
             <span v-if="isBuiltinPackId(pack.id)" class="st-cw-badge st-cw-badge--warn">内置模板</span>
+            <span
+              v-if="isBuiltinPackOutdatedOrCustomized(pack)"
+              class="st-cw-badge st-cw-badge--accent"
+              title="你的定制内容已 100% 保留；可查看最新官方版或按需一键同步重置"
+            >
+              已定制 / 可对照官方新版
+            </span>
+          </div>
+
+          <div
+            v-if="previewOfficialPackId === pack.id && getBuiltinPromptPackById(pack.id)"
+            class="st-cw-official-preview"
+          >
+            <div class="st-cw-toolbar-row" style="justify-content: space-between; margin-bottom: 6px;">
+              <strong>
+                📄 最新官方版：{{ getBuiltinPromptPackById(pack.id)!.name }}
+                <small style="color: var(--st-cw-text-muted);">
+                  ({{ placementLabel(getBuiltinPromptPackById(pack.id)!.placement) }} · 权重
+                  {{ getBuiltinPromptPackById(pack.id)!.order }} · 胶囊
+                  {{ getBuiltinPromptPackById(pack.id)!.quickPrompts.length }})
+                </small>
+              </strong>
+              <div class="st-cw-toolbar-row">
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                  @click="handleResetBuiltin(pack.id)"
+                >
+                  🔄 一键同步重置为官方版
+                </button>
+                <button
+                  type="button"
+                  class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+                  @click="previewOfficialPackId = null"
+                >
+                  收起
+                </button>
+              </div>
+            </div>
+            <pre class="st-cw-preview-item-body">{{ getBuiltinPromptPackById(pack.id)!.content }}</pre>
           </div>
 
           <div class="st-cw-toolbar-row" style="justify-content: flex-end;">
+            <button
+              v-if="isBuiltinPackOutdatedOrCustomized(pack)"
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              @click="toggleOfficialPreview(pack.id)"
+            >
+              {{ previewOfficialPackId === pack.id ? '收起官方版' : '📄 查看最新官方版' }}
+            </button>
             <button
               type="button"
               class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"

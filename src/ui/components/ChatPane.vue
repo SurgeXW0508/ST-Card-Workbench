@@ -1,6 +1,9 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue';
-import type { WorkbenchMessage } from '@/types';
+import { computed, nextTick, reactive, ref, watch } from 'vue';
+import type { StagingDiffItem, WorkbenchMessage } from '@/types';
+import { ingestReferenceDocument } from '@/domain/docIngest';
+import { applyTextEdit, computeDiffShrinkWarning } from '@/domain/diffEngine';
+import { isReadResultFoldedInContext } from '@/domain/promptAssembler';
 import type { ActiveQuickPromptChip, WorkbenchStore } from '@/state/workbenchStore';
 import MessageItem from './MessageItem.vue';
 import PromptPreviewDrawer from './PromptPreviewDrawer.vue';
@@ -13,6 +16,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'open-preset-tab'): void;
   (e: 'open-packs-tab'): void;
+  (e: 'open-blueprints-tab'): void;
+  (e: 'open-manuals-tab'): void;
   (e: 'open-scratchpad-tab'): void;
   (e: 'open-diff-tab'): void;
   (e: 'open-assets-tab'): void;
@@ -20,10 +25,220 @@ const emit = defineEmits<{
 
 const messagesEl = ref<HTMLElement | null>(null);
 const composerEl = ref<HTMLTextAreaElement | null>(null);
+const docFileInputEl = ref<HTMLInputElement | null>(null);
 
 const isRenamingThread = ref(false);
 const renameDraft = ref('');
 const confirmDeleteThread = ref(false);
+
+const isDragOver = ref(false);
+let dragDepth = 0;
+const isParsingAttachment = ref(false);
+const attachmentError = ref<string | null>(null);
+const bubbleApplyFeedback = reactive<
+  Record<string, { type: 'info' | 'warn' | 'danger'; text: string }>
+>({});
+
+function itemHasShrinkWarning(item: StagingDiffItem): boolean {
+  const op = item.op;
+  if (
+    op.kind === 'card_field_update' ||
+    op.kind === 'greeting_set_main' ||
+    op.kind === 'greeting_update'
+  ) {
+    const applied = applyTextEdit(op.expectedBefore, op.edit);
+    if (!applied.ok) return false;
+    return computeDiffShrinkWarning(op.expectedBefore, applied.value).isShrunk;
+  }
+  if (op.kind === 'worldbook_update') {
+    const before = typeof op.expectedBefore.content === 'string' ? op.expectedBefore.content : '';
+    if (!before) return false;
+    if (op.contentEdit) {
+      const applied = applyTextEdit(before, op.contentEdit);
+      if (!applied.ok) return false;
+      return computeDiffShrinkWarning(before, applied.value).isShrunk;
+    }
+    if (typeof op.fields.content === 'string') {
+      return computeDiffShrinkWarning(before, op.fields.content).isShrunk;
+    }
+  }
+  if (op.kind === 'card_script_update') {
+    const before = typeof op.expectedBefore.content === 'string' ? op.expectedBefore.content : '';
+    if (!before) return false;
+    if (op.contentEdit) {
+      const applied = applyTextEdit(before, op.contentEdit);
+      if (!applied.ok) return false;
+      return computeDiffShrinkWarning(before, applied.value).isShrunk;
+    }
+    if (typeof op.patch.content === 'string') {
+      return computeDiffShrinkWarning(before, op.patch.content).isShrunk;
+    }
+  }
+  return false;
+}
+
+const linkedDiffByMessageId = computed(() => {
+  const map: Record<
+    string,
+    {
+      totalCount: number;
+      pendingCount: number;
+      appliedCount: number;
+      conflictCount: number;
+      hasShrinkWarning: boolean;
+    }
+  > = {};
+  for (const item of props.store.stagingDiffItems.value) {
+    const msgId = item.sourceMessageId;
+    if (!msgId) continue;
+    let entry = map[msgId];
+    if (!entry) {
+      entry = {
+        totalCount: 0,
+        pendingCount: 0,
+        appliedCount: 0,
+        conflictCount: 0,
+        hasShrinkWarning: false,
+      };
+      map[msgId] = entry;
+    }
+    entry.totalCount += 1;
+    if (item.status === 'applied') {
+      entry.appliedCount += 1;
+    } else {
+      entry.pendingCount += 1;
+      if (item.status === 'conflict') {
+        entry.conflictCount += 1;
+      }
+      if (!entry.hasShrinkWarning && itemHasShrinkWarning(item)) {
+        entry.hasShrinkWarning = true;
+      }
+    }
+  }
+  return map;
+});
+
+function isMessageReadFolded(index: number): boolean {
+  return isReadResultFoldedInContext(props.store.activeThread.value.messages, index, {
+    retainRecentReadTurns: props.store.effectiveRetainReadTurns.value,
+  });
+}
+
+function handleBubbleQuickApply(messageId: string): void {
+  runGuarded(async () => {
+    delete bubbleApplyFeedback[messageId];
+    const outcome = await props.store.applyDiffItemsByMessageId(messageId);
+    if (outcome.status === 'ok') {
+      bubbleApplyFeedback[messageId] = {
+        type: 'info',
+        text: `已安全写入 ${outcome.appliedIds.length} 项提案至酒馆，并已自动留存写前滚动快照（随时可回滚）。`,
+      };
+    } else if (outcome.status === 'conflict') {
+      bubbleApplyFeedback[messageId] = {
+        type: 'warn',
+        text: `检测到 ${outcome.conflicts.length} 项基线冲突，已暂停整批写入。请点击右侧「🔍 审阅 Diff」处理冲突或强写。`,
+      };
+    } else if (outcome.status === 'snapshot_failed') {
+      bubbleApplyFeedback[messageId] = {
+        type: 'danger',
+        text: `写前快照失败，已中止写入：${outcome.error}（可前往 Diff 队列确认是否跳过快照写入）`,
+      };
+    } else if (outcome.status === 'partial_failure') {
+      bubbleApplyFeedback[messageId] = {
+        type: 'danger',
+        text: `${outcome.error}（请前往 Diff 队列或快照列表一键回滚）`,
+      };
+    } else {
+      bubbleApplyFeedback[messageId] = {
+        type: 'danger',
+        text: outcome.error,
+      };
+    }
+  });
+}
+
+function triggerDocFilePicker(): void {
+  docFileInputEl.value?.click();
+}
+
+async function ingestSelectedFiles(files: Iterable<File>): Promise<void> {
+  const list = Array.from(files);
+  if (list.length === 0) return;
+  attachmentError.value = null;
+  isParsingAttachment.value = true;
+  const errors: string[] = [];
+  try {
+    for (const file of list) {
+      try {
+        const attachment = await ingestReferenceDocument(file);
+        props.store.addPendingAttachment(attachment);
+      } catch (fileErr) {
+        errors.push(
+          `${file.name}：${fileErr instanceof Error ? fileErr.message : String(fileErr)}`,
+        );
+      }
+    }
+    if (errors.length > 0) {
+      attachmentError.value = errors.join('；');
+    }
+  } finally {
+    isParsingAttachment.value = false;
+  }
+}
+
+async function handleDocFileChange(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const files = input.files;
+  if (files && files.length > 0) {
+    await ingestSelectedFiles(files);
+  }
+  input.value = '';
+}
+
+function hasFileTransfer(event: DragEvent): boolean {
+  const types = event.dataTransfer?.types;
+  if (!types) return false;
+  return Array.from(types).includes('Files');
+}
+
+function handleDragEnter(event: DragEvent): void {
+  if (!hasFileTransfer(event)) return;
+  event.preventDefault();
+  dragDepth += 1;
+  isDragOver.value = true;
+}
+
+function handleDragOver(event: DragEvent): void {
+  if (!hasFileTransfer(event)) return;
+  event.preventDefault();
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'copy';
+  }
+}
+
+function handleDragLeave(event: DragEvent): void {
+  if (!hasFileTransfer(event)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) {
+    isDragOver.value = false;
+  }
+}
+
+async function handleDrop(event: DragEvent): Promise<void> {
+  if (!hasFileTransfer(event)) return;
+  event.preventDefault();
+  dragDepth = 0;
+  isDragOver.value = false;
+  const files = event.dataTransfer?.files;
+  if (files && files.length > 0) {
+    await ingestSelectedFiles(files);
+  }
+}
+
+function handleBlueprintSelectChange(event: Event): void {
+  const value = (event.target as HTMLSelectElement).value;
+  props.store.setActiveThreadBlueprint(value || null);
+}
 
 function runGuarded(action: () => void | Promise<void>): void {
   if (props.guardUnsaved) {
@@ -99,12 +314,15 @@ async function handleDeleteThread(): Promise<void> {
 }
 
 async function handleSend(): Promise<void> {
+  const hasPayload =
+    Boolean(props.store.draftInput.value.trim()) ||
+    props.store.pendingAttachments.value.length > 0;
   if (
     props.store.isGenerating.value ||
     props.store.isWritingAsset.value ||
     props.store.threadReadError.value !== null ||
     Boolean(props.store.boundAssetBlockReason.value) ||
-    !props.store.draftInput.value.trim()
+    !hasPayload
   ) {
     return;
   }
@@ -177,7 +395,17 @@ defineExpose({
 </script>
 
 <template>
-  <section class="st-cw-chat">
+  <section
+    class="st-cw-chat"
+    :class="{ 'st-cw-chat--dragover': isDragOver }"
+    @dragenter="handleDragEnter"
+    @dragover="handleDragOver"
+    @dragleave="handleDragLeave"
+    @drop="handleDrop"
+  >
+    <div v-if="isDragOver" class="st-cw-drop-overlay" aria-live="polite">
+      <span>📄 松开以将本地参考文档（.txt / .md / .csv / .docx）作为折叠附件加入本轮对话</span>
+    </div>
     <!-- Thread Switcher Bar -->
     <div class="st-cw-thread-bar">
       <template v-if="isRenamingThread">
@@ -251,6 +479,8 @@ defineExpose({
       :store="store"
       @open-preset-tab="emit('open-preset-tab')"
       @open-packs-tab="emit('open-packs-tab')"
+      @open-blueprints-tab="emit('open-blueprints-tab')"
+      @open-manuals-tab="emit('open-manuals-tab')"
     />
 
     <!-- Chat Completion Capability Notice (independent from TavernHelper) -->
@@ -365,7 +595,7 @@ defineExpose({
       </div>
 
       <MessageItem
-        v-for="msg in store.activeThread.value.messages"
+        v-for="(msg, msgIndex) in store.activeThread.value.messages"
         :key="msg.id"
         :message="msg"
         :is-busy="
@@ -374,9 +604,16 @@ defineExpose({
           Boolean(store.boundAssetBlockReason.value)
         "
         :has-bound-card="Boolean(store.boundAsset.value)"
+        :is-read-folded="msg.kind === 'read_result' ? isMessageReadFolded(msgIndex) : false"
+        :linked-diff="linkedDiffByMessageId[msg.id] ?? null"
+        :bubble-apply-status="bubbleApplyFeedback[msg.id] ?? null"
         @edit="(id, content) => store.editMessage(id, content)"
         @delete="(id) => store.deleteMessage(id)"
         @regenerate="(id) => store.regenerateAssistantMessage(id)"
+        @continue="(id) => store.continueAssistantMessage(id)"
+        @toggle-read-collapse="(id) => store.toggleMessageReadCollapse(id)"
+        @toggle-attachment-collapse="(mId, aId) => store.toggleMessageAttachmentCollapse(mId, aId)"
+        @quick-apply-diff="handleBubbleQuickApply"
         @pin="handlePinMessage"
         @organize-patch="handleOrganizePatch"
         @quick-fill="handleQuickFill"
@@ -420,6 +657,89 @@ defineExpose({
         >
           ⚖️ 待审 Diff ({{ store.pendingDiffCount.value }}) →
         </button>
+      </div>
+
+      <!-- Authoring Blueprint Mount + Reference Document Attachment Bar (Phase 5A) -->
+      <div class="st-cw-composer-tools">
+        <div class="st-cw-blueprint-picker">
+          <label class="st-cw-blueprint-label" for="st_cw_thread_blueprint">📐 配方</label>
+          <select
+            id="st_cw_thread_blueprint"
+            class="st-cw-select st-cw-blueprint-select"
+            :value="store.activeThread.value.activeBlueprintId ?? ''"
+            :disabled="store.threadReadError.value !== null || store.isGenerating.value"
+            aria-label="当前会话挂载的制卡经验配方"
+            @change="handleBlueprintSelectChange"
+          >
+            <option value="">不挂载经验配方</option>
+            <option
+              v-for="bp in store.config.authoringBlueprints ?? []"
+              :key="bp.id"
+              :value="bp.id"
+            >
+              {{ bp.name }}
+            </option>
+          </select>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+            title="打开制卡经验配方库（新建、编辑或从当前绑定卡提炼）"
+            @click="emit('open-blueprints-tab')"
+          >
+            管理
+          </button>
+        </div>
+
+        <div class="st-cw-toolbar-row">
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :disabled="isParsingAttachment || store.threadReadError.value !== null"
+            title="选择或拖入本地参考文档（.txt / .md / .csv / .docx，支持 UTF-8 / GB18030 自动防乱码）"
+            @click="triggerDocFilePicker"
+          >
+            {{ isParsingAttachment ? '解析文档中…' : '📎 附加参考文档' }}
+          </button>
+          <input
+            ref="docFileInputEl"
+            type="file"
+            multiple
+            accept=".txt,.md,.markdown,.csv,.docx,text/plain,text/markdown,text/csv,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            class="st-cw-sr-only"
+            @change="handleDocFileChange"
+          />
+        </div>
+      </div>
+
+      <div v-if="attachmentError" class="st-cw-banner st-cw-banner--danger">
+        <span>参考文档读取失败：{{ attachmentError }}</span>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+          @click="attachmentError = null"
+        >
+          ✕
+        </button>
+      </div>
+
+      <div v-if="store.pendingAttachments.value.length > 0" class="st-cw-pending-attachments">
+        <span
+          v-for="att in store.pendingAttachments.value"
+          :key="att.id"
+          class="st-cw-attachment-chip"
+          :title="`${att.fileName} (${att.fileType.toUpperCase()}, ${att.charCount} 字${att.encoding ? `, ${att.encoding}` : ''})`"
+        >
+          <span>📄 {{ att.fileName }}</span>
+          <small>{{ att.charCount.toLocaleString() }} 字</small>
+          <button
+            type="button"
+            class="st-cw-chip-remove"
+            aria-label="移除该参考文档附件"
+            @click="store.removePendingAttachment(att.id)"
+          >
+            ✕
+          </button>
+        </span>
       </div>
 
       <div v-if="store.activeQuickPrompts.value.length > 0" class="st-cw-capsules">
@@ -473,7 +793,7 @@ defineExpose({
             type="button"
             class="st-cw-btn st-cw-btn--primary"
             :disabled="
-              !store.draftInput.value.trim() ||
+              (!store.draftInput.value.trim() && store.pendingAttachments.value.length === 0) ||
               !store.generationAvailable.value ||
               store.isWritingAsset.value ||
               store.threadReadError.value !== null ||

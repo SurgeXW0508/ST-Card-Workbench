@@ -3,11 +3,13 @@ import type {
   AssembledPromptResult,
   AssetSubTab,
   AssetWriteOutcome,
+  AuthoringBlueprint,
   AuthoringMode,
   BoundAssetState,
   CardSnapshotDocument,
   CardSnapshotIndex,
   CharacterListItem,
+  ContextBudgetSettings,
   DockedWidthPreset,
   MvuCdnPreference,
   NormalizedCardScript,
@@ -18,8 +20,10 @@ import type {
   QuickPromptCapsule,
   RawWorldbookData,
   RawWorldbookEntry,
+  ReferenceDocAttachment,
   RegexScriptData,
   ScratchpadItem,
+  ScratchpadStatus,
   StagingDiffItem,
   StorageMode,
   ThreadDocument,
@@ -30,6 +34,17 @@ import type {
   WorkbenchMessage,
 } from '@/types';
 import {
+  exportBlueprintsLibraryJson,
+  exportSingleBlueprintJson,
+  extractBlueprintDraftFromAsset,
+  parseImportedBlueprintsJson,
+  type ExtractedBlueprintDraft,
+} from '@/domain/authoringBlueprints';
+import {
+  getBuiltinManualById,
+  listEffectiveManuals,
+} from '@/domain/builtinManuals';
+import {
   ALL_BUILTIN_PACK_IDS,
   createBuiltinPromptPacks,
   getBuiltinPromptPackById,
@@ -38,11 +53,16 @@ import {
 } from '@/domain/builtinPacks';
 import {
   buildResidentCardCatalog,
+  DEFAULT_CATALOG_MAX_CHARS,
+  DEFAULT_MVU_SUMMARY_MAX_CHARS,
   getBuiltInProtocolGuide,
   getCardAlternateGreetings,
   getCardScopedRegexes,
   getCardTextField,
+  getUnboundManualProtocolGuide,
 } from '@/domain/cardCatalogBuilder';
+import { DEFAULT_DIAGNOSTICS_MAX_CHARS } from '@/domain/liveFloorDiagnostics';
+import { DEFAULT_READ_MAX_CHARS } from '@/domain/protocolParser';
 import {
   extractEditableTavernHelperState,
   getTopLevelScriptIds,
@@ -73,7 +93,11 @@ import {
   classifyPresetPrompts,
   getEnabledNonPlaceholderPromptIds,
 } from '@/domain/presetLens';
-import { assembleOrderedPrompts } from '@/domain/promptAssembler';
+import {
+  assembleOrderedPrompts,
+  DEFAULT_RETAIN_RECENT_READ_TURNS,
+  isReadResultFoldedInContext,
+} from '@/domain/promptAssembler';
 import {
   AssetTransferService,
   defaultAssetTransferService,
@@ -86,6 +110,7 @@ import {
 import {
   ChatCompletionChannel,
   defaultChatCompletionChannel,
+  type EffectiveMaxTokensInfo,
 } from '@/services/chatCompletionChannel';
 import {
   GenerationRunner,
@@ -328,6 +353,51 @@ function createId(prefix: string): string {
   return generateSafeId(prefix);
 }
 
+const DEFAULT_CONTEXT_BUDGET: ContextBudgetSettings = {
+  unlimitedPassThrough: false,
+  readMaxChars: DEFAULT_READ_MAX_CHARS,
+  catalogMaxChars: DEFAULT_CATALOG_MAX_CHARS,
+  mvuSummaryMaxChars: DEFAULT_MVU_SUMMARY_MAX_CHARS,
+  diagnosticsMaxChars: DEFAULT_DIAGNOSTICS_MAX_CHARS,
+  retainRecentReadTurns: DEFAULT_RETAIN_RECENT_READ_TURNS,
+  maxOutputTokensOverride: null,
+};
+
+function normalizeContextBudget(raw?: Partial<ContextBudgetSettings> | null): ContextBudgetSettings {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_CONTEXT_BUDGET };
+  }
+  return {
+    unlimitedPassThrough: Boolean(raw.unlimitedPassThrough),
+    readMaxChars:
+      typeof raw.readMaxChars === 'number' && Number.isFinite(raw.readMaxChars) && raw.readMaxChars >= 1000
+        ? Math.floor(raw.readMaxChars)
+        : DEFAULT_CONTEXT_BUDGET.readMaxChars,
+    catalogMaxChars:
+      typeof raw.catalogMaxChars === 'number' && Number.isFinite(raw.catalogMaxChars) && raw.catalogMaxChars >= 1000
+        ? Math.floor(raw.catalogMaxChars)
+        : DEFAULT_CONTEXT_BUDGET.catalogMaxChars,
+    mvuSummaryMaxChars:
+      typeof raw.mvuSummaryMaxChars === 'number' && Number.isFinite(raw.mvuSummaryMaxChars) && raw.mvuSummaryMaxChars >= 200
+        ? Math.floor(raw.mvuSummaryMaxChars)
+        : DEFAULT_CONTEXT_BUDGET.mvuSummaryMaxChars,
+    diagnosticsMaxChars:
+      typeof raw.diagnosticsMaxChars === 'number' && Number.isFinite(raw.diagnosticsMaxChars) && raw.diagnosticsMaxChars >= 600
+        ? Math.floor(raw.diagnosticsMaxChars)
+        : DEFAULT_CONTEXT_BUDGET.diagnosticsMaxChars,
+    retainRecentReadTurns:
+      raw.retainRecentReadTurns === null
+        ? null
+        : typeof raw.retainRecentReadTurns === 'number' && Number.isFinite(raw.retainRecentReadTurns) && raw.retainRecentReadTurns >= 0
+          ? Math.floor(raw.retainRecentReadTurns)
+          : DEFAULT_CONTEXT_BUDGET.retainRecentReadTurns,
+    maxOutputTokensOverride:
+      typeof raw.maxOutputTokensOverride === 'number' && Number.isFinite(raw.maxOutputTokensOverride) && raw.maxOutputTokensOverride > 0
+        ? Math.floor(raw.maxOutputTokensOverride)
+        : null,
+  };
+}
+
 function createDefaultConfig(mode: StorageMode): WorkbenchConfigDocument {
   return {
     schemaVersion: 1,
@@ -342,6 +412,10 @@ function createDefaultConfig(mode: StorageMode): WorkbenchConfigDocument {
       cdnHost: DEFAULT_MVU_CDN_HOST,
       allowSandboxCdn: false,
     },
+    authoringBlueprints: [],
+    manualOverrides: {},
+    contextBudget: { ...DEFAULT_CONTEXT_BUDGET },
+    mountConfirmedScratchpad: false,
   };
 }
 
@@ -410,6 +484,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   });
   const activeThread = ref<ThreadDocument>(createDefaultThread());
   const draftInput = ref('');
+  const pendingAttachments = ref<ReferenceDocAttachment[]>([]);
+  const hostPresetRevision = ref(0);
 
   const isGenerating = ref(false);
   const generatingThreadId = ref<string | null>(null);
@@ -587,13 +663,57 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     () => stagingDiffItems.value.filter((item) => item.status !== 'applied').length,
   );
 
+  const contextBudget = computed<ContextBudgetSettings>(() =>
+    normalizeContextBudget(config.contextBudget),
+  );
+
+  const effectiveMaxTokensInfo = computed<EffectiveMaxTokensInfo>(() => {
+    void hostPresetRevision.value;
+    return channel.getEffectiveMaxTokensInfo(contextBudget.value.maxOutputTokensOverride);
+  });
+
+  const effectiveRetainReadTurns = computed<number | null>(() =>
+    contextBudget.value.unlimitedPassThrough
+      ? null
+      : contextBudget.value.retainRecentReadTurns,
+  );
+
   const residentCatalogResult = computed(() =>
-    boundAsset.value ? buildResidentCardCatalog(boundAsset.value) : null,
+    boundAsset.value
+      ? buildResidentCardCatalog(boundAsset.value, {
+          maxChars: contextBudget.value.catalogMaxChars,
+          mvuSummaryMaxChars: contextBudget.value.mvuSummaryMaxChars,
+          unlimited: contextBudget.value.unlimitedPassThrough,
+        })
+      : null,
   );
 
   const activeProtocolGuide = computed(() =>
-    boundAsset.value ? getBuiltInProtocolGuide(authoringMode.value) : '',
+    boundAsset.value
+      ? getBuiltInProtocolGuide(authoringMode.value)
+      : getUnboundManualProtocolGuide(),
   );
+
+  const confirmedScratchpadText = computed<string>(() => {
+    if (!config.mountConfirmedScratchpad) return '';
+    const confirmedItems = config.scratchpad.filter(
+      (item) => item.status === 'confirmed' && typeof item.content === 'string' && item.content.trim().length > 0,
+    );
+    if (confirmedItems.length === 0) return '';
+    const blocks = confirmedItems.map(
+      (item) => `### ${item.title || '已拍板设定'}\n${item.content.trim()}`,
+    );
+    return `[草稿本 — 已拍板共识 (Confirmed)]\n以下为创作者已明确拍板的共识锚点，后续构思与改卡请直接遵守，勿推翻重来：\n\n${blocks.join('\n\n')}`;
+  });
+
+  const activeBlueprint = computed<AuthoringBlueprint | null>(() => {
+    const bpId = activeThread.value.activeBlueprintId;
+    if (!bpId) return null;
+    const list = config.authoringBlueprints ?? [];
+    return list.find((bp) => bp.id === bpId) ?? null;
+  });
+
+  const effectiveManuals = computed(() => listEffectiveManuals(config.manualOverrides));
 
   const boundCardHasRegex = computed(() =>
     boundAsset.value ? getCardScopedRegexes(boundAsset.value.card).length > 0 : false,
@@ -639,8 +759,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       promptPacks: config.promptPacks,
       threadHistory: activeThread.value.messages,
       currentUserInput: draftInput.value,
-      residentCardCatalog: residentCatalogResult.value?.text,
+      currentAttachments: pendingAttachments.value,
       protocolGuide: activeProtocolGuide.value || undefined,
+      confirmedScratchpad: confirmedScratchpadText.value || undefined,
+      residentCardCatalog: residentCatalogResult.value?.text,
+      activeBlueprint: activeBlueprint.value,
+      retainRecentReadTurns: effectiveRetainReadTurns.value,
     }),
   );
 
@@ -1053,6 +1177,20 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         allowSandboxCdn: Boolean(config.mvuCdnPreference.allowSandboxCdn),
       };
     }
+    if (Array.isArray(config.authoringBlueprints)) {
+      snap.authoringBlueprints = config.authoringBlueprints.map((bp) => ({ ...bp }));
+    }
+    if (config.manualOverrides && Object.keys(config.manualOverrides).length > 0) {
+      const cleaned: Record<string, string> = {};
+      for (const [k, v] of Object.entries(config.manualOverrides)) {
+        if (typeof v === 'string' && v.trim()) cleaned[k] = v;
+      }
+      if (Object.keys(cleaned).length > 0) {
+        snap.manualOverrides = cleaned;
+      }
+    }
+    snap.contextBudget = normalizeContextBudget(config.contextBudget);
+    snap.mountConfirmedScratchpad = Boolean(config.mountConfirmedScratchpad);
     return snap;
   }
 
@@ -1134,6 +1272,201 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     void enqueueConfigSave();
   }
 
+  function updateContextBudget(patch: Partial<ContextBudgetSettings>): void {
+    if (!canMutate()) return;
+    const prev = normalizeContextBudget(config.contextBudget);
+    config.contextBudget = normalizeContextBudget({
+      ...prev,
+      ...patch,
+    });
+    void enqueueConfigSave();
+  }
+
+  function setMountConfirmedScratchpad(enabled: boolean): void {
+    if (!canMutate()) return;
+    config.mountConfirmedScratchpad = Boolean(enabled);
+    void enqueueConfigSave();
+  }
+
+  function saveManualOverride(manualId: string, content: string): boolean {
+    if (!canMutate()) return false;
+    const official = getBuiltinManualById(manualId);
+    if (!official) return false;
+    if (!config.manualOverrides || typeof config.manualOverrides !== 'object') {
+      config.manualOverrides = {};
+    }
+    const trimmed = content.trim();
+    if (!trimmed || content === official.content) {
+      delete config.manualOverrides[manualId];
+    } else {
+      config.manualOverrides[manualId] = content;
+    }
+    void enqueueConfigSave();
+    return true;
+  }
+
+  function resetManualOverride(manualId: string): boolean {
+    if (!canMutate()) return false;
+    if (!config.manualOverrides || !(manualId in config.manualOverrides)) return false;
+    delete config.manualOverrides[manualId];
+    void enqueueConfigSave();
+    return true;
+  }
+
+  // --- Authoring Blueprints Library CRUD (§3.1 item 3) ---
+
+  function ensureBlueprintsArray(): AuthoringBlueprint[] {
+    if (!Array.isArray(config.authoringBlueprints)) {
+      config.authoringBlueprints = [];
+    }
+    return config.authoringBlueprints;
+  }
+
+  function createAuthoringBlueprint(
+    partial?: Partial<AuthoringBlueprint>,
+  ): AuthoringBlueprint | null {
+    if (!canMutate()) return null;
+    const bp: AuthoringBlueprint = {
+      id: createId('bp'),
+      name: partial?.name?.trim() || '新建制卡经验配方',
+      description: partial?.description ?? '',
+      content: partial?.content ?? '',
+      updatedAt: Date.now(),
+    };
+    ensureBlueprintsArray().unshift(bp);
+    void enqueueConfigSave();
+    return bp;
+  }
+
+  function saveAuthoringBlueprint(updated: AuthoringBlueprint): void {
+    if (!canMutate()) return;
+    const list = ensureBlueprintsArray();
+    const idx = list.findIndex((b) => b.id === updated.id);
+    const cloned: AuthoringBlueprint = {
+      id: updated.id || createId('bp'),
+      name: updated.name.trim() || '未命名经验配方',
+      description: updated.description ?? '',
+      content: updated.content,
+      updatedAt: Date.now(),
+    };
+    if (idx >= 0) {
+      list.splice(idx, 1, cloned);
+    } else {
+      list.unshift(cloned);
+    }
+    void enqueueConfigSave();
+  }
+
+  function duplicateAuthoringBlueprint(bpId: string): AuthoringBlueprint | null {
+    if (!canMutate()) return null;
+    const source = ensureBlueprintsArray().find((b) => b.id === bpId);
+    if (!source) return null;
+    return createAuthoringBlueprint({
+      name: `${source.name} (副本)`,
+      description: source.description,
+      content: source.content,
+    });
+  }
+
+  function deleteAuthoringBlueprint(bpId: string): void {
+    if (!canMutate()) return;
+    const list = ensureBlueprintsArray();
+    const idx = list.findIndex((b) => b.id === bpId);
+    if (idx < 0) return;
+    list.splice(idx, 1);
+    if (activeThread.value.activeBlueprintId === bpId) {
+      activeThread.value.activeBlueprintId = null;
+      void enqueueActiveThreadSave();
+    }
+    void enqueueConfigSave();
+  }
+
+  function setActiveThreadBlueprint(bpId: string | null): void {
+    if (!canMutate() || threadReadError.value !== null) return;
+    const normalized = typeof bpId === 'string' && bpId.trim() ? bpId.trim() : null;
+    activeThread.value.activeBlueprintId = normalized;
+    activeThread.value.updatedAt = Date.now();
+    void enqueueActiveThreadSave();
+  }
+
+  function exportSingleBlueprint(bpId: string): string | null {
+    const bp = ensureBlueprintsArray().find((b) => b.id === bpId);
+    if (!bp) return null;
+    return exportSingleBlueprintJson(bp);
+  }
+
+  function exportAllBlueprints(): string {
+    return exportBlueprintsLibraryJson(ensureBlueprintsArray());
+  }
+
+  function importBlueprintsFromJson(
+    jsonText: string,
+  ): { ok: true; importedCount: number } | { ok: false; errors: string[] } {
+    if (!canMutate()) {
+      return { ok: false, errors: ['工作台处于只读错误态，禁止导入修改。'] };
+    }
+    const parsed = parseImportedBlueprintsJson(jsonText);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    const list = ensureBlueprintsArray();
+    const existingIds = new Set(list.map((b) => b.id));
+    for (const incoming of parsed.blueprints) {
+      const normalized: AuthoringBlueprint = {
+        ...incoming,
+        id: existingIds.has(incoming.id) ? createId('bp') : incoming.id,
+        updatedAt: Date.now(),
+      };
+      existingIds.add(normalized.id);
+      list.unshift(normalized);
+    }
+    void enqueueConfigSave();
+    return { ok: true, importedCount: parsed.blueprints.length };
+  }
+
+  function extractBlueprintDraftFromBoundCard(): ExtractedBlueprintDraft | null {
+    if (!boundAsset.value) return null;
+    return extractBlueprintDraftFromAsset(boundAsset.value);
+  }
+
+  // --- Pending Reference Document Attachments (§3.1 item 5) ---
+
+  function addPendingAttachment(att: ReferenceDocAttachment): void {
+    pendingAttachments.value = [...pendingAttachments.value, { ...att }];
+  }
+
+  function removePendingAttachment(attId: string): void {
+    pendingAttachments.value = pendingAttachments.value.filter((a) => a.id !== attId);
+  }
+
+  function clearPendingAttachments(): void {
+    pendingAttachments.value = [];
+  }
+
+  function toggleMessageReadCollapse(messageId: string): void {
+    if (!canMutate() || threadReadError.value !== null) return;
+    const msgs = activeThread.value.messages;
+    const idx = msgs.findIndex((m) => m.id === messageId);
+    if (idx < 0 || msgs[idx].kind !== 'read_result') return;
+    const currentlyFolded = isReadResultFoldedInContext(msgs, idx, {
+      retainRecentReadTurns: effectiveRetainReadTurns.value,
+    });
+    msgs[idx].collapsedInContext = !currentlyFolded;
+    activeThread.value.updatedAt = Date.now();
+    void enqueueActiveThreadSave();
+  }
+
+  function toggleMessageAttachmentCollapse(messageId: string, attachmentId: string): void {
+    if (!canMutate() || threadReadError.value !== null) return;
+    const msg = activeThread.value.messages.find((m) => m.id === messageId);
+    if (!msg || !Array.isArray(msg.attachments)) return;
+    const att = msg.attachments.find((a) => a.id === attachmentId);
+    if (!att) return;
+    att.collapsed = !att.collapsed;
+    activeThread.value.updatedAt = Date.now();
+    void enqueueActiveThreadSave();
+  }
+
   function enqueueActiveThreadSave(immediate = false): Promise<void> {
     if (!canMutate() || threadReadError.value !== null) return Promise.resolve();
     syncActiveThreadSummaryInMemory();
@@ -1158,6 +1491,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   function refreshHostPresets(): void {
     refreshGenerationCapability();
     refreshActiveHostCharacter();
+    hostPresetRevision.value += 1;
 
     const result = presetSync.refreshSnapshot(
       config.presetSourceMode,
@@ -1218,6 +1552,22 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
           cdnHost: DEFAULT_MVU_CDN_HOST,
           allowSandboxCdn: false,
         };
+
+    config.authoringBlueprints = Array.isArray(loaded.authoringBlueprints)
+      ? loaded.authoringBlueprints.map((bp) => ({ ...bp }))
+      : [];
+
+    config.manualOverrides =
+      loaded.manualOverrides && typeof loaded.manualOverrides === 'object'
+        ? Object.fromEntries(
+            Object.entries(loaded.manualOverrides).filter(
+              ([, v]) => typeof v === 'string' && v.trim().length > 0,
+            ),
+          )
+        : {};
+
+    config.contextBudget = normalizeContextBudget(loaded.contextBudget);
+    config.mountConfirmedScratchpad = Boolean(loaded.mountConfirmedScratchpad);
   }
 
   // --- Data Maid Pointer Self-Healing (§2.5 item 4) ---
@@ -2336,6 +2686,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     activeThread.value = fresh;
     assetLoading.value = true;
     draftInput.value = '';
+    pendingAttachments.value = [];
     threadReadError.value = null;
     threadActionError.value = null;
     try {
@@ -2504,7 +2855,11 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
           op.expectedBefore = alts[op.index];
         }
       } else if (op.kind === 'worldbook_add') {
-        op.worldbookName = asset.primaryWorldbookName;
+        if (asset.primaryWorldbookName) {
+          op.worldbookName = asset.primaryWorldbookName;
+        } else {
+          delete op.worldbookName;
+        }
       } else if (op.kind === 'worldbook_update') {
         op.worldbookName = asset.primaryWorldbookName;
         if (asset.worldbook) {
@@ -2595,8 +2950,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     void enqueueActiveThreadSave();
   }
 
-  async function applySelectedStagingDiff(
-    options: { forceOverwriteConflictIds?: string[]; skipSnapshotOnFailure?: boolean } = {},
+  async function executeStagingDiffBatch(
+    targetItems: readonly StagingDiffItem[],
+    options: {
+      forceOverwriteConflictIds?: string[];
+      skipSnapshotOnFailure?: boolean;
+      snapshotLabel?: string;
+    } = {},
   ): Promise<AssetWriteOutcome> {
     const originThread = activeThread.value;
     const originAvatar = originThread.boundCard?.avatar;
@@ -2618,23 +2978,20 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (!Array.isArray(originThread.stagingDiff)) {
       originThread.stagingDiff = [];
     }
-    const selectedItems = originThread.stagingDiff.filter(
-      (item) => item.selected && item.status !== 'applied',
-    );
-    if (selectedItems.length === 0) {
+    if (targetItems.length === 0) {
       return { status: 'error', error: '请先勾选至少一条待审提案' };
     }
 
     return trackAssetWrite(async () => {
       const outcome = await writeTx.executeOps({
         avatar: originAvatar,
-        items: selectedItems,
+        items: targetItems,
         forceOverwriteConflictIds: options.forceOverwriteConflictIds
           ? new Set(options.forceOverwriteConflictIds)
           : undefined,
         unlockedScriptIds: getUnlockedScriptIdSetForAvatar(originAvatar),
         skipSnapshotOnFailure: options.skipSnapshotOnFailure,
-        snapshotLabel: `应用 ${selectedItems.length} 项 Diff 提案前`,
+        snapshotLabel: options.snapshotLabel ?? `应用 ${targetItems.length} 项 Diff 提案前`,
       });
 
       const stillViewing = isStillViewingOrigin(originThread, originAvatar, originStorage);
@@ -2652,6 +3009,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
             item.updatedAt = Date.now();
           }
         }
+        const updatedDisplayName = getCardTextField(outcome.freshAsset.card, 'name').trim();
+        if (updatedDisplayName && originThread.boundCard && originThread.boundCard.displayName !== updatedDisplayName) {
+          originThread.boundCard = {
+            ...originThread.boundCard,
+            displayName: updatedDisplayName,
+          };
+        }
         originThread.updatedAt = Date.now();
         await recheckStagingDiffAgainstAsset(
           outcome.freshAsset,
@@ -2668,6 +3032,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
           boundAsset.value = outcome.freshAsset;
           syncAssetEditorDraftWithBoundAsset(false);
           await loadSnapshotsForAvatar(originAvatar, originThread.id, originRepo);
+          if (outcome.freshAsset.primaryWorldbookStatus === 'loaded') {
+            void refreshHostWorldbookNames();
+          }
           if (
             getCardScopedRegexes(outcome.freshAsset.card).length > 0 &&
             !hostAssetBridge.isCardRegexAuthorized(originAvatar)
@@ -2735,6 +3102,35 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     });
   }
 
+  async function applySelectedStagingDiff(
+    options: { forceOverwriteConflictIds?: string[]; skipSnapshotOnFailure?: boolean } = {},
+  ): Promise<AssetWriteOutcome> {
+    const selectedItems = (activeThread.value.stagingDiff ?? []).filter(
+      (item) => item.selected && item.status !== 'applied',
+    );
+    return executeStagingDiffBatch(selectedItems, options);
+  }
+
+  /**
+   * Phase 5A (§3.1 item 4): One-click "⚡ 写入酒馆" right from a chat message bubble.
+   * Reuses the exact same bidirectional mutex, fresh-read conflict guard, and pre-write snapshot transaction.
+   */
+  async function applyDiffItemsByMessageId(
+    messageId: string,
+    options: { forceOverwriteConflictIds?: string[]; skipSnapshotOnFailure?: boolean } = {},
+  ): Promise<AssetWriteOutcome> {
+    const matching = (activeThread.value.stagingDiff ?? []).filter(
+      (item) => item.sourceMessageId === messageId && item.status !== 'applied',
+    );
+    if (matching.length === 0) {
+      return { status: 'error', error: '该消息关联的提案均已应用或已移除' };
+    }
+    return executeStagingDiffBatch(matching, {
+      ...options,
+      snapshotLabel: `气泡一键写入 ${matching.length} 项提案前`,
+    });
+  }
+
   /**
    * Executes manual asset edits from `AssetsWorkspacePane` through the exact same
    * op-level conflict checking, pre-write snapshot, and lossless merge transaction.
@@ -2782,6 +3178,17 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       }
 
       if (outcome.status === 'ok') {
+        const updatedDisplayName = getCardTextField(outcome.freshAsset.card, 'name').trim();
+        if (updatedDisplayName && originThread.boundCard && originThread.boundCard.displayName !== updatedDisplayName) {
+          originThread.boundCard = {
+            ...originThread.boundCard,
+            displayName: updatedDisplayName,
+          };
+          originThread.updatedAt = Date.now();
+          await persistOriginThread(originThread, originStorage, originQueue, true, {
+            allowDuringDispose: true,
+          });
+        }
         await recheckStagingDiffAgainstAsset(
           outcome.freshAsset,
           originThread,
@@ -3005,6 +3412,17 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       }
 
       if (outcome.status === 'ok') {
+        const rolledBackName = getCardTextField(outcome.freshAsset.card, 'name').trim();
+        if (rolledBackName && originThread.boundCard && originThread.boundCard.displayName !== rolledBackName) {
+          originThread.boundCard = {
+            ...originThread.boundCard,
+            displayName: rolledBackName,
+          };
+          originThread.updatedAt = Date.now();
+          await persistOriginThread(originThread, originStorage, originQueue, true, {
+            allowDuringDispose: true,
+          });
+        }
         await recheckStagingDiffAgainstAsset(
           outcome.freshAsset,
           originThread,
@@ -3207,14 +3625,27 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   function buildProtocolContinuationConfig(
     turnRootUserMessageId: string,
-  ): ProtocolContinuationConfig | undefined {
+  ): ProtocolContinuationConfig {
     const asset = boundAsset.value;
-    if (!asset) return undefined;
-
-    const lockedAsset = deepClone(asset);
+    const lockedAsset = asset ? deepClone(asset) : null;
     const lockedMode = authoringMode.value;
-    const lockedCatalog = buildResidentCardCatalog(lockedAsset).text;
-    const lockedGuide = getBuiltInProtocolGuide(lockedMode);
+    const lockedBudget = { ...contextBudget.value };
+    const lockedRetainTurns = lockedBudget.unlimitedPassThrough
+      ? null
+      : lockedBudget.retainRecentReadTurns;
+    const lockedCatalog = lockedAsset
+      ? buildResidentCardCatalog(lockedAsset, {
+          maxChars: lockedBudget.catalogMaxChars,
+          mvuSummaryMaxChars: lockedBudget.mvuSummaryMaxChars,
+          unlimited: lockedBudget.unlimitedPassThrough,
+        }).text
+      : undefined;
+    const lockedGuide = lockedAsset
+      ? getBuiltInProtocolGuide(lockedMode)
+      : getUnboundManualProtocolGuide();
+    const lockedConfirmed = confirmedScratchpadText.value || undefined;
+    const lockedBlueprint = activeBlueprint.value ? { ...activeBlueprint.value } : null;
+    const lockedManualOverrides = config.manualOverrides ? { ...config.manualOverrides } : null;
     const lockedPresetSnap = presetSnapshot.value;
     const lockedLens = activeLensProfile.value
       ? {
@@ -3232,16 +3663,23 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       boundAsset: lockedAsset,
       authoringMode: lockedMode,
       turnRootUserMessageId,
-      getUnlockedScriptIds: () => getUnlockedScriptIdSetForAvatar(lockedAsset.avatar),
+      maxReadChars: lockedBudget.readMaxChars,
+      unlimitedRead: lockedBudget.unlimitedPassThrough,
+      manualOverrides: lockedManualOverrides,
+      getUnlockedScriptIds: () =>
+        lockedAsset ? getUnlockedScriptIdSetForAvatar(lockedAsset.avatar) : new Set<string>(),
       buildHopPrompts: (historyBeforePlaceholder, activeReadChainRootId) =>
         assembleOrderedPrompts({
           presetSnapshot: lockedPresetSnap,
           lensProfile: lockedLens,
           promptPacks: lockedPacks,
           threadHistory: historyBeforePlaceholder,
-          residentCardCatalog: lockedCatalog,
           protocolGuide: lockedGuide,
+          confirmedScratchpad: lockedConfirmed,
+          residentCardCatalog: lockedCatalog,
+          activeBlueprint: lockedBlueprint,
           activeReadChainRootId,
+          retainRecentReadTurns: lockedRetainTurns,
         }).orderedPrompts,
     };
   }
@@ -3261,6 +3699,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     clearBoundAssetProjection();
     activeThread.value = fresh;
     draftInput.value = '';
+    pendingAttachments.value = [];
     await enqueueActiveThreadSave(true);
   }
 
@@ -3287,6 +3726,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       // P1-2: Synchronously clear old bound-card projection in the exact tick activeThread switches
       clearBoundAssetProjection();
       activeThread.value = loaded.thread;
+      pendingAttachments.value = [];
       threadsIndex.activeThreadId = loaded.thread.id;
       if (loaded.thread.boundCard?.avatar) {
         assetLoading.value = true;
@@ -3343,6 +3783,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     if (activeThread.value.id === threadId || threadsIndex.activeThreadId === threadId) {
       threadReadError.value = null;
+      pendingAttachments.value = [];
       clearBoundAssetProjection();
       if (threadsIndex.threads.length > 0) {
         const nextId = threadsIndex.threads[0].id;
@@ -3390,8 +3831,20 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     return null;
   }
 
-  async function sendUserMessage(rawText?: string): Promise<void> {
-    const text = (rawText !== undefined ? rawText : draftInput.value).trim();
+  async function sendUserMessage(
+    rawText?: string,
+    explicitAttachments?: readonly ReferenceDocAttachment[],
+  ): Promise<void> {
+    const attachmentsToSend =
+      explicitAttachments !== undefined
+        ? explicitAttachments.map((a) => ({ ...a }))
+        : rawText === undefined
+          ? pendingAttachments.value.map((a) => ({ ...a }))
+          : [];
+    const rawTrimmed = (rawText !== undefined ? rawText : draftInput.value).trim();
+    const text =
+      rawTrimmed ||
+      (attachmentsToSend.length > 0 ? '请先查阅我附加的参考文档。' : '');
     if (!text) return;
 
     threadActionError.value = null;
@@ -3408,8 +3861,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       promptPacks: config.promptPacks,
       threadHistory: historyBeforeTurn,
       currentUserInput: text,
-      residentCardCatalog: residentCatalogResult.value?.text,
+      currentAttachments: attachmentsToSend,
       protocolGuide: activeProtocolGuide.value || undefined,
+      confirmedScratchpad: confirmedScratchpadText.value || undefined,
+      residentCardCatalog: residentCatalogResult.value?.text,
+      activeBlueprint: activeBlueprint.value,
+      retainRecentReadTurns: effectiveRetainReadTurns.value,
     });
 
     if (assembled.orderedPrompts.length === 0) {
@@ -3421,7 +3878,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       activeThread.value.messages.length === 0 &&
       (activeThread.value.title === '新写卡对话' || !activeThread.value.title.trim())
     ) {
-      activeThread.value.title = deriveThreadTitle(text);
+      activeThread.value.title = deriveThreadTitle(
+        rawTrimmed || attachmentsToSend[0]?.fileName || text,
+      );
     }
 
     const userMessage: WorkbenchMessage = {
@@ -3431,6 +3890,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       content: text,
       createdAt: Date.now(),
       status: 'done',
+      ...(attachmentsToSend.length > 0 ? { attachments: attachmentsToSend } : {}),
     };
 
     const assistantMessage = reactive<WorkbenchMessage>({
@@ -3445,6 +3905,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     if (rawText === undefined) {
       draftInput.value = '';
+      pendingAttachments.value = [];
     }
 
     const target = createBoundTargetForActiveThread();
@@ -3456,6 +3917,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       assistantMessage,
       orderedPrompts: assembled.orderedPrompts,
       protocol,
+      maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
     });
   }
 
@@ -3497,11 +3959,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     let historyBeforeTurn: WorkbenchMessage[];
     let currentUserInput = '';
+    let currentAttachments: ReferenceDocAttachment[] | undefined;
     let rootUserMessageId = createId('turn');
 
     if (rootUserIdx >= 0) {
       historyBeforeTurn = messages.slice(0, rootUserIdx).map((m) => ({ ...m }));
       currentUserInput = messages[rootUserIdx].content;
+      currentAttachments = messages[rootUserIdx].attachments;
       rootUserMessageId = messages[rootUserIdx].id;
     } else {
       historyBeforeTurn = messages.slice(0, chainStart).map((m) => ({ ...m }));
@@ -3513,8 +3977,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       promptPacks: config.promptPacks,
       threadHistory: historyBeforeTurn,
       currentUserInput,
-      residentCardCatalog: residentCatalogResult.value?.text,
+      currentAttachments,
       protocolGuide: activeProtocolGuide.value || undefined,
+      confirmedScratchpad: confirmedScratchpadText.value || undefined,
+      residentCardCatalog: residentCatalogResult.value?.text,
+      activeBlueprint: activeBlueprint.value,
+      retainRecentReadTurns: effectiveRetainReadTurns.value,
     });
 
     if (assembled.orderedPrompts.length === 0) {
@@ -3531,6 +3999,61 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       orderedPrompts: assembled.orderedPrompts,
       protocol,
       chainRange: { startIndex: chainStart, endIndex: chainEnd },
+      maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
+    });
+  }
+
+  /**
+   * Phase 5A (§3.1 item 1): One-click continue for a length-truncated assistant message.
+   */
+  async function continueAssistantMessage(messageId: string): Promise<void> {
+    threadActionError.value = null;
+    const guardError = checkPreSendGuards();
+    if (guardError) {
+      threadActionError.value = guardError;
+      return;
+    }
+
+    const messages = activeThread.value.messages;
+    const idx = messages.findIndex((m) => m.id === messageId);
+    if (idx < 0) return;
+
+    const targetMsg = messages[idx];
+    if (targetMsg.role !== 'assistant') return;
+
+    const historyUpToTarget = messages.slice(0, idx + 1).map((m) => ({ ...m }));
+    const continueInstruction =
+      '上一条回复因达到单次输出上限（max_tokens）被截断。请紧接着上文最后一个字符无缝续写剩余内容，不要重复已输出部分；若刚才正在输出 <cw_patch> 或 <cw_read> JSON，请直接续接未闭合部分并补全闭合标签。';
+
+    const assembled = assembleOrderedPrompts({
+      presetSnapshot: presetSnapshot.value,
+      lensProfile: activeLensProfile.value,
+      promptPacks: config.promptPacks,
+      threadHistory: historyUpToTarget,
+      currentUserInput: continueInstruction,
+      protocolGuide: activeProtocolGuide.value || undefined,
+      confirmedScratchpad: confirmedScratchpadText.value || undefined,
+      residentCardCatalog: residentCatalogResult.value?.text,
+      activeBlueprint: activeBlueprint.value,
+      retainRecentReadTurns: effectiveRetainReadTurns.value,
+      preservePatchMessageId: targetMsg.id,
+    });
+
+    if (assembled.orderedPrompts.length === 0) {
+      threadActionError.value = '组装后的提示词为空，无法续写。';
+      return;
+    }
+
+    const rootUserMessageId = targetMsg.readTurnRootId || createId('cont');
+    const target = createBoundTargetForActiveThread();
+    const protocol = buildProtocolContinuationConfig(rootUserMessageId);
+
+    await generationRunner.startContinue({
+      target,
+      assistantMessage: targetMsg,
+      orderedPrompts: assembled.orderedPrompts,
+      protocol,
+      maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
     });
   }
 
@@ -3567,13 +4090,18 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   // --- Scratchpad ---
 
-  function pinMessageToScratchpad(message: WorkbenchMessage, customTitle?: string): ScratchpadItem | null {
+  function pinMessageToScratchpad(
+    message: WorkbenchMessage,
+    customTitle?: string,
+    status: ScratchpadStatus = 'proposed',
+  ): ScratchpadItem | null {
     if (!canMutate()) return null;
     const fallbackTitle = deriveThreadTitle(message.content);
     const item: ScratchpadItem = {
       id: createId('note'),
       title: customTitle?.trim() || `摘录：${fallbackTitle}`,
       content: message.content,
+      status,
       sourceThreadId: activeThread.value.id,
       updatedAt: Date.now(),
     };
@@ -3582,12 +4110,17 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     return item;
   }
 
-  function createScratchpadItem(title = '新建草稿', content = ''): ScratchpadItem | null {
+  function createScratchpadItem(
+    title = '新建草稿',
+    content = '',
+    status: ScratchpadStatus = 'open',
+  ): ScratchpadItem | null {
     if (!canMutate()) return null;
     const item: ScratchpadItem = {
       id: createId('note'),
       title: title.trim() || '新建草稿',
       content,
+      status,
       updatedAt: Date.now(),
     };
     config.scratchpad.unshift(item);
@@ -3597,7 +4130,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   function updateScratchpadItem(
     id: string,
-    patch: Partial<Pick<ScratchpadItem, 'title' | 'content'>>,
+    patch: Partial<Pick<ScratchpadItem, 'title' | 'content' | 'status'>>,
   ): void {
     if (!canMutate()) return;
     const item = config.scratchpad.find((n) => n.id === id);
@@ -3607,6 +4140,14 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     }
     if (typeof patch.content === 'string') {
       item.content = patch.content;
+    }
+    if (
+      patch.status === 'confirmed' ||
+      patch.status === 'proposed' ||
+      patch.status === 'open' ||
+      patch.status === 'rejected'
+    ) {
+      item.status = patch.status;
     }
     item.updatedAt = Date.now();
     void enqueueConfigSave();
@@ -3823,6 +4364,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       persistenceQueue.close();
       storage.dispose?.();
       unlockedProtectedScriptKeys.clear();
+      pendingAttachments.value = [];
       activeCharScriptReloadNotice.value = null;
       isMinimizedPill.value = false;
       auditionReturnBookmark.value = null;
@@ -3857,6 +4399,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     threadsIndex,
     activeThread,
     draftInput,
+    pendingAttachments,
     isGenerating,
     generatingThreadId,
 
@@ -3898,6 +4441,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     pendingDiffCount,
     residentCatalogResult,
     activeProtocolGuide,
+    contextBudget,
+    effectiveMaxTokensInfo,
+    effectiveRetainReadTurns,
+    confirmedScratchpadText,
+    activeBlueprint,
+    effectiveManuals,
     boundCardHasRegex,
     boundCardRegexAuthorized,
     boundCardScriptsEnabledStatus,
@@ -3939,14 +4488,33 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     deleteThread,
     sendUserMessage,
     regenerateAssistantMessage,
+    continueAssistantMessage,
     stopActiveGeneration,
     stopActiveGenerationAndWait,
     editMessage,
     deleteMessage,
+    toggleMessageReadCollapse,
+    toggleMessageAttachmentCollapse,
+    addPendingAttachment,
+    removePendingAttachment,
+    clearPendingAttachments,
     pinMessageToScratchpad,
     createScratchpadItem,
     updateScratchpadItem,
     deleteScratchpadItem,
+    setMountConfirmedScratchpad,
+    updateContextBudget,
+    saveManualOverride,
+    resetManualOverride,
+    createAuthoringBlueprint,
+    saveAuthoringBlueprint,
+    duplicateAuthoringBlueprint,
+    deleteAuthoringBlueprint,
+    setActiveThreadBlueprint,
+    exportSingleBlueprint,
+    exportAllBlueprints,
+    importBlueprintsFromJson,
+    extractBlueprintDraftFromBoundCard,
     estimateSnapshotBackupStats,
     exportFullBackupJson,
     importFullBackupJson,
@@ -3972,6 +4540,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     removeDiffItem,
     clearStagingDiff,
     applySelectedStagingDiff,
+    applyDiffItemsByMessageId,
     applyManualAssetOps,
     bindOrCreatePrimaryWorldbook,
     importEmbeddedCharacterBookAsPrimary,

@@ -2197,3 +2197,243 @@
   border-top: 1px solid var(--st-cw-border);
 }
 
+
+/* ============================================================================
+   Phase 5A: Context Budgets, Output Truncation Guard, Authoring Blueprints,
+   Reference Document Attachments, Bubble One-Click Write & 4-State Scratchpad
+   ============================================================================ */
+
+.st-cw-top-budget-badge {
+  font-family: var(--st-cw-mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.st-cw-inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--st-cw-text-secondary);
+  cursor: pointer;
+}
+
+.st-cw-budget-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--st-cw-radius-sm);
+  border: 1px solid var(--st-cw-border);
+  background: var(--st-cw-surface-soft);
+}
+
+.st-cw-budget-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+  gap: 8px;
+  align-items: start;
+}
+
+/* Chat Drag-and-Drop Overlay & Composer Tools */
+.st-cw-chat {
+  position: relative;
+}
+
+.st-cw-chat--dragover {
+  outline: 2px dashed var(--st-cw-accent);
+  outline-offset: -4px;
+}
+
+.st-cw-drop-overlay {
+  position: absolute;
+  inset: 8px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  border-radius: var(--st-cw-radius-md);
+  border: 2px dashed var(--st-cw-accent);
+  background: rgba(18, 24, 36, 0.9);
+  color: var(--st-cw-text);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+  pointer-events: none;
+}
+
+.st-cw-composer-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.st-cw-blueprint-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.st-cw-blueprint-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--st-cw-text-secondary);
+  white-space: nowrap;
+}
+
+.st-cw-blueprint-select {
+  flex: 1 1 140px;
+  min-width: 110px;
+  max-width: 260px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.st-cw-pending-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.st-cw-attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--st-cw-accent);
+  background: var(--st-cw-accent-soft);
+  color: var(--st-cw-text);
+  font-size: 12px;
+  max-width: 100%;
+}
+
+.st-cw-attachment-chip small {
+  color: var(--st-cw-text-secondary);
+  font-family: var(--st-cw-mono);
+  font-size: 11px;
+}
+
+.st-cw-chip-remove {
+  border: none;
+  background: transparent;
+  color: var(--st-cw-text-secondary);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.st-cw-chip-remove:hover {
+  color: var(--st-cw-danger);
+}
+
+.st-cw-attachments-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.st-cw-attachment-card {
+  border: 1px solid var(--st-cw-border);
+  border-radius: var(--st-cw-radius-sm);
+  background: var(--st-cw-surface-soft);
+  padding: 6px 8px;
+}
+
+/* Length Truncation Banner & Bubble One-Click Apply Bar */
+.st-cw-truncation-banner {
+  margin-top: 8px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.st-cw-bubble-apply-wrap {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.st-cw-bubble-apply-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: var(--st-cw-radius-sm);
+  border: 1px solid var(--st-cw-border-strong);
+  background: rgba(109, 139, 255, 0.08);
+}
+
+/* Official Pack / Manual Preview Box */
+.st-cw-official-preview {
+  border: 1px dashed var(--st-cw-border-strong);
+  border-radius: var(--st-cw-radius-sm);
+  background: var(--st-cw-surface-soft);
+  padding: 8px 10px;
+}
+
+.st-cw-official-preview > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--st-cw-text-secondary);
+}
+
+/* 4-State Scratchpad Partitions */
+.st-cw-scratchpad-mount-bar {
+  padding: 6px 8px;
+  border-radius: var(--st-cw-radius-sm);
+  border: 1px solid var(--st-cw-border);
+  background: var(--st-cw-surface-soft);
+}
+
+.st-cw-scratchpad-status {
+  width: auto;
+  min-width: 145px;
+  font-size: 12px;
+  padding: 4px 8px;
+}
+
+.st-cw-scratchpad-card {
+  border-left: 3px solid var(--st-cw-border-strong);
+}
+
+.st-cw-scratchpad-card--confirmed {
+  border-left-color: #34d399;
+}
+
+.st-cw-scratchpad-card--proposed {
+  border-left-color: #6d8bff;
+}
+
+.st-cw-scratchpad-card--open {
+  border-left-color: #fbbf24;
+}
+
+.st-cw-scratchpad-card--rejected {
+  border-left-color: #64748b;
+  opacity: 0.78;
+}
+
+@media (max-width: 1023px) {
+  .st-cw-budget-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .st-cw-blueprint-select {
+    max-width: none;
+  }
+
+  .st-cw-scratchpad-status {
+    width: 100%;
+  }
+}

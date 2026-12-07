@@ -26,6 +26,12 @@ const SandboxPreviewPane = defineAsyncComponent(
 const LiveAuditionPane = defineAsyncComponent(
   () => import('./components/LiveAuditionPane.vue'),
 );
+const BlueprintsPane = defineAsyncComponent(
+  () => import('./components/BlueprintsPane.vue'),
+);
+const ManualsPane = defineAsyncComponent(
+  () => import('./components/ManualsPane.vue'),
+);
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -344,6 +350,29 @@ const boundCardLabel = computed(() => {
   if (b.missing) return `⚠️ 卡缺失：${b.displayName}`;
   return `🃏 ${b.displayName}`;
 });
+
+const topBudgetLabel = computed(() => {
+  const tokens = props.store.assembledPreview.value.estimatedTokens;
+  const tokStr = tokens >= 1000 ? `~${(tokens / 1000).toFixed(1)}k` : `~${tokens}`;
+  const maxInfo = props.store.effectiveMaxTokensInfo.value;
+  const maxPart =
+    maxInfo.effectiveMaxTokens !== null
+      ? `max ${maxInfo.effectiveMaxTokens}${maxInfo.isOverridden ? '*' : ''}`
+      : 'max 宿主';
+  const unlimitedPart = props.store.contextBudget.value.unlimitedPassThrough ? ' · ∞' : '';
+  return `${tokStr} tok · ${maxPart}${unlimitedPart}`;
+});
+
+const topBudgetTooltip = computed(() => {
+  const maxInfo = props.store.effectiveMaxTokensInfo.value;
+  const maxDetail = maxInfo.isOverridden
+    ? `输出上限覆写为 ${maxInfo.effectiveMaxTokens}（宿主默认 ${maxInfo.hostMaxTokens ?? '未读取'}，仅作用于工作台请求）`
+    : `输出上限跟随宿主当前连接（${maxInfo.hostMaxTokens ?? '未读取'}）`;
+  const unlimitedDetail = props.store.contextBudget.value.unlimitedPassThrough
+    ? '；已开启无上限透传模式'
+    : '';
+  return `预计输入约 ${props.store.assembledPreview.value.estimatedTokens} tokens；${maxDetail}${unlimitedDetail}`;
+});
 </script>
 
 <template>
@@ -399,6 +428,20 @@ const boundCardLabel = computed(() => {
           >
             {{ boundCardLabel }}
           </button>
+
+          <span
+            v-if="!store.isLoading.value && !store.isCoreReadOnly.value"
+            class="st-cw-badge st-cw-top-budget-badge"
+            :class="{
+              'st-cw-badge--warn': store.contextBudget.value.unlimitedPassThrough,
+              'st-cw-badge--accent':
+                !store.contextBudget.value.unlimitedPassThrough &&
+                store.effectiveMaxTokensInfo.value.isOverridden,
+            }"
+            :title="topBudgetTooltip"
+          >
+            {{ topBudgetLabel }}
+          </span>
 
           <span
             v-if="store.boundAsset.value?.externalModified"
@@ -614,6 +657,8 @@ const boundCardLabel = computed(() => {
               :guard-unsaved="guardUnsavedAction"
               @open-preset-tab="openTab('config', 'preset')"
               @open-packs-tab="openTab('config', 'packs')"
+              @open-blueprints-tab="openTab('config', 'blueprints')"
+              @open-manuals-tab="openTab('config', 'manuals')"
               @open-scratchpad-tab="openTab('config', 'scratchpad')"
               @open-diff-tab="openTab('diff')"
               @open-assets-tab="openTab('assets')"
@@ -732,6 +777,22 @@ const boundCardLabel = computed(() => {
                   <button
                     type="button"
                     class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'blueprints' }"
+                    @click="activeConfigSubTab = 'blueprints'"
+                  >
+                    📐 配方 ({{ store.config.authoringBlueprints?.length ?? 0 }})
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'manuals' }"
+                    @click="activeConfigSubTab = 'manuals'"
+                  >
+                    📖 手册 ({{ store.effectiveManuals.value.length }})
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
                     :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'preset' }"
                     @click="activeConfigSubTab = 'preset'"
                   >
@@ -748,6 +809,8 @@ const boundCardLabel = computed(() => {
                 </nav>
                 <div class="st-cw-pane st-cw-pane--single">
                   <PromptPacksPane v-if="activeConfigSubTab === 'packs'" :store="store" />
+                  <BlueprintsPane v-else-if="activeConfigSubTab === 'blueprints'" :store="store" />
+                  <ManualsPane v-else-if="activeConfigSubTab === 'manuals'" :store="store" />
                   <PresetLensPane v-else-if="activeConfigSubTab === 'preset'" :store="store" />
                   <ScratchpadPane
                     v-else
@@ -834,6 +897,8 @@ const boundCardLabel = computed(() => {
                 :guard-unsaved="guardUnsavedAction"
                 @open-preset-tab="openTab('config', 'preset')"
                 @open-packs-tab="openTab('config', 'packs')"
+                @open-blueprints-tab="openTab('config', 'blueprints')"
+                @open-manuals-tab="openTab('config', 'manuals')"
                 @open-scratchpad-tab="openTab('config', 'scratchpad')"
                 @open-diff-tab="openTab('diff')"
                 @open-assets-tab="openTab('assets')"
@@ -894,6 +959,22 @@ const boundCardLabel = computed(() => {
                   <button
                     type="button"
                     class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'blueprints' }"
+                    @click="activeConfigSubTab = 'blueprints'"
+                  >
+                    📐 配方
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'manuals' }"
+                    @click="activeConfigSubTab = 'manuals'"
+                  >
+                    📖 手册
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
                     :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'preset' }"
                     @click="activeConfigSubTab = 'preset'"
                   >
@@ -910,6 +991,8 @@ const boundCardLabel = computed(() => {
                 </nav>
                 <div class="st-cw-pane st-cw-pane--single">
                   <PromptPacksPane v-if="activeConfigSubTab === 'packs'" :store="store" />
+                  <BlueprintsPane v-else-if="activeConfigSubTab === 'blueprints'" :store="store" />
+                  <ManualsPane v-else-if="activeConfigSubTab === 'manuals'" :store="store" />
                   <PresetLensPane v-else-if="activeConfigSubTab === 'preset'" :store="store" />
                   <ScratchpadPane
                     v-else

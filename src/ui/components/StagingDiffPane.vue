@@ -11,8 +11,10 @@ import {
 import { normalizeCardScriptsReadOnly } from '@/domain/cardScriptsNormalizer';
 import {
   applyTextEdit,
+  computeDiffShrinkWarning,
   computeParagraphDiff,
   findWorldbookEntryKey,
+  type DiffShrinkWarningInfo,
   type ParagraphDiffLine,
 } from '@/domain/diffEngine';
 import {
@@ -209,6 +211,29 @@ function getTextDiffPreview(item: StagingDiffItem): {
   return null;
 }
 
+function getShrinkWarning(item: StagingDiffItem): DiffShrinkWarningInfo | null {
+  const op = item.op;
+  if (
+    op.kind === 'card_field_update' ||
+    op.kind === 'greeting_set_main' ||
+    op.kind === 'greeting_update' ||
+    op.kind === 'worldbook_update' ||
+    op.kind === 'card_script_update'
+  ) {
+    const preview = getTextDiffPreview(item);
+    if (!preview || preview.error) return null;
+    const res = computeDiffShrinkWarning(preview.before, preview.after);
+    return res.isShrunk ? res : null;
+  }
+  if (op.kind === 'regex_update' && typeof op.patch.replaceString === 'string') {
+    const before =
+      typeof op.expectedBefore.replaceString === 'string' ? op.expectedBefore.replaceString : '';
+    const res = computeDiffShrinkWarning(before, op.patch.replaceString);
+    return res.isShrunk ? res : null;
+  }
+  return null;
+}
+
 function formatMetaValue(field: string, value: unknown): string {
   if (value === undefined) return '（未设置）';
   if (value === null) return '默认(null)';
@@ -239,7 +264,23 @@ function getMetadataChanges(item: StagingDiffItem): Array<{ field: string; befor
   const op = item.op;
   const rows: Array<{ field: string; before: string; after: string }> = [];
 
-  if (op.kind === 'worldbook_add') {
+  if (op.kind === 'card_field_update' && op.field === 'depth_prompt' && op.depthPromptMeta) {
+    const currentDp = props.store.boundAsset.value?.card.data?.extensions?.depth_prompt;
+    if (op.depthPromptMeta.depth !== undefined) {
+      rows.push({
+        field: 'depth_prompt.depth',
+        before: formatMetaValue('depth', currentDp?.depth ?? 4),
+        after: formatMetaValue('depth', op.depthPromptMeta.depth),
+      });
+    }
+    if (op.depthPromptMeta.role !== undefined) {
+      rows.push({
+        field: 'depth_prompt.role',
+        before: formatMetaValue('role', currentDp?.role ?? 'system'),
+        after: formatMetaValue('role', op.depthPromptMeta.role),
+      });
+    }
+  } else if (op.kind === 'worldbook_add') {
     for (const [k, v] of Object.entries(op.fields)) {
       if (k === 'content') continue;
       rows.push({ field: k, before: '（新增）', after: formatMetaValue(k, v) });
@@ -886,6 +927,13 @@ function getKindLabel(op: PatchOperation): string {
 
               <div class="st-cw-card-badges">
                 <span class="st-cw-badge">{{ getKindLabel(item.op) }}</span>
+                <span
+                  v-if="getShrinkWarning(item)"
+                  class="st-cw-badge st-cw-badge--danger"
+                  :title="`更新后正文长度从 ${getShrinkWarning(item)!.beforeChars} 字骤降至 ${getShrinkWarning(item)!.afterChars} 字（占原长 ${getShrinkWarning(item)!.ratioPercent}%），请警惕模型偷懒缩写或丢失细节！`"
+                >
+                  ⚠️ 字数大幅缩水 ({{ getShrinkWarning(item)!.beforeChars }}→{{ getShrinkWarning(item)!.afterChars }}字, {{ getShrinkWarning(item)!.ratioPercent }}%)
+                </span>
                 <span v-if="item.status === 'applied'" class="st-cw-badge st-cw-badge--success">
                   已应用
                 </span>

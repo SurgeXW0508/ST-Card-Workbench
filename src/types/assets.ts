@@ -98,6 +98,12 @@ export interface RawWorldbookEntry {
   cooldown?: number | null;
   delay?: number | null;
   triggers?: string[];
+  matchPersonaDescription?: boolean;
+  matchCharacterDescription?: boolean;
+  matchCharacterPersonality?: boolean;
+  matchCharacterDepthPrompt?: boolean;
+  matchScenario?: boolean;
+  matchCreatorNotes?: boolean;
   [key: string]: unknown;
 }
 
@@ -186,10 +192,23 @@ export interface BoundAssetState {
 // --- Protocol & Staging Diff Operations ---
 
 export type EditableCardField =
+  | 'name'
   | 'description'
+  | 'personality'
+  | 'scenario'
+  | 'mes_example'
+  | 'system_prompt'
+  | 'post_history_instructions'
+  | 'depth_prompt'
   | 'creator_notes'
   | 'creator'
-  | 'character_version';
+  | 'character_version'
+  | 'tags';
+
+export interface DepthPromptMetaPatch {
+  depth?: number;
+  role?: string;
+}
 
 export type TextEditSpec =
   | { mode: 'full'; value: string }
@@ -219,6 +238,8 @@ export type PatchOperation =
       field: EditableCardField;
       edit: TextEditSpec;
       expectedBefore: string;
+      /** Optional metadata when updating `depth_prompt` (`depth` / `role`) */
+      depthPromptMeta?: DepthPromptMetaPatch;
     }
   | {
       kind: 'greeting_set_main';

@@ -1,11 +1,14 @@
 import type {
+  AuthoringBlueprint,
   CardSnapshotDocument,
   CardSnapshotIndex,
+  ContextBudgetSettings,
   PromptPack,
   PromptPlacement,
   PromptRole,
   QuickPromptAction,
   QuickPromptCapsule,
+  ScratchpadStatus,
   SnapshotBackupBundle,
   ThreadDocument,
   WorkbenchConfigDocument,
@@ -15,13 +18,16 @@ import {
   backfillPendingDiffTargetAvatar,
   normalizeAuthoringMode,
   normalizeCardBinding,
+  normalizeMessageAttachments,
   normalizeStagingDiff,
 } from '@/services/storage/threadRepository';
+import { validateAuthoringBlueprint } from './authoringBlueprints';
 import { generateSafeId } from './fingerprint';
 
 const VALID_ROLES = new Set<PromptRole>(['system', 'user', 'assistant']);
 const VALID_PLACEMENTS = new Set<PromptPlacement>(['before_history', 'after_history', 'post_user']);
 const VALID_ACTIONS = new Set<QuickPromptAction>(['fill', 'send']);
+const VALID_SCRATCHPAD_STATUSES = new Set<ScratchpadStatus>(['confirmed', 'proposed', 'open', 'rejected']);
 
 export interface SinglePackExportEnvelope {
   format: 'st-card-workbench-pack';
@@ -428,10 +434,15 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
           errors.push(`config.scratchpad[${idx}]: invalid scratchpad item`);
           return;
         }
+        const status =
+          typeof item.status === 'string' && VALID_SCRATCHPAD_STATUSES.has(item.status as ScratchpadStatus)
+            ? (item.status as ScratchpadStatus)
+            : undefined;
         scratchpad.push({
           id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : createSafeId('note'),
           title: typeof item.title === 'string' && item.title.trim() ? item.title : '未命名草稿',
           content: item.content,
+          ...(status ? { status } : {}),
           sourceThreadId: typeof item.sourceThreadId === 'string' ? item.sourceThreadId : undefined,
           updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : Date.now(),
         });
@@ -480,6 +491,11 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
           if (typeof msg.readTurnRootId === 'string') normalizedMsg.readTurnRootId = msg.readTurnRootId;
           if (typeof msg.patchSummary === 'string') normalizedMsg.patchSummary = msg.patchSummary;
           if (typeof msg.protocolNotice === 'string') normalizedMsg.protocolNotice = msg.protocolNotice;
+          if (typeof msg.collapsedInContext === 'boolean') normalizedMsg.collapsedInContext = msg.collapsedInContext;
+          if (typeof msg.finishReason === 'string' && msg.finishReason.trim()) normalizedMsg.finishReason = msg.finishReason.trim();
+          if (msg.truncatedByLength === true) normalizedMsg.truncatedByLength = true;
+          const attachments = normalizeMessageAttachments(msg.attachments);
+          if (attachments) normalizedMsg.attachments = attachments;
           messages.push(normalizedMsg);
         });
 
@@ -499,6 +515,11 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
         if (stagingDiff !== undefined) {
           backfillPendingDiffTargetAvatar(stagingDiff, boundCard?.avatar);
           threadDoc.stagingDiff = stagingDiff;
+        }
+        if (rawThread.activeBlueprintId === null) {
+          threadDoc.activeBlueprintId = null;
+        } else if (typeof rawThread.activeBlueprintId === 'string' && rawThread.activeBlueprintId.trim()) {
+          threadDoc.activeBlueprintId = rawThread.activeBlueprintId.trim();
         }
 
         threads.push(threadDoc);
@@ -536,6 +557,75 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
     }
   }
 
+  let authoringBlueprints: AuthoringBlueprint[] | undefined;
+  if (rawConfig.authoringBlueprints !== undefined) {
+    if (!Array.isArray(rawConfig.authoringBlueprints)) {
+      errors.push('config.authoringBlueprints: must be an array');
+    } else {
+      authoringBlueprints = [];
+      rawConfig.authoringBlueprints.forEach((rawBp, idx) => {
+        const res = validateAuthoringBlueprint(rawBp, `config.authoringBlueprints[${idx}]`);
+        if (res.errors.length > 0) {
+          errors.push(...res.errors);
+        } else if (res.blueprint) {
+          authoringBlueprints!.push(res.blueprint);
+        }
+      });
+    }
+  }
+
+  let manualOverrides: Record<string, string> | undefined;
+  if (isRecord(rawConfig.manualOverrides)) {
+    const cleaned: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawConfig.manualOverrides)) {
+      if (typeof v === 'string' && v.trim()) {
+        cleaned[k] = v;
+      }
+    }
+    if (Object.keys(cleaned).length > 0) {
+      manualOverrides = cleaned;
+    }
+  }
+
+  let contextBudget: ContextBudgetSettings | undefined;
+  if (isRecord(rawConfig.contextBudget)) {
+    const cb = rawConfig.contextBudget;
+    contextBudget = {
+      unlimitedPassThrough: Boolean(cb.unlimitedPassThrough),
+      readMaxChars:
+        typeof cb.readMaxChars === 'number' && Number.isFinite(cb.readMaxChars) && cb.readMaxChars >= 1000
+          ? Math.floor(cb.readMaxChars)
+          : 48000,
+      catalogMaxChars:
+        typeof cb.catalogMaxChars === 'number' && Number.isFinite(cb.catalogMaxChars) && cb.catalogMaxChars >= 1000
+          ? Math.floor(cb.catalogMaxChars)
+          : 16000,
+      mvuSummaryMaxChars:
+        typeof cb.mvuSummaryMaxChars === 'number' && Number.isFinite(cb.mvuSummaryMaxChars) && cb.mvuSummaryMaxChars >= 200
+          ? Math.floor(cb.mvuSummaryMaxChars)
+          : 3200,
+      diagnosticsMaxChars:
+        typeof cb.diagnosticsMaxChars === 'number' && Number.isFinite(cb.diagnosticsMaxChars) && cb.diagnosticsMaxChars >= 600
+          ? Math.floor(cb.diagnosticsMaxChars)
+          : 6000,
+      retainRecentReadTurns:
+        cb.retainRecentReadTurns === null
+          ? null
+          : typeof cb.retainRecentReadTurns === 'number' && Number.isFinite(cb.retainRecentReadTurns) && cb.retainRecentReadTurns >= 0
+            ? Math.floor(cb.retainRecentReadTurns)
+            : 4,
+      maxOutputTokensOverride:
+        typeof cb.maxOutputTokensOverride === 'number' && Number.isFinite(cb.maxOutputTokensOverride) && cb.maxOutputTokensOverride > 0
+          ? Math.floor(cb.maxOutputTokensOverride)
+          : null,
+    };
+  }
+
+  const mountConfirmedScratchpad =
+    typeof rawConfig.mountConfirmedScratchpad === 'boolean'
+      ? rawConfig.mountConfirmedScratchpad
+      : undefined;
+
   if (errors.length > 0) {
     return { ok: false, errors };
   }
@@ -554,6 +644,18 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
   }
   if (mvuCdnPreference !== undefined) {
     parsedConfig.mvuCdnPreference = mvuCdnPreference;
+  }
+  if (authoringBlueprints !== undefined) {
+    parsedConfig.authoringBlueprints = authoringBlueprints;
+  }
+  if (manualOverrides !== undefined) {
+    parsedConfig.manualOverrides = manualOverrides;
+  }
+  if (contextBudget !== undefined) {
+    parsedConfig.contextBudget = contextBudget;
+  }
+  if (mountConfirmedScratchpad !== undefined) {
+    parsedConfig.mountConfirmedScratchpad = mountConfirmedScratchpad;
   }
 
   return {

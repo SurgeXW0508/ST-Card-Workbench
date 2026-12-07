@@ -43,8 +43,8 @@ export interface BoundGenerationTarget {
 }
 
 export interface ProtocolContinuationConfig {
-  /** Bound card asset snapshot locked for this generation chain */
-  boundAsset: BoundAssetState;
+  /** Bound card asset snapshot locked for this generation chain (`null` on unbound threads for manual/archived_history reads) */
+  boundAsset: BoundAssetState | null;
   /** Authoring mode locked when this turn started */
   authoringMode: AuthoringMode;
   /** Root user message ID owning this turn's read continuation chain */
@@ -53,6 +53,10 @@ export interface ProtocolContinuationConfig {
   maxReadHops?: number;
   /** Max characters per <cw_read> hop payload */
   maxReadChars?: number;
+  /** Phase 5A: when true, disables soft truncation on <cw_read> while preserving nonce boundary */
+  unlimitedRead?: boolean;
+  /** Phase 5A: user custom overrides for built-in manuals */
+  manualOverrides?: Readonly<Record<string, string>> | null;
   /** Re-assembles ordered prompts for continuation hops 1..N */
   buildHopPrompts: (
     historyBeforePlaceholder: readonly WorkbenchMessage[],
@@ -70,6 +74,8 @@ export interface SendRunParams {
   assistantMessage: WorkbenchMessage;
   orderedPrompts: readonly RolePrompt[];
   protocol?: ProtocolContinuationConfig;
+  /** Phase 5A: optional workbench-only `max_tokens` payload override */
+  maxTokensOverride?: number | null;
 }
 
 export interface RegenerateRunParams {
@@ -79,6 +85,17 @@ export interface RegenerateRunParams {
   protocol?: ProtocolContinuationConfig;
   /** Explicit message range `[startIndex, endIndex)` for whole-chain lossless regenerate */
   chainRange?: { startIndex: number; endIndex: number };
+  /** Phase 5A: optional workbench-only `max_tokens` payload override */
+  maxTokensOverride?: number | null;
+}
+
+export interface ContinueRunParams {
+  target: BoundGenerationTarget;
+  assistantMessage: WorkbenchMessage;
+  orderedPrompts: readonly RolePrompt[];
+  protocol?: ProtocolContinuationConfig;
+  /** Phase 5A: optional workbench-only `max_tokens` payload override */
+  maxTokensOverride?: number | null;
 }
 
 export interface GenerationRunState {
@@ -125,6 +142,12 @@ export function cloneThreadForPersistence(thread: ThreadDocument): ThreadDocumen
   if (stagingDiff !== undefined) {
     backfillPendingDiffTargetAvatar(stagingDiff, boundCard?.avatar);
     cloned.stagingDiff = stagingDiff;
+  }
+
+  if (thread.activeBlueprintId === null) {
+    cloned.activeBlueprintId = null;
+  } else if (typeof thread.activeBlueprintId === 'string' && thread.activeBlueprintId.trim()) {
+    cloned.activeBlueprintId = thread.activeBlueprintId.trim();
   }
 
   return cloned;
@@ -289,6 +312,9 @@ export class GenerationRunner {
 
     const readOutcome = executeReadRequests(parsed.readRequests, protocol.boundAsset, {
       maxChars: protocol.maxReadChars,
+      unlimited: protocol.unlimitedRead,
+      manualOverrides: protocol.manualOverrides,
+      threadMessages: target.thread.messages,
     });
 
     if (readOutcome.errors.length > 0) {
@@ -328,7 +354,7 @@ export class GenerationRunner {
       return Promise.reject(new Error('已有生成任务正在进行中'));
     }
 
-    const { target, userMessage, assistantMessage, orderedPrompts, protocol } = params;
+    const { target, userMessage, assistantMessage, orderedPrompts, protocol, maxTokensOverride } = params;
     const controller = new AbortController();
 
     target.thread.messages.push(userMessage, assistantMessage);
@@ -347,6 +373,7 @@ export class GenerationRunner {
           const outcome = await this.channel.generate({
             orderedPrompts: currentPrompts,
             signal: controller.signal,
+            maxTokensOverride,
             onProgress: ({ content, reasoning }) => {
               // Hot path: memory-only text updates; never run protocol parsing or fingerprinting here.
               if (content) {
@@ -361,6 +388,8 @@ export class GenerationRunner {
           if (controller.signal.aborted || outcome.aborted) {
             currentAssistant.status = 'stopped';
             currentAssistant.errorMessage = undefined;
+            currentAssistant.finishReason = undefined;
+            currentAssistant.truncatedByLength = undefined;
             break;
           }
 
@@ -368,6 +397,8 @@ export class GenerationRunner {
           currentAssistant.reasoning = outcome.reasoning;
           currentAssistant.status = 'done';
           currentAssistant.errorMessage = undefined;
+          currentAssistant.finishReason = outcome.finishReason;
+          currentAssistant.truncatedByLength = outcome.truncatedByLength ? true : undefined;
 
           if (!protocol) {
             break;
@@ -454,7 +485,7 @@ export class GenerationRunner {
       return Promise.reject(new Error('已有生成任务正在进行中'));
     }
 
-    const { target, assistantMessage, orderedPrompts, protocol } = params;
+    const { target, assistantMessage, orderedPrompts, protocol, maxTokensOverride } = params;
     const controller = new AbortController();
 
     // Determine chain range `[startIndex, endIndex)` in `target.thread.messages`
@@ -519,6 +550,8 @@ export class GenerationRunner {
     firstAssistant.patchSummary = undefined;
     firstAssistant.protocolNotice = undefined;
     firstAssistant.readTurnRootId = undefined;
+    firstAssistant.finishReason = undefined;
+    firstAssistant.truncatedByLength = undefined;
 
     // Replace original chain range with single fresh streaming placeholder
     target.thread.messages.splice(startIndex, endIndex - startIndex, firstAssistant);
@@ -558,6 +591,8 @@ export class GenerationRunner {
         assistantMessage.readTurnRootId = prev.readTurnRootId;
         assistantMessage.patchSummary = prev.patchSummary;
         assistantMessage.protocolNotice = prev.protocolNotice;
+        assistantMessage.finishReason = prev.finishReason;
+        assistantMessage.truncatedByLength = prev.truncatedByLength;
         assistantMessage.errorMessage = notice;
       } else {
         const restored = originalChain.map((m) => ({
@@ -586,6 +621,7 @@ export class GenerationRunner {
           const outcome = await this.channel.generate({
             orderedPrompts: currentPrompts,
             signal: controller.signal,
+            maxTokensOverride,
             onProgress: ({ content, reasoning }) => {
               if (content) {
                 currentAssistant.content = content;
@@ -613,6 +649,8 @@ export class GenerationRunner {
           currentAssistant.reasoning = outcome.reasoning;
           currentAssistant.status = 'done';
           currentAssistant.errorMessage = undefined;
+          currentAssistant.finishReason = outcome.finishReason;
+          currentAssistant.truncatedByLength = outcome.truncatedByLength ? true : undefined;
           currentAssistant.createdAt = Date.now();
 
           if (!protocol) {
@@ -677,6 +715,195 @@ export class GenerationRunner {
         if (replaced || hadSideSave) {
           await this.persistBoundThreadAndIndex(target);
         }
+      }
+    })();
+
+    const record: ActiveRunRecord = {
+      controller,
+      boundThreadId: target.thread.id,
+      settlement: settlement.finally(() => {
+        if (this.activeRun === record) {
+          this.activeRun = null;
+          this.emitState();
+        }
+      }),
+    };
+
+    this.activeRun = record;
+    this.emitState();
+
+    return record.settlement;
+  }
+
+  /**
+   * Phase 5A (§3.1 item 1): Lossless one-click continuation for a length-truncated assistant message.
+   * Appends the newly generated suffix directly onto `assistantMessage.content` (healing split prose or
+   * truncated `<cw_patch>` / `<cw_read>` JSON blocks), restores the original message cleanly on error/empty,
+   * and re-parses protocol blocks without duplicating previously staged diff items from this message.
+   */
+  public startContinue(params: ContinueRunParams): Promise<void> {
+    if (this.activeRun) {
+      return Promise.reject(new Error('已有生成任务正在进行中'));
+    }
+
+    const { target, assistantMessage, orderedPrompts, protocol, maxTokensOverride } = params;
+    const targetIdx = target.thread.messages.findIndex((m) => m.id === assistantMessage.id);
+    if (targetIdx < 0) {
+      return Promise.reject(new Error('未在当前会话中找到待续写的消息'));
+    }
+
+    const controller = new AbortController();
+    const originalSnapshot: WorkbenchMessage = { ...assistantMessage };
+    const originalStagingDiff: StagingDiffItem[] | undefined = Array.isArray(target.thread.stagingDiff)
+      ? deepClone(target.thread.stagingDiff)
+      : undefined;
+
+    assistantMessage.status = 'streaming';
+    assistantMessage.errorMessage = undefined;
+
+    const restoreOriginal = (notice: string): void => {
+      assistantMessage.content = originalSnapshot.content;
+      assistantMessage.reasoning = originalSnapshot.reasoning;
+      assistantMessage.status =
+        originalSnapshot.status && originalSnapshot.status !== 'streaming'
+          ? originalSnapshot.status
+          : 'done';
+      assistantMessage.finishReason = originalSnapshot.finishReason;
+      assistantMessage.truncatedByLength = originalSnapshot.truncatedByLength;
+      assistantMessage.protocolNotice = originalSnapshot.protocolNotice;
+      assistantMessage.patchSummary = originalSnapshot.patchSummary;
+      assistantMessage.errorMessage = notice;
+      if (originalStagingDiff !== undefined) {
+        target.thread.stagingDiff = deepClone(originalStagingDiff);
+      }
+    };
+
+    const settlement = (async () => {
+      try {
+        const outcome = await this.channel.generate({
+          orderedPrompts,
+          signal: controller.signal,
+          maxTokensOverride,
+          onProgress: ({ content, reasoning }) => {
+            if (content) {
+              assistantMessage.content = `${originalSnapshot.content}${content}`;
+            }
+            if (reasoning) {
+              assistantMessage.reasoning = originalSnapshot.reasoning
+                ? `${originalSnapshot.reasoning}\n\n[续写思考]\n${reasoning}`
+                : reasoning;
+            }
+          },
+        });
+
+        if (controller.signal.aborted || outcome.aborted) {
+          assistantMessage.status = 'stopped';
+          assistantMessage.errorMessage = undefined;
+          return;
+        }
+
+        if (!outcome.content.trim() && !outcome.reasoning.trim()) {
+          restoreOriginal('续写返回空响应，已保留原截断内容。');
+          return;
+        }
+
+        assistantMessage.content = `${originalSnapshot.content}${outcome.content}`;
+        if (outcome.reasoning) {
+          assistantMessage.reasoning = originalSnapshot.reasoning
+            ? `${originalSnapshot.reasoning}\n\n[续写思考]\n${outcome.reasoning}`
+            : outcome.reasoning;
+        }
+        assistantMessage.status = 'done';
+        assistantMessage.errorMessage = undefined;
+        assistantMessage.finishReason = outcome.finishReason;
+        assistantMessage.truncatedByLength = outcome.truncatedByLength ? true : undefined;
+
+        if (!protocol) {
+          return;
+        }
+
+        // Replace any previously staged pending items from THIS truncated message before re-parsing
+        // the now-completed combined text, avoiding duplicates while healing previously truncated `<cw_patch>`.
+        if (Array.isArray(target.thread.stagingDiff)) {
+          target.thread.stagingDiff = target.thread.stagingDiff.filter(
+            (item) => !(item.sourceMessageId === assistantMessage.id && item.status !== 'applied'),
+          );
+        }
+        assistantMessage.protocolNotice = undefined;
+        assistantMessage.patchSummary = undefined;
+
+        let currentAssistant = assistantMessage;
+        let hopCount = 0;
+
+        while (true) {
+          const { nextReadMessage } = this.processSettledAssistantProtocol(
+            target,
+            currentAssistant,
+            protocol,
+            hopCount,
+          );
+          if (!nextReadMessage || controller.signal.aborted) {
+            break;
+          }
+
+          hopCount++;
+          const nextAssistant: WorkbenchMessage = {
+            id: generateSafeId('msg'),
+            role: 'assistant',
+            kind: 'chat',
+            content: '',
+            reasoning: '',
+            readTurnRootId: protocol.turnRootUserMessageId,
+            createdAt: Date.now(),
+            status: 'streaming',
+          };
+
+          const insertPos = target.thread.messages.findIndex((m) => m.id === currentAssistant.id) + 1;
+          target.thread.messages.splice(insertPos, 0, nextReadMessage, nextAssistant);
+          target.thread.updatedAt = Date.now();
+          await this.persistBoundThreadAndIndex(target);
+
+          if (controller.signal.aborted) {
+            nextAssistant.status = 'stopped';
+            break;
+          }
+
+          const historyBeforeNext = target.thread.messages.slice(0, insertPos + 1);
+          const hopPrompts = protocol.buildHopPrompts(
+            historyBeforeNext,
+            protocol.turnRootUserMessageId,
+          );
+          const hopOutcome = await this.channel.generate({
+            orderedPrompts: hopPrompts,
+            signal: controller.signal,
+            maxTokensOverride,
+            onProgress: ({ content, reasoning }) => {
+              if (content) nextAssistant.content = content;
+              if (reasoning) nextAssistant.reasoning = reasoning;
+            },
+          });
+
+          if (controller.signal.aborted || hopOutcome.aborted) {
+            nextAssistant.status = 'stopped';
+            break;
+          }
+          nextAssistant.content = hopOutcome.content;
+          nextAssistant.reasoning = hopOutcome.reasoning;
+          nextAssistant.status = 'done';
+          nextAssistant.finishReason = hopOutcome.finishReason;
+          nextAssistant.truncatedByLength = hopOutcome.truncatedByLength ? true : undefined;
+          currentAssistant = nextAssistant;
+        }
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        restoreOriginal(
+          controller.signal.aborted
+            ? '续写已停止，已保留原截断内容。'
+            : `续写失败（${reason}），已保留原截断内容。`,
+        );
+      } finally {
+        target.thread.updatedAt = Date.now();
+        await this.persistBoundThreadAndIndex(target);
       }
     })();
 

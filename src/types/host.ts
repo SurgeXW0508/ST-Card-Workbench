@@ -33,21 +33,33 @@ export interface TavernHelperGlobal {
 export interface ChatCompletionSettings {
   stream_openai?: boolean;
   chat_completion_source?: string;
+  openai_max_tokens?: number;
+  max_tokens?: number;
   [key: string]: unknown;
 }
 
 export interface ChatCompletionExtractedData {
   content?: string;
   reasoning?: string;
+  finish_reason?: string;
+  finishReason?: string;
+  choices?: Array<{ finish_reason?: string; [key: string]: unknown }>;
+  [key: string]: unknown;
 }
 
 export interface ChatCompletionStreamChunk {
   text?: string;
   swipes?: string[];
+  finish_reason?: string;
+  finishReason?: string;
+  choices?: Array<{ finish_reason?: string; [key: string]: unknown }>;
   state?: {
     reasoning?: string;
+    finish_reason?: string;
+    finishReason?: string;
     [key: string]: unknown;
   };
+  [key: string]: unknown;
 }
 
 export type ChatCompletionStreamFactory = () => AsyncGenerator<ChatCompletionStreamChunk, void, unknown>;
@@ -56,6 +68,7 @@ export interface ChatCompletionPayload {
   stream?: boolean;
   messages: RolePrompt[];
   model?: string;
+  max_tokens?: number;
   include_reasoning?: boolean;
   [key: string]: unknown;
 }

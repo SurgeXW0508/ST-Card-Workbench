@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import type { StorageMode } from '@/types';
+import type { ScratchpadItem, ScratchpadStatus, StorageMode } from '@/types';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 import { copyTextToClipboard, downloadJsonFile, readFileAsUtf8Text } from '../utils/browserIo';
 
@@ -14,6 +14,7 @@ const emit = defineEmits<{
 }>();
 
 const searchQuery = ref('');
+const statusFilter = ref<'all' | ScratchpadStatus>('all');
 const copiedId = ref<string | null>(null);
 const showStoragePanel = ref(false);
 // Default unchecked per Phase 1 v2 invariant.
@@ -52,15 +53,48 @@ watch(showStoragePanel, async (open) => {
   }
 });
 
+function resolveItemStatus(item: ScratchpadItem): ScratchpadStatus {
+  return item.status ?? 'open';
+}
+
+const statusCounts = computed(() => {
+  const counts = {
+    all: props.store.config.scratchpad.length,
+    confirmed: 0,
+    proposed: 0,
+    open: 0,
+    rejected: 0,
+  };
+  for (const item of props.store.config.scratchpad) {
+    counts[resolveItemStatus(item)] += 1;
+  }
+  return counts;
+});
+
 const filteredItems = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
-  if (!q) return props.store.config.scratchpad;
-  return props.store.config.scratchpad.filter(
-    (item) =>
+  return props.store.config.scratchpad.filter((item) => {
+    if (statusFilter.value !== 'all' && resolveItemStatus(item) !== statusFilter.value) {
+      return false;
+    }
+    if (!q) return true;
+    return (
       item.title.toLowerCase().includes(q) ||
-      item.content.toLowerCase().includes(q),
-  );
+      item.content.toLowerCase().includes(q)
+    );
+  });
 });
+
+function handleCreateItem(): void {
+  const initialStatus: ScratchpadStatus =
+    statusFilter.value === 'all' ? 'open' : statusFilter.value;
+  props.store.createScratchpadItem('新建草稿', '', initialStatus);
+}
+
+function handleStatusChange(itemId: string, event: Event): void {
+  const val = (event.target as HTMLSelectElement).value as ScratchpadStatus;
+  props.store.updateScratchpadItem(itemId, { status: val });
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -163,7 +197,7 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
         <button
           type="button"
           class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-          @click="store.createScratchpadItem()"
+          @click="handleCreateItem"
         >
           + 新建草稿
         </button>
@@ -257,6 +291,61 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
         </div>
       </div>
 
+      <label class="st-cw-inline-check st-cw-scratchpad-mount-bar">
+        <input
+          type="checkbox"
+          class="st-cw-checkbox"
+          :checked="Boolean(store.config.mountConfirmedScratchpad)"
+          @change="store.setMountConfirmedScratchpad(($event.target as HTMLInputElement).checked)"
+        />
+        <span>
+          📌 将「已拍板 (Confirmed)」分区挂载至 Slot 4 稳定上下文（当前 {{ statusCounts.confirmed }} 条）
+        </span>
+      </label>
+
+      <div class="st-cw-wi-filters" role="group" aria-label="草稿状态分区筛选">
+        <button
+          type="button"
+          class="st-cw-filter-pill"
+          :class="{ 'st-cw-filter-pill--active': statusFilter === 'all' }"
+          @click="statusFilter = 'all'"
+        >
+          全部 ({{ statusCounts.all }})
+        </button>
+        <button
+          type="button"
+          class="st-cw-filter-pill"
+          :class="{ 'st-cw-filter-pill--active': statusFilter === 'confirmed' }"
+          @click="statusFilter = 'confirmed'"
+        >
+          ✅ 已拍板 ({{ statusCounts.confirmed }})
+        </button>
+        <button
+          type="button"
+          class="st-cw-filter-pill"
+          :class="{ 'st-cw-filter-pill--active': statusFilter === 'proposed' }"
+          @click="statusFilter = 'proposed'"
+        >
+          💡 待确认 ({{ statusCounts.proposed }})
+        </button>
+        <button
+          type="button"
+          class="st-cw-filter-pill"
+          :class="{ 'st-cw-filter-pill--active': statusFilter === 'open' }"
+          @click="statusFilter = 'open'"
+        >
+          ❓ 待定 ({{ statusCounts.open }})
+        </button>
+        <button
+          type="button"
+          class="st-cw-filter-pill"
+          :class="{ 'st-cw-filter-pill--active': statusFilter === 'rejected' }"
+          @click="statusFilter = 'rejected'"
+        >
+          🚫 已否决 ({{ statusCounts.rejected }})
+        </button>
+      </div>
+
       <input
         v-model="searchQuery"
         class="st-cw-input"
@@ -271,16 +360,32 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
         <p>在对话消息中点击“📌 草稿”即可将满意的设定片段沉淀到这里，也可点击上方“+ 新建草稿”随手记录。</p>
       </div>
 
-      <article v-for="item in filteredItems" :key="item.id" class="st-cw-card">
+      <article
+        v-for="item in filteredItems"
+        :key="item.id"
+        class="st-cw-card st-cw-scratchpad-card"
+        :class="`st-cw-scratchpad-card--${resolveItemStatus(item)}`"
+      >
         <div class="st-cw-toolbar-row" style="justify-content: space-between;">
           <input
             class="st-cw-input"
-            style="flex: 1 1 auto; font-weight: 600;"
+            style="flex: 1 1 140px; font-weight: 600;"
             type="text"
             :value="item.title"
             aria-label="草稿标题"
             @input="store.updateScratchpadItem(item.id, { title: ($event.target as HTMLInputElement).value })"
           />
+          <select
+            class="st-cw-select st-cw-scratchpad-status"
+            :value="resolveItemStatus(item)"
+            aria-label="草稿状态分区"
+            @change="handleStatusChange(item.id, $event)"
+          >
+            <option value="confirmed">✅ 已拍板 (Confirmed)</option>
+            <option value="proposed">💡 待确认 (Proposed)</option>
+            <option value="open">❓ 待定 (Open)</option>
+            <option value="rejected">🚫 已否决 (Rejected)</option>
+          </select>
         </div>
 
         <textarea

@@ -2,19 +2,68 @@
 import { reactive, ref } from 'vue';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 
-defineProps<{
+const props = defineProps<{
   store: WorkbenchStore;
 }>();
 
 const emit = defineEmits<{
   (e: 'open-preset-tab'): void;
   (e: 'open-packs-tab'): void;
+  (e: 'open-blueprints-tab'): void;
+  (e: 'open-manuals-tab'): void;
 }>();
 
 // Collapsed by default per Architecture Anchor 5 & ACTIVE_PHASE_SPEC section 5.3.
 const isDrawerOpen = ref(false);
 const isPreviewOpen = ref(false);
 const expandedItems = reactive<Record<number, boolean>>({});
+
+const MAX_TOKEN_PRESETS = [8192, 16384, 32768, 65536] as const;
+
+function parsePositiveIntInput(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Math.floor(Number(trimmed));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function handleMaxTokensOverrideInput(event: Event): void {
+  const val = parsePositiveIntInput((event.target as HTMLInputElement).value);
+  props.store.updateContextBudget({ maxOutputTokensOverride: val });
+}
+
+function handleReadMaxCharsInput(event: Event): void {
+  const val = parsePositiveIntInput((event.target as HTMLInputElement).value);
+  if (val !== null) {
+    props.store.updateContextBudget({ readMaxChars: val });
+  }
+}
+
+function handleCatalogMaxCharsInput(event: Event): void {
+  const val = parsePositiveIntInput((event.target as HTMLInputElement).value);
+  if (val !== null) {
+    props.store.updateContextBudget({ catalogMaxChars: val });
+  }
+}
+
+function handleDiagnosticsMaxCharsInput(event: Event): void {
+  const val = parsePositiveIntInput((event.target as HTMLInputElement).value);
+  if (val !== null) {
+    props.store.updateContextBudget({ diagnosticsMaxChars: val });
+  }
+}
+
+function handleRetainReadTurnsInput(event: Event): void {
+  const trimmed = (event.target as HTMLInputElement).value.trim();
+  if (!trimmed) {
+    props.store.updateContextBudget({ retainRecentReadTurns: null });
+    return;
+  }
+  const parsed = Math.floor(Number(trimmed));
+  if (Number.isFinite(parsed) && parsed >= 0) {
+    props.store.updateContextBudget({ retainRecentReadTurns: parsed });
+  }
+}
 
 function toggleItem(index: number): void {
   expandedItems[index] = !expandedItems[index];
@@ -37,6 +86,10 @@ function sourceBadgeClass(badge: string): string {
       return 'st-cw-badge--accent';
     case 'Protocol':
       return 'st-cw-badge--warn';
+    case 'Scratchpad':
+      return 'st-cw-badge--success';
+    case 'Blueprint':
+      return 'st-cw-badge--accent';
     case 'User':
       return 'st-cw-badge--warn';
     default:
@@ -73,6 +126,38 @@ function sourceBadgeClass(badge: string): string {
           title="常驻只读角色卡目录与当前协作协议模式"
         >
           📇 目录({{ store.authoringMode.value === 'patch' ? '改卡' : '讨论' }})
+        </span>
+        <span
+          v-if="store.activeBlueprint.value"
+          class="st-cw-badge st-cw-badge--accent"
+          :title="`当前会话 Slot 6 已挂载经验配方：${store.activeBlueprint.value.name}`"
+        >
+          📐 {{ store.activeBlueprint.value.name }}
+        </span>
+        <span
+          v-if="store.config.mountConfirmedScratchpad && store.confirmedScratchpadText.value"
+          class="st-cw-badge st-cw-badge--success"
+          title="已将草稿本「已拍板 (Confirmed)」条目挂载至 Slot 4"
+        >
+          📌 已拍板
+        </span>
+        <span
+          v-if="store.contextBudget.value.unlimitedPassThrough"
+          class="st-cw-badge st-cw-badge--warn"
+          title="已开启无上限透传模式（保留随机 nonce 数据边界包裹）"
+        >
+          ∞ 透传
+        </span>
+        <span
+          class="st-cw-badge"
+          :class="{ 'st-cw-badge--accent': store.effectiveMaxTokensInfo.value.isOverridden }"
+          :title="
+            store.effectiveMaxTokensInfo.value.isOverridden
+              ? `工作台单次输出上限已覆写（宿主为 ${store.effectiveMaxTokensInfo.value.hostMaxTokens ?? '未读取'}）`
+              : '单次最大输出 Token 跟随宿主当前连接'
+          "
+        >
+          max {{ store.effectiveMaxTokensInfo.value.effectiveMaxTokens ?? '宿主' }}
         </span>
         <span class="st-cw-badge" title="预计组装字符与 Token 估算">
           {{ formatCompactCount(store.assembledPreview.value.totalChars) }} 字 · ~{{ formatCompactCount(store.assembledPreview.value.estimatedTokens) }} tok
@@ -156,6 +241,166 @@ function sourceBadgeClass(badge: string): string {
           <span>{{ pack.enabled ? '✓' : '+' }}</span>
           <span>{{ pack.name }}</span>
         </button>
+      </div>
+
+      <hr class="st-cw-divider" />
+
+      <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+        <span style="font-size: 12px; font-weight: 600; color: var(--st-cw-text-secondary);">
+          上下文预算与输出上限（仅作用于工作台请求，绝不修改宿主预设）
+        </span>
+        <div class="st-cw-toolbar-row">
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+            @click="emit('open-blueprints-tab')"
+          >
+            📐 配方库
+          </button>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+            @click="emit('open-manuals-tab')"
+          >
+            📖 深度手册
+          </button>
+        </div>
+      </div>
+
+      <div class="st-cw-budget-panel">
+        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+          <label class="st-cw-inline-check">
+            <input
+              type="checkbox"
+              class="st-cw-checkbox"
+              :checked="store.contextBudget.value.unlimitedPassThrough"
+              @change="
+                store.updateContextBudget({
+                  unlimitedPassThrough: ($event.target as HTMLInputElement).checked,
+                })
+              "
+            />
+            <span>∞ 无上限透传模式（解除查阅/目录/诊断软上限，仍保留 nonce 数据边界）</span>
+          </label>
+          <label class="st-cw-inline-check">
+            <input
+              type="checkbox"
+              class="st-cw-checkbox"
+              :checked="Boolean(store.config.mountConfirmedScratchpad)"
+              @change="
+                store.setMountConfirmedScratchpad(($event.target as HTMLInputElement).checked)
+              "
+            />
+            <span>📌 挂载「已拍板」草稿至 Slot 4</span>
+          </label>
+        </div>
+
+        <div class="st-cw-budget-grid">
+          <div class="st-cw-field">
+            <label for="st_cw_budget_max_out">
+              输出 max_tokens 覆写
+              <small style="color: var(--st-cw-text-muted);">
+                (宿主: {{ store.effectiveMaxTokensInfo.value.hostMaxTokens ?? '未读取' }})
+              </small>
+            </label>
+            <input
+              id="st_cw_budget_max_out"
+              class="st-cw-input"
+              type="number"
+              min="256"
+              step="1024"
+              :value="store.contextBudget.value.maxOutputTokensOverride ?? ''"
+              placeholder="留空则跟随宿主"
+              @change="handleMaxTokensOverrideInput"
+            />
+            <div class="st-cw-toolbar-row" style="margin-top: 2px;">
+              <button
+                type="button"
+                class="st-cw-filter-pill"
+                :class="{
+                  'st-cw-filter-pill--active':
+                    store.contextBudget.value.maxOutputTokensOverride === null,
+                }"
+                @click="store.updateContextBudget({ maxOutputTokensOverride: null })"
+              >
+                跟随宿主
+              </button>
+              <button
+                v-for="preset in MAX_TOKEN_PRESETS"
+                :key="preset"
+                type="button"
+                class="st-cw-filter-pill"
+                :class="{
+                  'st-cw-filter-pill--active':
+                    store.contextBudget.value.maxOutputTokensOverride === preset,
+                }"
+                @click="store.updateContextBudget({ maxOutputTokensOverride: preset })"
+              >
+                {{ preset }}
+              </button>
+            </div>
+          </div>
+
+          <div class="st-cw-field">
+            <label for="st_cw_budget_read_chars">&lt;cw_read&gt; 软上限 (字)</label>
+            <input
+              id="st_cw_budget_read_chars"
+              class="st-cw-input"
+              type="number"
+              min="2000"
+              step="4000"
+              :disabled="store.contextBudget.value.unlimitedPassThrough"
+              :value="store.contextBudget.value.readMaxChars"
+              @change="handleReadMaxCharsInput"
+            />
+          </div>
+
+          <div class="st-cw-field">
+            <label for="st_cw_budget_catalog_chars">常驻目录软上限 (字)</label>
+            <input
+              id="st_cw_budget_catalog_chars"
+              class="st-cw-input"
+              type="number"
+              min="2000"
+              step="2000"
+              :disabled="store.contextBudget.value.unlimitedPassThrough"
+              :value="store.contextBudget.value.catalogMaxChars"
+              @change="handleCatalogMaxCharsInput"
+            />
+          </div>
+
+          <div class="st-cw-field">
+            <label for="st_cw_budget_diag_chars">试演诊断软上限 (字)</label>
+            <input
+              id="st_cw_budget_diag_chars"
+              class="st-cw-input"
+              type="number"
+              min="1000"
+              step="1000"
+              :disabled="store.contextBudget.value.unlimitedPassThrough"
+              :value="store.contextBudget.value.diagnosticsMaxChars"
+              @change="handleDiagnosticsMaxCharsInput"
+            />
+          </div>
+
+          <div class="st-cw-field">
+            <label for="st_cw_budget_retain_turns">
+              保留近期 &lt;cw_read&gt; 轮数
+              <small style="color: var(--st-cw-text-muted);">(留空=全留)</small>
+            </label>
+            <input
+              id="st_cw_budget_retain_turns"
+              class="st-cw-input"
+              type="number"
+              min="0"
+              step="1"
+              :disabled="store.contextBudget.value.unlimitedPassThrough"
+              :value="store.contextBudget.value.retainRecentReadTurns ?? ''"
+              placeholder="全部保留"
+              @change="handleRetainReadTurnsInput"
+            />
+          </div>
+        </div>
       </div>
 
       <hr class="st-cw-divider" />

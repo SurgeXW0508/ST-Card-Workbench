@@ -20,12 +20,23 @@ export interface ChannelGenerateRequest {
   orderedPrompts: readonly RolePrompt[];
   signal: AbortSignal;
   onProgress?: (progress: ChannelProgress) => void;
+  /** Optional workbench-only `max_tokens` override for this request payload (never mutates host settings/presets) */
+  maxTokensOverride?: number | null;
 }
 
 export interface ChannelGenerateResult {
   content: string;
   reasoning: string;
   aborted: boolean;
+  finishReason?: string;
+  truncatedByLength?: boolean;
+}
+
+export interface EffectiveMaxTokensInfo {
+  hostMaxTokens: number | null;
+  effectiveMaxTokens: number | null;
+  isOverridden: boolean;
+  hostMaxContext: number | null;
 }
 
 export interface ChatCompletionChannelDeps {
@@ -33,6 +44,48 @@ export interface ChatCompletionChannelDeps {
 }
 
 const CHAT_COMPLETION_API_TYPE = 'openai';
+
+export function isLengthFinishReason(reason: unknown): boolean {
+  if (typeof reason !== 'string') return false;
+  const normalized = reason.trim().toLowerCase();
+  return (
+    normalized === 'length' ||
+    normalized === 'max_tokens' ||
+    normalized === 'max_output_tokens'
+  );
+}
+
+function extractFinishReason(obj: unknown): string | undefined {
+  if (!obj || typeof obj !== 'object') return undefined;
+  const rec = obj as Record<string, unknown>;
+  const candidates: unknown[] = [
+    rec.finish_reason,
+    rec.finishReason,
+    (rec.state as Record<string, unknown> | undefined)?.finish_reason,
+    (rec.state as Record<string, unknown> | undefined)?.finishReason,
+  ];
+  if (Array.isArray(rec.choices) && rec.choices.length > 0) {
+    const first = rec.choices[0] as Record<string, unknown> | undefined;
+    candidates.push(first?.finish_reason, first?.finishReason);
+  }
+  for (const cand of candidates) {
+    if (typeof cand === 'string' && cand.trim()) {
+      return cand.trim();
+    }
+  }
+  return undefined;
+}
+
+function parsePositiveInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.floor(value);
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const n = Number(value);
+    if (Number.isFinite(n) && n > 0) return Math.floor(n);
+  }
+  return null;
+}
 
 /**
  * Pure normalization helper shared by streaming and non-streaming responses.
@@ -104,8 +157,24 @@ export class ChatCompletionChannel {
     };
   }
 
+  public getEffectiveMaxTokensInfo(maxTokensOverride?: number | null): EffectiveMaxTokensInfo {
+    const ctx = this.getContextFn();
+    const settings = ctx?.chatCompletionSettings ?? null;
+    const hostMaxTokens =
+      parsePositiveInt(settings?.openai_max_tokens) ??
+      parsePositiveInt(settings?.max_tokens);
+    const hostMaxContext = parsePositiveInt(ctx?.maxContext);
+    const overrideInt = parsePositiveInt(maxTokensOverride);
+    return {
+      hostMaxTokens,
+      effectiveMaxTokens: overrideInt ?? hostMaxTokens,
+      isOverridden: overrideInt !== null,
+      hostMaxContext,
+    };
+  }
+
   public async generate(request: ChannelGenerateRequest): Promise<ChannelGenerateResult> {
-    const { orderedPrompts, signal, onProgress } = request;
+    const { orderedPrompts, signal, onProgress, maxTokensOverride } = request;
 
     if (signal.aborted) {
       return { content: '', reasoning: '', aborted: true };
@@ -138,10 +207,12 @@ export class ChatCompletionChannel {
       return { content: '', reasoning: '', aborted: true };
     }
 
+    const overrideMaxTokens = parsePositiveInt(maxTokensOverride);
     const payload = {
       ...basePayload,
       stream: shouldStream,
       include_reasoning: true,
+      ...(overrideMaxTokens !== null ? { max_tokens: overrideMaxTokens } : {}),
     };
 
     let response: ChatCompletionExtractedData | ChatCompletionStreamFactory;
@@ -162,6 +233,7 @@ export class ChatCompletionChannel {
       const generator = response();
       let content = '';
       let reasoning = '';
+      let finishReason: string | undefined;
 
       try {
         for await (const chunk of generator) {
@@ -173,6 +245,10 @@ export class ChatCompletionChannel {
           }
           if (chunk?.state && typeof chunk.state.reasoning === 'string') {
             reasoning = chunk.state.reasoning;
+          }
+          const chunkFinish = extractFinishReason(chunk);
+          if (chunkFinish) {
+            finishReason = chunkFinish;
           }
           onProgress?.({ content, reasoning });
         }
@@ -197,7 +273,14 @@ export class ChatCompletionChannel {
         throw new Error('模型返回空响应或流内错误，请重试或检查当前连接配置。');
       }
 
-      return { content, reasoning, aborted: false };
+      const truncatedByLength = isLengthFinishReason(finishReason);
+      return {
+        content,
+        reasoning,
+        aborted: false,
+        ...(finishReason ? { finishReason } : {}),
+        ...(truncatedByLength ? { truncatedByLength: true } : {}),
+      };
     }
 
     const normalized = normalizeChannelParts(response?.content, response?.reasoning);
@@ -205,11 +288,15 @@ export class ChatCompletionChannel {
       throw new Error('模型返回空响应，请重试或检查当前连接配置。');
     }
 
+    const finishReason = extractFinishReason(response);
+    const truncatedByLength = isLengthFinishReason(finishReason);
     onProgress?.(normalized);
     return {
       content: normalized.content,
       reasoning: normalized.reasoning,
       aborted: false,
+      ...(finishReason ? { finishReason } : {}),
+      ...(truncatedByLength ? { truncatedByLength: true } : {}),
     };
   }
 }

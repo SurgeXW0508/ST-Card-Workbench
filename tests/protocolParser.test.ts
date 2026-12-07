@@ -164,8 +164,8 @@ describe('Protocol Parser, History Compression & Bounded Read Continuation', () 
       '```json',
       JSON.stringify({
         ops: [
-          // Forbidden legacy field
-          { kind: 'card_field_update', field: 'system_prompt', edit: { mode: 'full', value: 'hack' } },
+          // Forbidden raw internal field (Phase 5A opens system_prompt/personality/etc., still blocks avatar/character_book/tavern_helper)
+          { kind: 'card_field_update', field: 'character_book', edit: { mode: 'full', value: 'hack' } },
           // Forbidden global script scope
           { kind: 'card_script_update', scope: 'global', id: 'sc_1', content: 'evil()' },
           // Forbidden locked protected large script (> 25 KB)
@@ -196,7 +196,7 @@ describe('Protocol Parser, History Compression & Bounded Read Continuation', () 
     expect(parsed.stagedItems).toHaveLength(1);
     expect(parsed.stagedItems[0].op.kind).toBe('card_field_update');
     expect(parsed.patchErrors.length).toBe(10);
-    expect(parsed.patchErrors.some((e) => e.includes('system_prompt'))).toBe(true);
+    expect(parsed.patchErrors.some((e) => e.includes('character_book'))).toBe(true);
     expect(parsed.patchErrors.some((e) => e.includes('安全拦截'))).toBe(true);
     expect(parsed.patchErrors.some((e) => e.includes('受保护大脚本'))).toBe(true);
     expect(parsed.patchErrors.some((e) => e.includes('未在原文中命中'))).toBe(true);
@@ -349,14 +349,15 @@ describe('Protocol Parser, History Compression & Bounded Read Continuation', () 
       residentCardCatalog: catalog,
       protocolGuide: guide,
       activeReadChainRootId: 'u2',
+      retainRecentReadTurns: 1,
     });
 
-    // Catalog and protocol slots present before history
-    expect(assembled.items[0].source).toBe('card_catalog');
-    expect(assembled.items[1].source).toBe('protocol_guide');
+    // Phase 5A 7-layer prefix-cache order: static protocol_guide (Slot 3) BEFORE card_catalog (Slot 4)
+    expect(assembled.items[0].source).toBe('protocol_guide');
+    expect(assembled.items[1].source).toBe('card_catalog');
 
     const joined = assembled.orderedPrompts.map((p) => p.content).join('\n');
-    // Old read_result is compressed
+    // Old read_result outside retainRecentReadTurns=1 window is compressed
     expect(joined).not.toContain('HUGE OLD READ CONTENT THAT MUST BE COMPRESSED');
     expect(joined).toContain('历史按需查阅已折叠');
     // Historical <cw_patch> block is compressed

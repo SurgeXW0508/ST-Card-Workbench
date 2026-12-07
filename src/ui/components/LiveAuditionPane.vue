@@ -291,6 +291,7 @@ const floorAnalysis = computed(() =>
 
 function buildDiagnosticText(): string {
   const asset = boundAsset.value;
+  const budget = props.store.contextBudget.value;
   return formatLiveAuditionDiagnosticsForChat({
     cardName: asset?.card.name || asset?.avatar || '',
     avatar: asset?.avatar || '',
@@ -299,6 +300,8 @@ function buildDiagnosticText(): string {
     analysis: floorAnalysis.value,
     dryRunReport: wiReport.value,
     userNote: diagnosticNote.value,
+    maxChars: budget.diagnosticsMaxChars,
+    unlimited: budget.unlimitedPassThrough,
   });
 }
 

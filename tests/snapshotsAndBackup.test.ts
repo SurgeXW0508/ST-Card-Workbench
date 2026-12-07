@@ -334,9 +334,9 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
     // Keys added after baseline must be deleted via UNSET_VALUE!
     expect('depth_prompt' in (restoredCard.data?.extensions ?? {})).toBe(false);
     expect('extraNestedKey' in ((restoredCard.data?.extensions?.tavern_helper ?? {}) as Record<string, unknown>)).toBe(false);
-    // Operational metadata NOT rolled back!
+    // Operational runtime metadata NOT rolled back (`fav`, `chat`), while editable card `tags` ARE rolled back (Phase 5A §3.1.4)
     expect(restoredCard.fav).toBe(false);
-    expect(restoredCard.tags).toEqual(['user_kept_tag']);
+    expect(restoredCard.tags).toEqual(['original_tag']);
     expect(restoredCard.chat).toBe('Alice - 2026-09-09');
     // Primary worldbook restored
     expect(diskWorldbooks.get('Alice_WB')!.entries['0'].content).toBe('WB content for V0 Original');
@@ -2567,8 +2567,8 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
       enabled: true,
       nested: { level: 3 },
     });
-    // Rollback preserves operational metadata (`tags`, `fav`)
-    expect(afterRb.data?.tags).toEqual(['keep_current_tag_on_rollback']);
+    // Rollback restores editable card `tags` (Phase 5A §3.1.4) while preserving operational `fav`
+    expect(afterRb.data?.tags).toEqual(['fantasy', 'v3_card']);
     expect(afterRb.data?.extensions?.fav).toBe(false);
 
     // 3. Delete original card on disk -> Save-as-Copy from snapshot degrades to `/api/characters/create`

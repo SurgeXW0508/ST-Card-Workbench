@@ -6,12 +6,13 @@ import type {
   RawWorldbookData,
   StagingDiffItem,
 } from '@/types';
-import { getCardScopedRegexes } from '@/domain/cardCatalogBuilder';
+import { getCardScopedRegexes, getCardTextField } from '@/domain/cardCatalogBuilder';
 import {
   applyOpsToFresh,
   buildCardRestoreMergePayload,
   deepClone,
   evaluateOpsAgainstFresh,
+  isWorldbookOperation,
   verifyCardMatchesMergePayload,
 } from '@/domain/diffEngine';
 import { computeFingerprint } from '@/domain/fingerprint';
@@ -222,12 +223,22 @@ export class AssetWriteTransaction {
       }
 
       // 3. Dry-run lossless merge on top of fresh data before any side effects
+      // Phase 5A (§3.1 item 4): when card has NO bound primary worldbook yet (`primaryWorldbookStatus === 'none'`)
+      // and the batch contains `worldbook_add` ops, dry-run against a fresh blank `{ entries: {} }` worldbook
+      // and auto-create & bind a dedicated `<cardName>_WB` inside this transaction.
+      const hasWorldbookOps = params.items.some((item) => isWorldbookOperation(item.op));
+      const shouldAutoCreateWorldbook =
+        hasWorldbookOps &&
+        freshAsset.primaryWorldbookStatus === 'none' &&
+        !freshAsset.primaryWorldbookName &&
+        !freshAsset.worldbook;
+
       const unsetSentinel = this.bridge.getUnsetSentinel();
       const applied = applyOpsToFresh(
         params.avatar,
         params.items,
         freshAsset.card,
-        freshAsset.worldbook,
+        shouldAutoCreateWorldbook ? { entries: {} } : freshAsset.worldbook,
         unsetSentinel,
       );
       if (!applied.ok) {
@@ -273,37 +284,91 @@ export class AssetWriteTransaction {
           }));
       };
 
-      // 5. Write order: Primary Worldbook FIRST (with read-back verification), then Card merge-attributes
+      // 5. Write order: Primary Worldbook FIRST (auto-create if unbound, or save existing with read-back check),
+      //    then Card merge-attributes (including `data.extensions.world` binding when auto-created).
       let worldbookWritten = false;
+      let effectiveCardChanged = applied.cardChanged;
+      let effectiveMergePayload: Record<string, unknown> | null = applied.characterMergePayload
+        ? deepClone(applied.characterMergePayload)
+        : null;
+
       if (applied.worldbookChanged) {
-        if (!freshAsset.primaryWorldbookName || !applied.nextWorldbook) {
-          return {
-            status: 'error',
-            error: '当前角色卡未绑定可用主世界书，无法写入世界书条目',
-          };
-        }
-        try {
-          await this.bridge.saveWorldbookVerified(
-            freshAsset.primaryWorldbookName,
-            applied.nextWorldbook,
-          );
-          worldbookWritten = true;
-        } catch (err) {
-          if (isPostWriteReadbackError(err)) {
+        if (shouldAutoCreateWorldbook && applied.nextWorldbook) {
+          try {
+            const cardName =
+              getCardTextField(freshAsset.card, 'name').trim() ||
+              params.avatar.replace(/\.[^.]+$/, '').trim() ||
+              'Card';
+            const createdWb = await this.bridge.createUniqueWorldbook(
+              `${cardName}_WB`,
+              applied.nextWorldbook,
+              { autoSanitize: true },
+            );
+            worldbookWritten = true;
+            effectiveCardChanged = true;
+            if (!effectiveMergePayload) {
+              effectiveMergePayload = { avatar: params.avatar };
+            }
+            const dataPatch = (
+              effectiveMergePayload.data &&
+              typeof effectiveMergePayload.data === 'object' &&
+              !Array.isArray(effectiveMergePayload.data)
+                ? effectiveMergePayload.data
+                : {}
+            ) as Record<string, unknown>;
+            const extPatch = (
+              dataPatch.extensions &&
+              typeof dataPatch.extensions === 'object' &&
+              !Array.isArray(dataPatch.extensions)
+                ? dataPatch.extensions
+                : {}
+            ) as Record<string, unknown>;
+            extPatch.world = createdWb.name;
+            dataPatch.extensions = extPatch;
+            effectiveMergePayload.data = dataPatch;
+          } catch (err) {
+            if (isPostWriteReadbackError(err)) {
+              return {
+                status: 'conflict',
+                conflicts: buildUnconfirmedReadbackConflicts(applied.worldbookOpIds, err.message),
+                freshAsset,
+              };
+            }
             return {
-              status: 'conflict',
-              conflicts: buildUnconfirmedReadbackConflicts(applied.worldbookOpIds, err.message),
-              freshAsset,
+              status: 'error',
+              error: err instanceof Error ? err.message : String(err),
             };
           }
-          return {
-            status: 'error',
-            error: err instanceof Error ? err.message : String(err),
-          };
+        } else {
+          if (!freshAsset.primaryWorldbookName || !applied.nextWorldbook) {
+            return {
+              status: 'error',
+              error: '当前角色卡未绑定可用主世界书，无法写入世界书条目',
+            };
+          }
+          try {
+            await this.bridge.saveWorldbookVerified(
+              freshAsset.primaryWorldbookName,
+              applied.nextWorldbook,
+            );
+            worldbookWritten = true;
+          } catch (err) {
+            if (isPostWriteReadbackError(err)) {
+              return {
+                status: 'conflict',
+                conflicts: buildUnconfirmedReadbackConflicts(applied.worldbookOpIds, err.message),
+                freshAsset,
+              };
+            }
+            return {
+              status: 'error',
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
         }
       }
 
-      if (applied.cardChanged && applied.characterMergePayload) {
+      if (effectiveCardChanged && effectiveMergePayload) {
         try {
           if (applied.preUnsetPayload) {
             await this.bridge.mergeCharacterAttributes(
@@ -313,7 +378,7 @@ export class AssetWriteTransaction {
           }
           await this.bridge.mergeCharacterAttributes(
             params.avatar,
-            applied.characterMergePayload,
+            effectiveMergePayload,
           );
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -336,9 +401,6 @@ export class AssetWriteTransaction {
       }
 
       // 6. Post-write fresh read & mandatory card read-back field verification (P1-4 / P1-3 / P1-2)
-      // - Whenever `worldbookWritten === true`, settle as `partial_failure` with `appliedIds: worldbookOpIds`.
-      // - When card-only `merge-attributes` succeeded (`200`) but post-write read-back failed, convert card ops
-      //   to `conflict` (unconfirmed read-back) to block blind duplicate retries.
       let postRead;
       try {
         postRead = await this.bridge.readFreshBoundAsset(params.avatar);
@@ -354,7 +416,7 @@ export class AssetWriteTransaction {
             freshAsset: null,
           };
         }
-        if (applied.cardChanged) {
+        if (effectiveCardChanged) {
           return {
             status: 'conflict',
             conflicts: buildUnconfirmedReadbackConflicts(applied.cardOpIds, message),
@@ -376,7 +438,7 @@ export class AssetWriteTransaction {
             freshAsset: null,
           };
         }
-        if (applied.cardChanged) {
+        if (effectiveCardChanged) {
           return {
             status: 'conflict',
             conflicts: buildUnconfirmedReadbackConflicts(applied.cardOpIds, message),
@@ -386,10 +448,10 @@ export class AssetWriteTransaction {
         return { status: 'error', error: message };
       }
 
-      if (applied.cardChanged && applied.characterMergePayload) {
+      if (effectiveCardChanged && effectiveMergePayload) {
         const verified = verifyCardMatchesMergePayload(
           postRead.asset.card,
-          applied.characterMergePayload,
+          effectiveMergePayload,
           unsetSentinel,
         );
         if (!verified.ok) {

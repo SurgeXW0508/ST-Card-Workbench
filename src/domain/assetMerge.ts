@@ -1,4 +1,5 @@
 import type {
+  AuthoringBlueprint,
   CardSnapshotDocument,
   CardSnapshotIndex,
   CardSnapshotMeta,
@@ -13,6 +14,7 @@ import type {
   WorkbenchConfigDocument,
   WorkbenchMessage,
 } from '@/types';
+import { validateAuthoringBlueprint } from './authoringBlueprints';
 import { validatePromptPack } from './packTransfer';
 import {
   backfillPendingDiffTargetAvatar,
@@ -66,6 +68,10 @@ function cloneScratchpad(item: ScratchpadItem): ScratchpadItem {
   return { ...item };
 }
 
+function cloneBlueprint(bp: AuthoringBlueprint): AuthoringBlueprint {
+  return { ...bp };
+}
+
 function cloneThread(thread: ThreadDocument): ThreadDocument {
   const cloned: ThreadDocument = {
     schemaVersion: 1,
@@ -82,6 +88,11 @@ function cloneThread(thread: ThreadDocument): ThreadDocument {
   if (stagingDiff !== undefined) {
     backfillPendingDiffTargetAvatar(stagingDiff, boundCard?.avatar);
     cloned.stagingDiff = stagingDiff;
+  }
+  if (thread.activeBlueprintId === null) {
+    cloned.activeBlueprintId = null;
+  } else if (typeof thread.activeBlueprintId === 'string' && thread.activeBlueprintId.trim()) {
+    cloned.activeBlueprintId = thread.activeBlueprintId.trim();
   }
   return cloned;
 }
@@ -132,6 +143,19 @@ export function validateTransferData(data: IncomingTransferData): ValidationOutc
           errors.push(`config.scratchpad[${idx}].content: must be a string`);
         }
       });
+    }
+
+    if (config.authoringBlueprints !== undefined) {
+      if (!Array.isArray(config.authoringBlueprints)) {
+        errors.push('config.authoringBlueprints: must be an array');
+      } else {
+        config.authoringBlueprints.forEach((bp, idx) => {
+          const res = validateAuthoringBlueprint(bp, `config.authoringBlueprints[${idx}]`);
+          if (res.errors.length > 0) {
+            errors.push(...res.errors);
+          }
+        });
+      }
     }
   }
 
@@ -332,6 +356,42 @@ export function mergeWorkbenchData(
         ? { allowSandboxCdn: prefSource.allowSandboxCdn }
         : {}),
     };
+  }
+
+  // Phase 5A: Union merge Authoring Blueprints by ID (newer updatedAt wins)
+  const hasExistingBlueprints = Array.isArray(existingConfig?.authoringBlueprints);
+  const hasIncomingBlueprints = Array.isArray(incoming.config.authoringBlueprints);
+  if (hasExistingBlueprints || hasIncomingBlueprints) {
+    mergedConfig.authoringBlueprints = mergeById(
+      existingConfig?.authoringBlueprints ?? [],
+      incoming.config.authoringBlueprints ?? [],
+      cloneBlueprint,
+    ).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  }
+
+  // Phase 5A: Union merge manualOverrides (incoming wins on key collision)
+  if (existingConfig?.manualOverrides || incoming.config.manualOverrides) {
+    const mergedOverrides: Record<string, string> = {};
+    for (const [k, v] of Object.entries(existingConfig?.manualOverrides ?? {})) {
+      if (typeof v === 'string' && v.trim()) mergedOverrides[k] = v;
+    }
+    for (const [k, v] of Object.entries(incoming.config.manualOverrides ?? {})) {
+      if (typeof v === 'string' && v.trim()) mergedOverrides[k] = v;
+    }
+    if (Object.keys(mergedOverrides).length > 0) {
+      mergedConfig.manualOverrides = mergedOverrides;
+    }
+  }
+
+  // Phase 5A: Carry contextBudget & mountConfirmedScratchpad
+  const budgetSource = incoming.config.contextBudget ?? existingConfig?.contextBudget;
+  if (budgetSource) {
+    mergedConfig.contextBudget = { ...budgetSource };
+  }
+  const mountConfirmed =
+    incoming.config.mountConfirmedScratchpad ?? existingConfig?.mountConfirmedScratchpad;
+  if (typeof mountConfirmed === 'boolean') {
+    mergedConfig.mountConfirmedScratchpad = mountConfirmed;
   }
 
   const mergedIndex: ThreadsIndexDocument = {

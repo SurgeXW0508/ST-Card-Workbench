@@ -1,61 +1,57 @@
 # ST-Card-Workbench Phase 5 — Authoring Upgrade & Prompt Engineering Spec (`ACTIVE_PHASE_SPEC.md`)
 
-> **跨对话无缝接力说明（Session Handoff Banner）**
+> **跨对话零上下文开工契约（Ready-to-Code Execution Contract）**
 >
-> 1. **当前阶段状态**：已完成全部前期调研、酒馆/插件官方源码交叉核验及 **Milestone 5A / 5B 中颗粒度架构与工程方案** 对齐（架构与功能方案已确认通过，**暂未修改运行时业务代码**）。
-> 2. **当前正在进行的工作**：在正式动工写代码前，正在对话框中与用户**逐个拎出内置提示词插槽与专项积木，逐条验证打磨措辞与工程厚度**。
-> 3. **新开对话第一轮接力起点（Exact Resume Point）**：
->    - **已审定通过**：
->      - ✅ `槽位 2 · 积木 ①：共创脑暴与角色卡架构师`
->      - ✅ `槽位 3 · 工作台静态底层读写协议 + 6 行按需手册薄目录`
->      - ✅ `槽位 6 · 可编辑「制卡经验配方库（Authoring Blueprints）」架构（出厂留白，实战沉淀复用）`
->      - ✅ `槽位 6 · 积木 ②：世界书工程、全槽位编排与触发设计规范`
->    - **⏭️ 下一棒立即继续（按顺序每次拎 1 个出来讨论验证，不要一次性刷屏全倒出来）**：
->      1. **先完整贴出【积木 ③：现代 MVU_ZOD 变量工程工作流】全文**（上一对话末尾因工具调用折叠，用户尚未完整看完这版拆出扩写后的深度稿，需先贴出全文请用户确认）；
->      2. 确认完 ③ 后，依次单拎审阅：**【积木 ④：开场白打磨与多路线开局工坊】** → **【积木 ⑤：状态栏前端美化与交互工坊】** → **【积木 ⑥：剧情内嵌微界面工坊】** → **【积木 ⑦ & ⑧：AI 全卡全景深度审阅 + 复杂大卡尾部自检】** → **【6 份 `<cw_read>` 按需手册速查内容】**；
->      3. 全部提示词确认封版后，直接在本分支（`feat/phase5-authoring-upgrade`）按本文档第三部分的 **Milestone 5A → Milestone 5B** 开始编码落地。
+> 1. **当前阶段状态（100% 方案与提示词全部封版，尚未修改运行时业务代码）**：
+>    - 已完成全部前期调研、SillyTavern / `ST-Prompt-Template` / `MagVarUpdate` / `tavern_resource` 官方源码核验；
+>    - 已与用户逐条审定封版**全部内置提示词体系**（Slot 3 静态读写协议 + 8 个专项内置积木 `①～⑧` + 6 份 `<cw_read>` 按需深度手册全文 + 可编辑「制卡经验配方库」架构）；
+>    - 已对齐确认 **Milestone 5A / Milestone 5B** 中颗粒度架构与工程实施方案。
+> 2. **零上下文新对话直接开工指引**：
+>    - 新对话检出 `feat/phase5-authoring-upgrade` 分支，读取 [AGENTS.md](../AGENTS.md)、[docs/ARCHITECTURE.md](ARCHITECTURE.md) 与本文件后，**无需重复做提示词审阅**；
+>    - 直接以本文件第二部分的定稿提示词/手册原文与第三部分的工程契约为唯一准绳，按 **Milestone 5A → Milestone 5B** 顺序编码、补齐合成测试套件、通过构建与隐私门禁并自动推送到 `origin/feat/phase5-authoring-upgrade`（合并 `main` 前仍需用户明确授权）。
 
 ---
 
-## 一、已拍板锁死的核心原则、用户偏好与提示词撰写铁律
+## 一、已拍板锁死的核心原则、用户偏好与源码核实事实
 
 ### 1.1 产品边界与个人制卡路线
-1. **核心创作流派**：「深度文字 RP + 原生世界书中心化工程 + 现代 `MVU_ZOD` + 轻量状态栏/内嵌微界面 + 原生多路线开局」，面向有经验的创作者，保持 **Cursor 式轻量真资产 IDE** 体验。
+1. **核心创作流派**：「深度文字 RP + 原生世界书中心化工程 + 现代 `MVU_ZOD` + 轻量状态栏/内嵌微界面 + 原生多路线/定制开局」，面向有经验的创作者，保持 **Cursor 式轻量真资产 IDE** 体验。
 2. **100% 酒馆原生自包含资产**：
    - 新卡默认采用**「世界书中心化」**（卡面 `description / personality / scenario` 默认留空，全部设定入主世界书分槽编排；接手已有老卡保持最小侵入）。
    - 不绑定额外私有运行时解析插件，不搞去世界书化的纯脚本黑盒，保持标准 `{{user}}` 宏，不劫持全局 `fetch` / `Storage`。
-   - 90% 制卡工作在 `ST-Card-Workbench` 内闭环；10% 超重型多文件独立小游戏/悬浮窗交由外部本地 IDE（Antigravity）；双模型变量解析直接复用 `MagVarUpdate` 原生「额外模型解析」（兼容 `[mvu_plot]` / `[mvu_update]` 条目前缀）。
+   - 90% 制卡工作在 `ST-Card-Workbench` 内闭环；10% 超重型多文件独立小游戏/悬浮窗交由外部本地 IDE；双模型变量解析直接复用 `MagVarUpdate` 原生「额外模型解析」（兼容 `[mvu_plot]` / `[mvu_update]` 条目前缀）。
 3. **拥抱 200k～1M 大上下文与大输出空间**：
    - **严禁暗箱写死低矮字数截断或次轮静默折叠刚读过的 `<cw_read>` 原文**；透明展示输入估算 Token 与生效 `max_tokens`，支持无上限模式与 `finish_reason === 'length'` 截断明示及一键续写。
-4. **已明确砍掉的不必要功能（勿再引入）**：
-   - ❌ 砍掉「柏宝书 / 聊天存档脱水记忆反哺写卡」（用户写卡或玩卡中改卡均直接改世界书，无需跨插件读聊天存档）；
-   - ❌ 砍掉「本地散文短尾句/逗号长链标点统计探针」（静态体检中心只报硬核工程错误与隐患）；
-   - ❌ 砍掉「我的个人口味红黑榜」内置空壳积木（保持内置积木纯粹，用户随时可自建自定义积木）；
-   - ❌ 砍掉「强制第一人称自白写外貌」等个人癖好规定（仅保留「常驻静态层写身材底子与审美偏好，具体当场穿搭归开场白或动态变量」防长线穿帮）。
+4. **已明确砍掉的不必要功能（编码时严禁引入）**：
+   - ❌ 砍掉「柏宝书 / 聊天存档脱水记忆反哺写卡」；
+   - ❌ 砍掉「本地散文短尾句/逗号长链标点统计探针」（静态体检中心只报硬核工程错误与静默失效隐患）；
+   - ❌ 砍掉「我的个人口味红黑榜」内置空壳积木；
+   - ❌ 砍掉「强制第一人称自白写外貌」等个人癖好规定。
 
-### 1.2 与用户对齐的「提示词撰写四条铁律」（后续审阅積木 ③～⑧ 必须严格贯彻）
-1. **禁止防御性废话**：不写“绝不机械局限于……”、“切勿盲目……”等啰嗦防御性口吻，直接正面陈述清晰准则。
-2. **禁止具象题材词污染常驻层**：顶层常驻提示词不写死特定题材举例（如“跨季节穿搭”、“修真宗门/侍从”、“出生年份”），防止跨题材串味污染。
-3. **举例必须留开放兜底（`等…`）**：凡列举模块或场景锚点时，末尾必须保留开放维度兜底（如 `……等贴合题材的其他维度`），防止大模型眼界收窄漏掉反全知铁律、技能池、群像关系网等关键模块。
-4. **重型专项积木必须拆开写透，拒绝大纲式敷衍**：`MVU_ZOD`、`开场白与选线`、`状态栏前端美化`、`剧情内嵌微界面美化` 均属于默认关闭、干哪件重活才单独开启的专项工坊积木——平时不开 **0 Token 损耗**，一旦开启必须提供完整的交互脑暴步骤、官方语法硬约束与标准结构模子，不能浓缩成简陋的十几行口号。
+### 1.2 内置提示词设计四条铁律（定稿已全部贯彻，后续维护须保持）
+1. **禁止防御性废话**：直接正面陈述清晰工程准则，不写啰嗦防御性口吻。
+2. **禁止具象题材词污染常驻层**：顶层与通用工坊不锁死特定题材画风枚举，示例字段统一使用显眼的 `示例xxx` 中性占位符防模型照抄。
+3. **举例必须留开放兜底（`等…`）**：凡列举模块或维度时保留开放兜底，防止收窄模型视野。
+4. **专项工坊按需开启、拆开写透**：重型工坊积木默认关闭（平时 `0 Token` 损耗），开启时提供完整共创步骤、底层防崩红线与自包含接口契约。
 
 ### 1.3 已核实的酒馆核心源码与关键配套插件事实（100% 源码求证）
-1. **SillyTavern `world-info.js` 关键机制**：
-   - **`scanDepth === 0` 永久死锁真坑**：源码中 `let depth = entry.scanDepth ?? this.getDepth(); if (depth <= this.#startDepth) return '';`——只有 `null` 才继承全局扫描深度；显式填 `0` 会在主扫与递归中均返回空串导致 **100% 永久死锁**（而我们现有 [worldInfoDryRun.ts](../src/domain/worldInfoDryRun.ts) 将 `0` 误退化为默认深度给出了假阳性，必改）。
+1. **SillyTavern `world-info.js` & `regex/engine.js` 关键机制**：
+   - **`scanDepth === 0` 永久死锁真坑**：源码 `let depth = entry.scanDepth ?? this.getDepth(); if (depth <= this.#startDepth) return '';`——仅 `null` 继承全局扫描深度；显式填 `0` 在主扫与递归中均返回空缓冲导致 **100% 永久死锁**（现有 [worldInfoDryRun.ts](../src/domain/worldInfoDryRun.ts) 将 `0` 误退化为默认深度给出了假阳性，Milestone 5B 必改）。
    - **`selective === false` 导致副键静默失效**：填了 `keysecondary` 但 `selective` 为 `false` 时，酒馆直接忽略全部次要关键词退化为裸主词全局触发。
-   - **`matchWholeWords` 中英边界陷阱**：酒馆使用无 `/u` 的 `(?:^|\W)...(?:$|\W)`，纯中文间可匹配，但中文紧邻英文字母/数字/下划线（`\w`）时会静默失灵。
-   - **全部 8 种官方插入位置（`position 0~7`）** 与 **6 个额外扫描源开关**（`matchPersonaDescription` 等，现有 [protocolParser.ts](../src/domain/protocolParser.ts) 此前漏放行这 6 个布尔字段，需补齐）。
-2. **`提示词模板 (ST-Prompt-Template)` 插件兼容事实（用户已安装该插件）**：
-   - **写卡通道天然隔离**：工作台通过 `ChatCompletionService.sendRequest` 直发请求，不触发 `ST-Prompt-Template` 的生成事件钩子，工作台对话与补丁中的 `<% ... %>` / `@@` 源码 100% 原样送达模型，不会被提前求值吞噬；`PresetLensPane` 需对含 `<% ... %>` 的宿主预设条目加 `[EJS]` 标识防误勾。
-   - **官方 16 个合法 `@@` 装饰器与吞行陷阱**：装饰器必须从世界书正文第 1 行起连续顶格书写且中间无空行；合法白名单仅限 `@@activate`, `@@dont_activate`, `@@message_formatting`, `@@generate_before`, `@@generate_after`, `@@render_before`, `@@render_after`, `@@dont_preload`, `@@preload`, `@@only_preload`, `@@initial_variables`, `@@always_enabled`, `@@private`, `@@if`, `@@iframe`, `@@preprocessing`——**任何拼错或虚构的 `@@xxx`（如误写 `@@depth`）会被插件整行静默删除**；使用 `const / let / await` 必须首行加 `@@private`。
+   - **`matchWholeWords` 中英边界陷阱**：酒馆使用无 `/u` 的 `(?:^|\W)...(?:$|\W)`，中文紧邻英文字母/数字/下划线（`\w`）时会静默失灵。
+   - **全部 8 种官方插入位置（`position 0~7`）** 与 **6 个额外扫描源开关**（`matchPersonaDescription` 等，[protocolParser.ts](../src/domain/protocolParser.ts) 需补齐放行）。
+   - **正则执行顺序与 `$数字` 静默吞字**：`regex/engine.js` 按 `全局正则 → 卡级正则 → 预设正则` 串联执行，并对 `replaceString` 全文执行 `/\$(\d+)|\$<([^>]+)>/g` 捕获组替换（未匹配项直接替换为空串 `""`），因此内嵌 `<script>` 代码严禁写 `'$1'` 字面量，内嵌微界面需用专属前缀强定界符防被全局/预设正则截胡。
+2. **`提示词模板 (ST-Prompt-Template)` 插件兼容事实**：
+   - **写卡通道天然隔离**：工作台通过 `ChatCompletionService.sendRequest` 直发请求，不触发 `ST-Prompt-Template` 生成钩子，`<cw_patch>` 中的 `<% ... %>` / `@@` 源码 100% 原样传输；`PresetLensPane` 需对含 `<% ... %>` 的宿主预设条目加 `[EJS]` 徽标防误勾。
+   - **官方 16 个合法 `@@` 装饰器与吞行陷阱**：装饰器须从正文第 1 行起连续顶格书写且中间无空行；合法白名单仅限 `@@activate`, `@@dont_activate`, `@@message_formatting`, `@@generate_before`, `@@generate_after`, `@@render_before`, `@@render_after`, `@@dont_preload`, `@@preload`, `@@only_preload`, `@@initial_variables`, `@@always_enabled`, `@@private`, `@@if`, `@@iframe`, `@@preprocessing`——拼错或虚构的 `@@xxx` 会被插件整行静默吞除；含 `const / let / await` 首行必加 `@@private`。
 3. **官方现代 `MVU_ZOD` (`StageDog/tavern_resource` + `MagVarUpdate`) 规范**：
-   - Zod 4 的 `z` 与 Lodash `_` 全局内置免导入；数值优先 `z.coerce.number().transform(v => _.clamp(v, min, max))`（超界截断生效而非 `.min().max()` 整条报错丢弃）；布尔必用 `z.boolean()`（`z.coerce.boolean()` 会把 `"false"` 转为 `true`）；动态集合优先 `z.record` 替代 `z.array`；父对象设 `.prefault({})` 时所有子字段必须全配齐 `.prefault(...)`；禁用 Zod 4 已移除的 `.passthrough()` / `.strict()`。
-   - 世界书标准四条目拆分以原生兼容「随 AI 输出」与「额外模型解析」：`[InitVar]`（禁用 YAML） + `变量状态列表`（无前缀常驻，使剧情模型也能读取 `stat_data`） + `[mvu_update]变量更新规则` + `[mvu_update]变量输出格式`（`@D0` `<JSONPatch>`）。
-   - 楼层前端 `iframe` 铁律：严禁用 `vh` 高度单位（防撑爆宿主高度或无限重绘），严禁根容器脱离文档流 `position: absolute`（防高度塌成 `0px`），顶部必须 `await waitGlobalInitialized('Mvu')` 并通过 `getCurrentMessageId()` 读取所在楼层变量。
+   - 卡级局部双脚本按序挂载：`mvu` 加载器（`MagVarUpdate/artifact/bundle.js`）+ `变量结构`（`registerMvuSchema`）；Zod 4 的 `z` 与 Lodash `_` 全局内置免导入；数值优先 `z.coerce.number().transform(v => _.clamp(v, min, max))`；布尔必用 `z.boolean()`；动态集合优先 `z.record`；父对象设 `.prefault({})` 时所有子字段必须全配齐 `.prefault(...)`；禁用 `.passthrough()` / `.strict()`。
+   - 世界书标准四条目拆分（保住长对话 Prefix Cache 并原生兼容「随 AI 输出」与「额外模型解析」）：`[InitVar]`（禁用 YAML，`↑Char`） + `变量状态列表`（无前缀蓝灯 `@D1/@D0`，使用单数裸标签 `<status_current_variable>` 匹配 MVU `update_variables.ts` 内置防残留清洗，并在外侧附英文只读禁输出提示） + `[mvu_update]变量更新规则`（`@D0`） + `[mvu_update]变量输出格式`（`@D0` `<JSONPatch>` 5 动作，`move` 兼容 `to` 与 `path`）；`<StatusPlaceHolderImpl/>` 在第 1+ 楼由 MVU 自动追加，启用状态栏时仅需在第 0 楼开场白末尾手动挂一行 `<StatusPlaceHolderImpl/>`；`Mvu.events.COMMAND_PARSED` 实机参数顺序为 `(variables, commands, messageContent)`。
+   - 楼层前端 `iframe` 铁律：严禁高度使用 `vh` 单位，严禁根容器脱离文档流 `position: absolute / fixed`，按消息气泡真实净宽（手机 `300~420px` / 平板与分屏 `421~700px` / 桌面 `>700px`）自适应，顶部 `await waitGlobalInitialized('Mvu')` 并通过 `getCurrentMessageId()` 读写所在楼层变量。
 
 ---
 
-## 二、7 层插槽架构与内置提示词全集（定稿 + 待审初稿）
+## 二、7 层插槽架构与全套封版内置提示词 / 按需手册（✅ 100% 审定封版）
 
 ### 2.1 7 层波动率升序上下文拼装（最大化 API Prefix Cache 命中率）
 
@@ -66,12 +62,12 @@
 5. **Slot 5（会话历史流）**：`Thread History`（默认保留近期 `<cw_read>` 原文与折叠参考文档附件，支持手动折叠旧查阅与归档历史 `<cw_read>` 回查）。
 6. **Slot 6（任务与经验层 · `after_history`，紧贴最新用户输入正上方）**：
    - 当前会话选中的**用户可编辑「制卡经验配方（Authoring Blueprint）」**（出厂留白，实战沉淀一键挂载）；
-   - 当前按需开启的专项工坊积木（`② 世界书工程` / `③ MVU_ZOD 变量工程` / `④ 开场白与多路线工坊` / `⑤ 状态栏前端美化工坊` / `⑥ 剧情内嵌微界面工坊` / `⑦ AI 全卡全景深度审阅`）。
-7. **Slot 7（尾插控制）**：`Current User Input` → `Preset Lens` 后置勾选段（主 CoT） → `post_user` 尾部积木（`⑧ 复杂大卡尾部自检`，默认关闭）。
+   - 当前按需开启的专项工坊积木（`② 世界书工程` / `③ MVU_ZOD 变量工程` / `④ 开场白打磨与开局定制工坊` / `⑤ 状态栏与楼层前端美化工坊` / `⑥ 剧情内嵌微界面工坊` / `⑦ AI 全卡全景深度审阅`）。
+7. **Slot 7（尾插控制）**：`Current User Input` → `Preset Lens` 后置勾选段（主 CoT） → `post_user` 尾部积木（`⑧ 复杂大卡尾部自检与输出约束`，默认关闭）。
 
 ---
 
-### 2.2 已审定通过的提示词（✅ 定稿区）
+### 2.2 全套封版内置提示词原文（Slot 2 / Slot 3 / Slot 6 / Slot 7）
 
 #### ✅ 1. 【积木 ①】`共创脑暴与角色卡架构师`（Slot 2 `before_history` · 默认开启）
 ```markdown
@@ -176,49 +172,59 @@
 - 区分不可动摇的「硬锚点事实」与留给互动演进的「开放槽位」，常驻层不提前泄底后期秘密或终局关系；剧情事件写成可被玩家打断、反制或改写的候选情境，并留出明确的玩家接管停靠点。
 ```
 
----
-
-### 2.3 待逐站与用户核验定稿的专项积木与按需手册（🔍 新对话从此继续！）
-
-#### 🔍 4. 【积木 ③】`现代 MVU_ZOD 变量工程工作流`（Slot 6 `after_history` · **新对话第 1 棒先贴出全文请用户确认**）
+#### ✅ 4. 【积木 ③】`现代 MVU_ZOD 变量工程工作流`（Slot 6 `after_history` · 按需开启）
 ````markdown
-协助设计、编写或迁移角色卡 MVU_ZOD 变量系统时，请按以下「先共创收敛、后工程落地」流程与官方规范执行：
+协助设计、编写或迁移角色卡 MVU_ZOD 变量系统时，请按以下「先共创收敛、后工程落地」流程执行（新建 MVU 时按完整契约配齐卡级局部脚本、主世界书四条目与卡级局部正则；修改已有 MVU 卡时先通过目录与 <cw_read> 核对现有脚本与条目，仅做增量同步，不重复添加已有加载器或正则）：
 
 1. 【第一步：结合题材脑暴变量骨架（先定表，勿上来直接甩代码）】
-- 变量贵精不贵多：先根据本卡题材与核心玩法，推导出「必选核心主干变量」（直接决定核心成长、关系推进或世界书阶段切换的指标），再提供 2～3 组「可选扩展维度」说明各自带来的玩法收益与每轮推理成本，交由用户取舍拍板；
-- 聚焦有效联动：仅将真正参与世界书 EJS 分支判断、跨十几个回合长线精确追踪、或状态栏核心展示的状态纳入变量表，其余瞬时细节留给正文自然演绎。
+- 变量贵精不贵多：先根据本卡题材与核心玩法，推导出「必选核心主干变量」（直接决定核心成长、关系推进、资源结算或关键机制的指标），再提供 2～3 组「可选扩展维度」说明各自玩法收益与每轮推理成本，交由用户取舍拍板；
+- 聚焦有效联动：仅将需跨多轮精确追踪、状态栏核心展示、或（在长线多阶段卡中按需选配）世界书条件分支的状态纳入变量表，其余瞬时细节留给正文自然演绎（轻量卡无需强加 EJS）。
 
-2. 【第二步：Zod 4 变量结构脚本（Schema 单一真相源规范）】
-卡内脚本通过官方远端 ESM 引入 `registerMvuSchema` 并在 `$(() => { registerMvuSchema(Schema); })` 中注册；编写 `export const Schema = z.object({...})` 时遵守以下官方 `mvu_zod` 准则：
-- 全局免导入：运行环境已内置 Zod 4 的 `z` 与 Lodash 的 `_`，直接使用，不生成 `import z` 或 `import _`；
-- 幂等解析：`Schema.parse(Schema.parse(x))` 须恒等于 `Schema.parse(x)`；
-- 数值容错与布尔类型：数值统一用 `z.coerce.number()`，上下限优先用 `.transform(v => _.clamp(v, min, max))` 替代 `.min().max()`（使超界更新自动截断生效而非校验失败整条丢弃）；布尔值必须使用 `z.boolean()`（不使用 `z.coerce.boolean()`）；
-- 优先字典代替数组：物品栏、人物关系、任务、技能池等动态集合优先用 `z.record(z.string().describe('键名含义'), z.object({...}))` 替代 `z.array(...)`，避免增量更新时数组下标错位；固定同构键可用 `z.record(z.enum([...]), ...)`；
-- 默认值完整性（Zod 4 约束）：优先使用 `.prefault(...)`；一旦外层 `z.object({...})` 设了 `.prefault({})`，内部所有子字段必须逐一配齐 `.prefault(...)`；`.extend()` 须在 `.prefault({})` 之前调用；不使用 Zod 4 已移除的 `.passthrough()` / `.strict()`（改用 `z.looseObject` / `z.strictObject`）；
-- 按需注释与只读字段：仅在字段名无法自解释（如 `z.record` 动态键）时添加 `.describe()`；以 `_` 开头的字段名视为只读常量，不生成更新规则。
+2. 【第二步：卡级局部双脚本规范（MVU 加载器 + Zod 4 变量结构单一真相源）】
+脚本均写入当前角色卡局部 `card_scripts`（不写全局脚本），按顺序配齐两条远端 ESM 脚本：
+- 脚本 ① `mvu`（核心加载器）：`import 'https://testingcf.jsdelivr.net/gh/MagicalAstrogy/MagVarUpdate/artifact/bundle.js';`
+- 脚本 ② `变量结构`（Schema 注册脚本）：引入 `registerMvuSchema` 并在 `$(() => { registerMvuSchema(Schema); })` 中注册。以下为标准基准，允许结合本卡创意设计高阶嵌套结构或配合 `Mvu.events` 编写衍生联动脚本（进阶接口可调 `<cw_read>` 查 `mvu_ejs_cookbook`），同时严守底层 Zod 4 无错约束：
+  - 全局免导入：环境已内置 Zod 4 的 `z` 与 Lodash 的 `_`，直接使用，不写 `import z` 或 `import _`；
+  - 幂等解析：`Schema.parse(Schema.parse(x))` 须恒等于 `Schema.parse(x)`；
+  - 数值容错与布尔类型：数值统一用 `z.coerce.number()`，上下限优先用 `.transform(v => _.clamp(v, min, max))` 替代 `.min().max()`（超界自动截断生效而非整条报错丢弃）；布尔值必须用 `z.boolean()`（不用会把 `"false"` 转为 `true` 的 `z.coerce.boolean()`）；
+  - 优先字典代替数组：物品栏、关系网、任务、词条池等动态集合优先用 `z.record(z.string().describe('键名含义'), z.object({...}))` 替代 `z.array(...)` 防下标错位；固定同构维度可用 `z.record(z.enum([...]), ...)`；
+  - 默认值完整性：优先使用 `.prefault(...)`；一旦外层 `z.object({...})` 设了 `.prefault({})`，内部所有子字段必须逐一配齐 `.prefault(...)`；`.extend()` 须在 `.prefault({})` 之前调用；不用 Zod 4 已移除的 `.passthrough()` / `.strict()`（改用 `z.looseObject` / `z.strictObject`）；
+  - 按需注释与只读字段：仅在字段名无法自解释（如 `z.record` 动态键）时加 `.describe()`；以 `_` 开头的字段名视为只读常量，禁止模型更新。
 
-3. 【第三步：主世界书标准四条目拆分（同时适配「随 AI 输出」与「额外模型解析」）】
-世界书按以下四项职责清晰拆分（常规均开启 `excludeRecursion: true` 与 `preventRecursion: true`）：
-- ① `[InitVar]变量初始化`（`disable: true` 默认关闭）：干净 YAML 初始值树，结构与默认值同 `Schema` 一致；
-- ② `变量状态列表`（不带 `[mvu_update]` 前缀，蓝灯常驻）：包裹 `<status_current_variables>\n{{format_message_variable::stat_data}}\n</status_current_variables>`，确保剧情生成模型与变量解析模型都能读取当前变量状态；
-- ③ `[mvu_update]变量更新规则`（蓝灯常驻）：按父对象嵌套归并同类规则（如多项同构属性合并为 `${属性}`，动态 `z.record` 用索引签名标注结构），省略普通字符串类型声明，用精炼 `check` 列表写明具体变更触发条件、单次幅度上限与冷却约束，跳过 `_` 只读字段；
-- ④ `[mvu_update]变量输出格式`（`@D0` 蓝灯常驻）：要求在回复末尾输出 `<UpdateVariable>` 块，先在 `<Analysis>` 中逐项简判是否满足变更条件（忽略总结摘要内容），再用标准 RFC 6902 `<JSONPatch>` 数组（支持 `replace / delta / insert / remove / move`，路径以 `/` 分隔）仅提交本轮实际变化的字段；无需手写 `<StatusPlaceHolderImpl/>`。
+3. 【第三步：主世界书标准四条目拆分与跨模型摆位规范】
+为保住长对话 Prefix Cache（避免每轮变化的动态变量放在顶部导致整段历史缓存失效）并原生兼容「随 AI 输出」与「额外模型解析」，按以下四条拆分（均开启 `excludeRecursion: true` 与 `preventRecursion: true`）：
+- ① `[InitVar]变量初始化`（`disable: true` 默认关闭，`position: 0 ↑Char`）：干净 YAML 初始值树，结构与默认值同 `Schema` 严格一致；
+- ② `变量状态列表`（不带 `[mvu_update]` 前缀，蓝灯常驻，`@D1` 或 `@D0, order: 100, role: 0`）：使用官方单数裸标签 `<status_current_variable>` 包裹 `{{format_message_variable::stat_data}}`（适配 MVU 原生防残留清洗），并在标签外附精简英文只读提示，防止模型将变量表误抄入回复正文；
+- ③ `[mvu_update]变量更新规则`（蓝灯常驻，`@D0, order: 110, role: 0`）：采用 YAML 嵌套归并写法——同父对象字段归并缩进，同构固定属性用 `${维度甲|维度乙}` 合并，动态 `z.record` 用 TS 索引签名 `[键名: string]: {...}` 标注，普通 `string` 省略 `type` 字段，用简练 `check` 列表写明触发条件与幅度约束，跳过 `_` 只读字段；
+- ④ `[mvu_update]变量输出格式`（蓝灯常驻，`@D0, order: 120, role: 0`）：紧贴回复前锁死尾部 `<UpdateVariable>` 输出。沿用官方标准基底，可在 `rule` 末尾补充本卡专属结构护栏（如限制 `move` 仅允许在同一父节点子容器内迁移等），并在 `<Analysis>$(...)` 括号内按卡体量与模型习惯灵活设定语言与篇幅上限、按需扩展核对项。
 
-4. 【第四步：配套清理正则与标准语法模子】
-- 配套卡级 `promptOnly: true` 剥离正则（匹配完整及流式中断未闭合的 `<UpdateVariable>...` 块）；世界书阶段分支使用 `提示词模板` 的 `@@private` + `getvar('stat_data.路径')` 实现确定性条件注入。
-- 标准语法模子（仅锁定代码骨架）：
+4. 【第四步：配套卡级局部正则与状态栏衔接】
+- 基础卡级正则（`placement: [1, 2]`）：配置 `[不发送]去除变量更新`（`promptOnly: true`，剥离完整及流式未闭合的 `<UpdateVariable>` 块与占位符）及 `[折叠]变量更新`（`markdownOnly: true`，用 `<details>` 折叠或隐藏更新块）；
+- `<StatusPlaceHolderImpl/>` 机制：第 1 楼及之后的 AI 回复由 MVU 脚本自动在消息末尾追加 `<StatusPlaceHolderImpl/>`（无需模型输出）；若本卡启用状态栏，需在每条开场白（第 0 楼 `first_mes` / `alternate_greetings`）正文最末尾手动附上一行 `<StatusPlaceHolderImpl/>` 以确保开局首屏即显示状态栏。状态栏与变动面板的视觉交互美化可搭配开启【状态栏前端美化与交互工坊】积木；长线多阶段卡如需按变量值动态切换世界书内容，可按需使用 `提示词模板` 的 `@@private` + `getvar('stat_data.路径')`。
+
+5. 【语法结构参考锚点（⚠️ 严禁照搬“示例xxx”字段名，必须按本卡实际设计重写）】
 ```ts
+// 卡级脚本 ①: mvu
+import 'https://testingcf.jsdelivr.net/gh/MagicalAstrogy/MagVarUpdate/artifact/bundle.js';
+
+// 卡级脚本 ②: 变量结构
 import { registerMvuSchema } from 'https://testingcf.jsdelivr.net/gh/StageDog/tavern_resource/dist/util/mvu_zod.js';
 
 export const Schema = z.object({
-  全局: z.object({
-    时间: z.string().prefault('初始时间'),
-    标志示例: z.boolean().prefault(false),
+  示例全局: z.object({
+    示例时间或进度: z.string().prefault('初始节点'),
+    示例阶段枚举: z.enum(['阶段一', '阶段二', '阶段三']).prefault('阶段一'),
+    示例布尔开关: z.boolean().prefault(false),
+    _示例只读上限: z.coerce.number().prefault(100),
   }).prefault({}),
-  核心指标: z.coerce.number().transform(v => _.clamp(v, 0, 100)).prefault(0),
-  动态集合: z.record(z.string().describe('条目名'), z.object({
-    数量: z.coerce.number().prefault(1),
-    说明: z.string().prefault(''),
+  示例核心数值: z.coerce.number().transform(v => _.clamp(v, 0, 100)).prefault(20),
+  示例同构属性: z.record(
+    z.enum(['维度甲', '维度乙', '维度丙']),
+    z.coerce.number().transform(v => _.clamp(v, 0, 999)).prefault(10),
+  ).prefault({}),
+  示例动态字典: z.record(z.string().describe('条目唯一键名'), z.object({
+    示例计数: z.coerce.number().prefault(1),
+    示例状态说明: z.string().prefault(''),
   })).prefault({}),
 });
 
@@ -226,172 +232,328 @@ $(() => {
   registerMvuSchema(Schema);
 });
 ```
+
 ```xml
-<UpdateVariable>
-<Analysis>
-全局/时间: Y
-核心指标: Y
-</Analysis>
-<JSONPatch>
-[
-  { "op": "replace", "path": "/全局/时间", "value": "新时间" },
-  { "op": "delta", "path": "/核心指标", "value": 5 },
-  { "op": "insert", "path": "/动态集合/新项", "value": { "数量": 1, "说明": "..." } }
-]
-</JSONPatch>
-</UpdateVariable>
+<!-- 世界书 ②: 变量状态列表（无前缀 · 蓝灯 @D1 或 @D0 order:100） -->
+<status_current_variable>
+{{format_message_variable::stat_data}}
+</status_current_variable>
+// Readonly reference state; do NOT output or repeat <status_current_variable> in your reply.
+```
+
+```yaml
+# 世界书 ③: [mvu_update]变量更新规则（蓝灯 @D0 order:110 · 仅示范语法跨度，按本卡实际设计）
+---
+变量更新规则:
+  示例全局:
+    示例时间或进度:
+      format: 贴合本卡世界观的格式约定
+      check:
+        - 随场景推进或关键行动自然演进
+    示例阶段枚举:
+      type: "'阶段一' | '阶段二' | '阶段三'"
+      check:
+        - 仅当达成明确剧情里程碑或跨越阈值时推进
+  示例核心数值:
+    type: number
+    range: 0~100
+    check:
+      - 仅在角色当场感知到关键互动时调整，常规互动单次不超过 ±5
+  示例同构属性.${维度甲|维度乙|维度丙}:
+    type: number
+    check:
+      - 经历对应检定、训练或损耗时增减
+  示例动态字典:
+    type: |-
+      {
+        [条目唯一键名: string]: {
+          示例计数: number;
+          示例状态说明: string;
+        }
+      }
+    check:
+      - 新增、变更或消耗时同步更新，计数归零时用 remove 移除该键
+```
+
+```yaml
+# 世界书 ④: [mvu_update]变量输出格式（蓝灯 @D0 order:120 · 官方标准基底 + 可选扩展槽位）
+---
+变量输出格式:
+  rule:
+    - you must output the update analysis and the actual update commands at once in the end of the next reply
+    - the update commands work like the **JSON Patch (RFC 6902)** standard, must be a valid JSON array containing operation objects (output `[]` if nothing changed), supporting:
+      - replace: replace the value of existing paths
+      - delta: update the value of existing number paths by a delta value
+      - insert: insert new items into an object or array (using `-` as array index intends appending to the end)
+      - remove: remove an existing key or array element
+      - move: move a value (`from` -> `to`)
+    - don't update field names starting with `_` as they are readonly, such as `_示例只读上限`
+    - ${optional card-specific structural rules based on actual Schema design — e.g., restrict move within sibling sub-containers under the same parent only; omit this bullet if not needed}
+  format: |-
+    <UpdateVariable>
+    <Analysis>$(adjust language & length by card scale and model preference, e.g.: IN ENGLISH, no more than 80 words; or in Chinese / 150~250 words for complex multi-system cards)
+    - ${calculate time passed or scene progression: ...}
+    - ${decide whether dramatic updates are allowed as it's in a special case or the time passed is more than usual: yes/no}
+    - ${analyze every candidate variable based on its corresponding `check`, according ONLY to current reply instead of previous plots or summary blocks: ...}
+    - ${optional card-specific check steps — e.g., NPC in-scene awareness boundary, stage threshold check, etc.; omit or customize freely}
+    </Analysis>
+    <JSONPatch>
+    [
+      { "op": "replace", "path": "${/示例全局/示例时间或进度}", "value": "${新值}" },
+      { "op": "delta", "path": "${/示例核心数值}", "value": "${正负增量数值}" },
+      { "op": "insert", "path": "${/示例动态字典/新键名}", "value": { "示例计数": 1, "示例状态说明": "..." } },
+      { "op": "insert", "path": "${/示例数组路径/-}", "value": "${追加项}" },
+      { "op": "remove", "path": "${/示例动态字典/待移除键名}" },
+      { "op": "remove", "path": "${/示例数组路径/0}" },
+      { "op": "move", "from": "${/示例父容器/子表A/键名}", "to": "${/示例父容器/子表B/键名}" }
+    ]
+    </JSONPatch>
+    </UpdateVariable>
 ```
 ````
 
-#### 🔍 5. 【积木 ④】`开场白打磨与多路线开局工坊`（Slot 6 `after_history` · 待审初稿）
-```markdown
-协助构思、撰写或精修角色卡开场白（first_mes / alternate_greetings）与多路线开局机制时，请遵循以下叙事与工程准则：
-
-1. 【开场白的双重工程定位】
-- 全卡第一活体样板（Style Anchor）：第 0 楼开场白是后续数十轮对话直接模仿的「叙述视角、段落节奏、五感颗粒度与对白口吻」最高权重标杆，须直接呈现期望模型延续的正文质感，避免写成人物履历或设定说明书；
-- 首轮世界书冷启动源：酒馆在第 1 轮请求组装前即扫描第 0 楼激活绿灯；正文中应自然带出当场角色称呼、具体所处场所与核心情境词，使首轮关联绿灯零滞后就位。
-
-2. 【先共创对齐切口与路线矩阵，再动笔写长文】
-落笔前先与用户敲定：
-- 镜头与基调：叙述人称视角、心理描写透明度、目标篇幅与冷暖文风质地；
-- 场景切口与多开场矩阵：单开场选定有即时互动张力的具体事件切口；多开场规划清晰的差异化维度（如不同时间线/关系起点、不同偶遇冲突场景、或不同成长/冒险路线分支等）。
-
-3. 【正文质感打磨与玩家接管停靠点】
-- 化设定入动线：将世界氛围与人物性格融入当场的环境光影声响、器物细节与肢体微反应中；
-- 自然中文修辞：摒弃算账式比例神态描写、抽象情绪词抢夺动作主语及段尾惯性四五字短句连发，保留自然准确的基础动作词；
-- 玩家接管停靠点（Hand-off Stop Point）：将情境压力、角色态度与对话/行动入口推到 `{{user}}` 面前后利落收束，不在开场白中替 `{{user}}` 开口说话、决定心理态度或完成关键移动（长线复杂开局可选在正文末尾分隔线后附简明「当期开场导演简报」标明在场知情边界与停靠点）。
-
-4. 【多路线/差异化开局的原生技术落地方案】
-按本卡机制复杂度选用适配方案（不使用易被宿主预设剥除的 `<!-- -->` HTML 注释存路由状态）：
-- 方案 A（MVU 多开场白初始覆盖 · 零前端首选）：用多条 `alternate_greetings` 承载各路线开场正文，并在对应开场白末尾附 `<UpdateVariable><JSONPatch>[...]</JSONPatch></UpdateVariable>`（MVU 自动在 `[InitVar]` 基础上覆盖该路线专属初始变量，配合清理正则界面无痕）；
-- 方案 B（0 楼内联选线/定制面板 · 适合单开场自由组合）：在第 0 楼嵌入局部样式隔离的 ```` ```html ```` 交互面板，脚本顶部须同时等待 DOM 就绪与 `await waitGlobalInitialized('Mvu')` / `TavernHelper` 就绪后再写入初始变量，且不使用 `vh` 视口高度单位；
-- 方案 C（零脚本跨预设锚定 · 适合无 MVU 纯世界书分支卡）：每条开场白首段放置唯一完整路线标题，仅在该路线总纲条目上设 `scanDepth: 999` 永久锚定第 0 楼，普通条目维持默认 `scanDepth: null`。
-```
-
-#### 🔍 6. 【积木 ⑤】`状态栏前端美化与交互工坊`（Slot 6 `after_history` · 待审初稿）
+#### ✅ 5. 【积木 ④】`开场白打磨与开局定制工坊`（Slot 6 `after_history` · 按需开启）
 ````markdown
-协助设计、编写或美化角色卡消息楼层状态栏（Status Bar）时，请遵循以下视觉定制与酒馆助手前端工程准则：
+协助构思、撰写角色卡开场白（first_mes / alternate_greetings）或设计第 0 楼自定义开局面板时，请按以下流程与工程准则执行：
 
-1. 【第一步：对齐视觉气质与信息折叠层级（先定风格布局，后写代码）】
-- 贴合世界观审美：先结合本卡题材（如古典水墨羊皮纸、现代极简杂志、复古终端、奇幻纹章、清爽轻拟物等）与用户确认整体色调、字体气质与边框质感，避免不分题材套用千篇一律的暗黑霓虹毛玻璃模板；
-- 信息主次分层：主面板常显高频核心指标（如时间地点、核心状态/关系值、当前装备/目标等），将长列表或低频详情（如完整物品栏、技能详情、人物评价、历史日志等）收进可点击展开的折叠抽屉或分栏页签中，保持单楼阅读清爽。
+1. 【第一步：对齐开局形态与路线矩阵（先定切口，再动笔）】
+落笔前先与用户敲定采用哪种开局形态（支持混合搭配，如主开场白放自定义开局面板、额外开场白放多条固定剧情线）：
+- 形态 A「常规剧情开场白」（纯文字卡开局即用，或挂状态栏）：敲定叙述人称视角、心理透明度、文风冷暖，以及单开场的具体冲突切口或多开场的差异化维度（如不同时间线/关系起点、不同偶遇场景、不同阵营/身份分支等）；
+- 形态 B「第 0 楼 `[开局设置]` 交互定制面板」（适合自由捏人、选天赋/背景/人称后动态生成首幕）：敲定表单可配维度、默认推荐项及提交后的首幕切入方向。
 
-2. 【第二步：零正文 Token 损耗挂载架构】
-- 状态栏优先挂载于 `MagVarUpdate` 自动尾插的 `<StatusPlaceHolderImpl/>`（或用户指定的极简占位符），通过卡级局部正则（`placement: [2]`, `markdownOnly: true`, `promptOnly: false`）替换为 ```` ```html ... ``` ```` 楼层前端块；
-- 数据全部在前端脚本内直接读取当前楼层变量，无需让大模型在正文中额外重复输出状态栏文本。
+2. 【第二步：形态 A —— 常规剧情开场白打磨准则】
+- 全卡第一活体文风标杆（Style Anchor）：第 0 楼正文是后续数十轮对话直接模仿的「视角、段落节奏、五感颗粒度与对白口吻」最高权重样板，须直接呈现期望模型延续的小说正文质感，不写成人物履历或背景说明书；
+- 首轮世界书冷启动源：酒馆在第 1 轮生成前即扫描第 0 楼激活绿灯；正文中应自然带出当场人物称呼（若有）、具体所处场所与核心情境词，使首轮关联绿灯零滞后就位；
+- 化设定入动线与玩家接管停靠点：将世界氛围与当场人物特质（或无人开局时的环境异变与器物线索）自然融入光影声响与动态细节，摒弃算账式神态描写与段尾惯性短句连发（细则可调 `<cw_read>` 查 `persona_and_prose`）；结尾将当场情境张力、待解悬念或互动入口推到 `{{user}}` 面前后利落收束，不替 `{{user}}` 说话、做决定或预设心理；
+- 尾部标签：纯文字卡零附加标签开局即用；启用 MVU 状态栏时在每条开场白末尾附一行 `<StatusPlaceHolderImpl/>`；多条开场白的初始变量彼此不同时，在对应开场白末尾附 `<UpdateVariable><JSONPatch>[...]</JSONPatch></UpdateVariable>`（或 `<initvar>...</initvar>`）覆盖差异初始值。
 
-3. 【第三步：酒馆楼层 iframe 布局与响应式硬约束（核心防崩）】
-`````html` 代码块在酒馆中以独立无沙盒 `<iframe>` 渲染在消息楼层内，编写 CSS 与布局时严守以下规范：
-- 高度自适应防塌陷/防疯长：严禁在高度上使用 `100vh` / `min-height: 100vh` 等受宿主视口影响的单位（会导致楼层高度无限拉长）；主体根容器必须保持正常文档流高度支撑，不使用脱离文档流的根级 `position: absolute`（会导致 iframe 高度塌缩为 `0px`）；
-- 双端无横滚适配：外层宽度自适应父容器（`width: 100%; box-sizing: border-box`），使用 CSS Grid `auto-fit` 或弹性换行兼容桌面宽屏与手机竖屏（`390px` 窄视口），不产生横向滚动条；卡片式外观默认保持背景透明融入楼层底色（除非用户指定底板）。
-
-4. 【第四步：MVU 楼层变量精准读取与变化量微动效】
-- 脚本顶部异步门禁：必须在初始化开头依次执行 `await waitGlobalInitialized('Mvu');` 与 `await waitUntil(() => _.has(getVariables({ type: 'message' }), 'stat_data'));`，确保变量就绪后再渲染；
-- 绑定所在楼层数据：使用 `const mvuData = Mvu.getMvuData({ type: 'message', message_id: getCurrentMessageId() });` 获取本楼专属快照（避免翻看历史楼层时全部显示最新楼数值），同时读取 `stat_data`（当前值）与 `display_data` / `delta_data`（本轮增减变化提示，可渲染 `+5` 等轻量上浮徽标）；
-- 健壮空值兜底与动态文案：所有深层字段访问均配可选链 `?.` 与安全默认值；面板内的状态评语或提示完全由当前变量实时计算渲染，不残留写死的参考示例台词。
+3. 【第三步：形态 B —— `[开局设置]` 定制面板与防吞人称组装】
+- 占位符与局部正则渲染：在第 0 楼放置精简标记（如 `[开局设置]`），配卡级局部正则（`placement: [2], markdownOnly: true`）替换为 ```` ```html ```` 交互表单（视觉排版与 `iframe` 布局美化可搭配开启【状态栏与楼层前端美化工坊】积木）；
+- 提交组装与防吞人称：脚本内确认提交时，若含 MVU 变量可先 `await waitGlobalInitialized('Mvu')` 写入初始值（或在组装消息末尾附 `<UpdateVariable>` 补丁），随后调用 `await createChatMessages([{ role: 'user', message: 组装消息 }]); await triggerSlash('/trigger');` 发出首楼并触发生成；拼装 `姓名：XXX` 与人称字段时须紧跟括号注明（旁白主语全程按所选第一/二人称用“我”或“你”，严禁旁白第三人称直呼姓名 XXX，姓名仅用于他人称呼或面板展示），引导模型紧接展开首幕正文。
 ````
 
-#### 🔍 7. 【积木 ⑥】`剧情内嵌微界面工坊（论坛/手机/书信/系统窗等）`（Slot 6 `after_history` · 待审初稿）
+#### ✅ 6. 【积木 ⑤】`状态栏与楼层前端美化工坊`（Slot 6 `after_history` · 按需开启）
+````markdown
+协助设计、编写或美化角色卡楼层前端面板（包括 `<StatusPlaceHolderImpl/>` 状态栏、`<UpdateVariable>` 变动结算条、以及第 0 楼 `[开局设置]` 表单等）时，请充分发挥视觉与排版创造力，同时遵循以下交互理念与酒馆底层防崩准则：
+
+1. 【视觉定制与高体验交互方向（先对齐构想，不套死板模板）】
+- 原生题材审美：直接从本卡的世界观材质、人物意象与故事氛围中提炼专属配色、字体层次、微装饰与动效质感，摒弃千篇一律的通用后台仪表盘或套路化毛玻璃；动工前先向用户简述视觉风格、形态档位与交互布局供拍板：
+  - 形态档位由用户按需择定：需折叠切换、动态计算或双向操作时用卡级正则替换为单文件 ```` ```html ... ``` ```` 楼层 `iframe`（自包含随卡导出）；仅展示少量静态数值时可用带专属前缀类名的轻量 HTML + `{{get_message_variable::stat_data.路径}}` 宏；
+- 活面板交互设计（按本卡玩法灵活选配）：
+  - 主次分层与折叠记忆：主栏精炼展示核心高频状态（体量较大时支持整栏默认紧凑收起或记忆折叠状态，不抢正文阅读焦点），背包、关系网、技能详情或本轮变动明细收进 Tab 页签或手风琴抽屉；
+  - 轻量双向 MVU 纠偏（免重 Roll）：对背包物品、任务、状态词条等动态集合，可提供手动移除、增减数量或修正小控件，点击后直接写回本楼变量并重绘，省去因细微漏算而重 Roll 整段剧情；
+  - 点击快捷填词联动：对技能、道具、地点或行动建议，可支持点击一键将对应行动描述填入酒馆聊天输入框，方便玩家微调后直接发送。
+
+2. 【酒馆楼层容器自适应与防崩硬约束（底层红线）】
+- 手机 / 平板 / 桌面三端气泡净宽自适应：楼层面板位于消息气泡内部（非屏幕全宽），须按气泡实际净宽设计弹性布局——兼容手机竖屏（`300px ~ 420px` 紧凑单/双列、留足触控热区）、平板与侧边分屏（`421px ~ 700px` 中等网格）及桌面宽屏（`> 700px`），全局 `box-sizing: border-box`、外框宽度 `100%` 严禁写死超宽像素导致横向滚动条；
+- `iframe` 高度防塌陷 / 防疯长 / 防裁切：
+  - 严禁在高度上使用 `100vh` / `min-height: 100vh` 等视口高度单位（会与宿主高度自适应脚本死循环导致楼层无限拉长）；
+  - 根容器必须保持正常文档流高度支撑，严禁根级 `position: absolute / fixed`（会导致 `iframe` 高度塌缩为 `0px`）；外框默认 `body { margin: 0; background: transparent; }`；
+  - 酒馆 `iframe` 默认 `overflow: hidden`，展开详情请使用文档流内的折叠/页签自然撑开高度，避免用超出面板外沿的绝对定位悬浮菜单以免被边缘裁切；
+- 规避酒馆正则 `$数字` 吞字陷阱：酒馆外层正则引擎会将替换串中的 `$1`、`$100`、`$<name>` 当作捕获组替换并把未匹配项静默吞成空串；内嵌代码中禁止出现 `'$1'` 或 `$<...>` 字面量（JS `.replace()` 统一用回调函数 `(_, g1) => g1`，金额 `$` 与数字间加空格或用 `\x24` 转义）；纯内联 HTML 方案的所有 `<style>` 选择器须加专属容器类名前缀，不写裸标签污染宿主页面。
+
+3. 【本楼变量精准读写与交互接口速查（仅锁接口契约，HTML/CSS 自由发挥）】
+- 绑定本楼快照与空值兜底：顶部 `await waitGlobalInitialized('Mvu')` 后，必须通过 `getCurrentMessageId()` 读取所在楼层快照（避免翻看历史楼层时串成最新楼数值），深层访问统一配 `?.` 或 `_.get(stat, '路径', 默认值)` 防未初始化报错，面板内文案动态计算不留写死假台词；收到工作台预览沙盒诊断反馈时输出最小 `<cw_patch>` 修复：
+```js
+// 1. 读取当前楼层专属变量与本轮变化量（用于渲染数值及 +N/-N 变化徽标）
+await waitGlobalInitialized('Mvu');
+const msgId = getCurrentMessageId();
+const mvuData = Mvu.getMvuData({ type: 'message', message_id: msgId }) ?? {};
+const stat = mvuData.stat_data ?? {};
+const delta = mvuData.delta_data ?? {};
+
+// 2. 面板内手动删改变量写回本楼（如手动删除背包某物品或微调数值）
+await updateVariablesWith(vars => {
+  _.unset(vars, ['stat_data', '示例背包', itemKey]);
+  return vars;
+}, { type: 'message', message_id: msgId });
+
+// 3. 点击面板元素将行动/指令填入酒馆底部输入框（供玩家确认或补充后发送）
+await triggerSlash(`/setinput ${actionText}`);
+```
+````
+
+#### ✅ 7. 【积木 ⑥】`剧情内嵌微界面工坊`（Slot 6 `after_history` · 按需开启）
+````markdown
+协助设计穿插于角色扮演正文中的世界内嵌媒介或交互微界面时，先结合本卡世界观与叙事需求同用户敲定具体呈现载体与视觉风格，再按以下「世界书自包含唤醒 + 高辨识度防撞车定界符 + 局部正则安全渲染」成对工程规范落地：
+
+1. 【第一步：世界书自包含触发配置与防撞车定界符协议】
+每个内嵌微界面均由「主世界书格式说明条目 + 卡级局部正则」成对组成：
+- 自包含绿灯按需配置（防无故刷屏，无需额外依赖其他积木）：除非该载体是每轮必出的核心主轴机制，否则世界书说明条目默认配置为绿灯（`constant: false`），插入槽位设 `position: 4, depth: 2~4, role: 0`，`key` 填入剧情中自然打开、查阅或收发该媒介的动作与器物词（需锁定特定情境时开 `selective: true` 配 `keysecondary`），可设 `sticky: 1~2` 维持连续交互，同时固定 `scanDepth: null`、`excludeRecursion: true`、`preventRecursion: true`；条目正文中写明仅在剧情自然发生对应交互时穿插输出，常规叙事回合不强行插入；
+- 高辨识度专属边界定界符（防与全局/预设美化正则打架）：酒馆按 `全局正则 → 卡级正则 → 预设正则` 顺序串联执行，严禁使用 `<phone> / <forum> / <msg> / <system> / <note>` 等易被全局或预设正则抢先截胡的泛用短标签、原生 HTML 标签名或裸 `* / -` Markdown 符号；统一采用带本卡专属前缀的对称强定界符（如 `⟦专属前缀::载体名⟧...⟦/专属前缀::载体名⟧` 或 `===【专属前缀·载体名】===...===【/专属前缀·载体名】===`），内部仅组织紧凑纯文本与字段分隔符（零 HTML/CSS），格式范例统一使用 `示例字段A | 示例字段B` 等中性占位词防台词复读。
+
+2. 【第二步：卡级局部正则严格锚定与历史留存策略】
+- 严格边界 + 惰性多行捕获：`findRegex` 必须完整锚定上述专属首尾定界符并使用惰性多行匹配（如 `/⟦专属前缀::载体名⟧\s*([\s\S]*?)\s*⟦\/专属前缀::载体名⟧/gi`），既防误伤其他文本，也防单楼出现多个同类块时吞噬中间的正常叙事段落；
+- 上下文留存原则：默认配置 `placement: [2]`（玩家输入也使用该标记时设 `[1, 2]`）、`markdownOnly: true, promptOnly: false`——保留原始紧凑纯文本在历史上下文中以维持后续剧情对信件/对话线索的记忆（仅纯装饰无记忆价值的块才另配 `promptOnly: true` 剥除）。
+
+3. 【第三步：双档安全渲染与三端防崩红线】
+按交互需求与用户择定渲染档位，视觉设计贴合本卡世界观材质，同时兼容手机竖屏（`300px ~ 420px` 气泡净宽）、平板与桌面宽屏无横滚：
+- 静态排版档（纯内联 HTML + 局部 CSS）：适合固定字段单卡片展示，将捕获组 `$1 / $2` 填入模板；所有 `<style>` 选择器必须加专属容器类名前缀，不写裸标签污染宿主全局页面；
+- 动态列表/交互档（单文件 ```` ```html ... ``` ```` 楼层 `iframe`）：适合不定长多行记录解析、折叠展开或点击快捷回复（可通过 `triggerSlash('/setinput ...')` 将回复意向填入酒馆输入框）：
+  - 数据岛防引号崩脚本（核心必守）：**严禁在 `<script>` 代码中直接写 `const raw = "$1"` 或反引号包裹 `$1`**（模型输出含引号或反引号会直接导致 JS 语法报错白屏）；必须将捕获内容放入 `<script type="text/plain" id="raw">$1</script>` 纯文本数据岛，由 JS 读取 `document.getElementById('raw').textContent` 解析并对动态文本做 HTML 转义后渲染；
+  - 遵守楼层 `iframe` 与正则底线：严禁高度使用 `vh` 单位、严禁根容器脱离文档流 `position: absolute / fixed`、内嵌 JS 代码中禁写 `'$1'` 或 `$<...>` 字面量（防被酒馆外层正则引擎静默吞空）。
+````
+
+#### ✅ 8. 【积木 ⑦】`AI 全卡全景深度审阅`（Slot 6 `after_history` · 按需开启）
 ```markdown
-协助设计穿插于角色扮演正文中的沉浸式微界面（如手机聊天弹窗、匿名论坛帖、书信便签、公会委托单、新闻简报、鉴定浮窗等）时，请遵循以下「极简语义标签 + 局部正则渲染」成对工程规范：
+执行全卡深度审阅时，请无视蓝绿灯触发限制，先通过 <cw_read> 批量调阅目标卡的相关世界书条目、开场白、卡级脚本与局部正则原文，基于真实文本开展排查（不凭目录标题臆断）。
 
-1. 【第一步：设计极低 Token 占用的模型输出微标签】
-- 提示词与展示层彻底解耦：世界书输出规范条目中只定义紧凑、语义自明的纯文本数据标签格式（如 `<phone chat="角色名">发送方|时间|内容</phone>` 或分段标记），绝不让大模型在回复中手写任何 HTML 标签或内联 CSS；
-- 按需触发不强制每轮刷屏：微界面规则条目应明确界定「仅当剧情自然发生看手机、刷论坛、查阅信件等对应交互时才输出该标签」，避免每轮强行塞入破坏叙事节奏。
+请从以下六个维度逐项审视，按「必改硬伤/穿帮 → 触发与机制隐患 → 提纯润色建议」分级汇报，指出问题时【必须标明具体条目 uid/名称并引用原句】：
+1. 【设定一致性与动静/剧透边界】：跨条目事实、时间线或规则前后矛盾；常驻条目锁死会随剧情推进失效的临时状态；或常驻蓝灯提前泄底后期秘密与终局关系；
+2. 【绿灯唤醒、槽位排序与误触评估】：核心玩法与开场白中自然出现的人物称呼、场所与情境词能否顺利唤醒对应绿灯（有无写成书面目录词的死条，或单塞高频泛词退化为伪蓝灯）；同槽位 `order` 排序、粘性 `sticky` 与互斥组编排是否合理；
+3. 【知情权边界与群像防串台】：不在场或隔墙角色全知玩家私密言行；多角色档案使用无明确参照人物的相对关系词（如裸写“自己的妹妹”引发视角错位）；
+4. 【机制与叙事咬合度（若含变量或微界面）】：变量更新规则 `check` 的触发门槛/单次幅度是否与剧情节奏匹配，有无只定义却无处消费的冗余变量，或微界面说明缺失触发边界导致每轮强行刷屏；
+5. 【跨条目去重与每轮输出负担】：多条目重复叙述同一设定或堆砌空洞心理总结句；常驻规则要求模型单轮同时输出过多附加模块挤占正文空间或易触发 `max_tokens` 截断；
+6. 【角色辨识度与开场接管检查】：遮住名字能否从台词口吻与行为反应区分角色？开场白结尾是否干净停在玩家接管停靠点而未代写 `{{user}}`（若为开局定制面板，是否做好防自定义姓名吞噬第一/二人称约束）？
 
-2. 【第二步：配套世界书说明与卡级局部正则双件套】
-每个内嵌微界面均由「世界书格式说明条目 + 卡级局部正则」成对组成：
-- 世界书说明条目：简明给出标签结构、字段分隔符约定与 1 个不含固定人设污染的结构样例；
-- 卡级显示正则（`markdownOnly: true`）：用精准捕获组（惰性匹配 `[\s\S]*?` 兼容换行）提取标签内纯数据，若仅需静态排版美化则直接替换为带独立类名前缀（如 `.cw-ui-xxx`）的纯 HTML+CSS 卡片；若需点击翻页、展开评论楼中楼或交互按钮，则替换为 ```` ```html ```` 脚本块解析渲染；
-- 历史上下文策略：若微界面文字属于后续剧情需要记住的关键信息（如短信内容、线索信件），保留原始紧凑微标签在提示词中即可（无需 `promptOnly` 删空），因其本身就是极省 Token 的纯文本。
-
-3. 【第三步：布局安全与防固化要求】
-- 纯内联 HTML+CSS 方案必须给所有 `<style>` 选择器加专属容器类名前缀，不写裸 `body / div / span / .mes_text` 污染酒馆全局页面；`iframe` 方案不使用 `vh` 高度与根层 `position: absolute`；
-- 兼顾桌面与 `390px` 手机窄屏阅读体验，剔除一切固定写死的模板示例文案或外部水印。
+涉及核心剧情走向的分叉先交用户确认；对明确硬伤可在改卡模式下直接给出 <cw_patch> 修复提案（优先使用 `anchor` 局部精准修补；合并提纯长条目时仅剔除空话与重复，100% 保留原稿的具体事件、器物与细节锚点，不将设定缩写为大纲）。
 ```
 
-#### 🔍 8. 【积木 ⑦】`AI 全卡全景深度审阅` & 【积木 ⑧】`复杂大卡尾部自检`（待审初稿）
-- **【积木 ⑦】`AI 全卡全景深度审阅`（Slot 6 `after_history` · 整卡验收打磨时开启）**：
-  ```markdown
-  执行全卡深度审阅时，请无视蓝绿灯激活限制，先通过 <cw_read> 调阅目标卡的相关世界书条目、开场白、脚本与正则全文，基于真实原文开展排查。
-
-  请从以下五个维度逐项检查，指出问题时【必须引用原句与具体条目位置】：
-  1. 【逻辑一致性与动静边界】：前后设定矛盾、常驻静态条目锁死临时状态、或常驻蓝灯提前剧透后期阶段的秘密与关系定论；
-  2. 【知情权边界与群像防串台】：不在场/隔墙角色全知玩家私密言行、多角色或多视角档案使用无明确参照主语的相对亲属词（如裸写“自己的妹妹”）；
-  3. 【跨条目去重与提纯】：多条目重复叙述同一事实，或堆砌可由人物经历直接推导出的空洞心理总结句；
-  4. 【每轮输出负担评估】：常驻规则同时要求模型每轮必写过多繁琐附加模块，易挤占叙事正文或触发宿主 max_tokens 截断；
-  5. 【角色与开场白辨识度盲测】：遮住角色名能否从台词口吻与行为反应认出是谁？开场白结尾是否干净停在玩家接管停靠点而未越权代写 {{user}}？
-
-  在改卡模式下给出精准的 <cw_patch> 修复提案；合并提纯长条目时仅删减空话与重复，完整保留原稿的具体事件与细节锚点（不将设定缩写为大纲）。
-  ```
-- **【积木 ⑧】`复杂大卡尾部自检与输出约束`（Slot 7 `post_user` · 默认关闭，处理多模块联动大卡时按需开启）**：
-  ```markdown
-  输出 <cw_patch> 前请快速核对：① 变量路径增删改是否已同步对齐 Schema 脚本、[InitVar]、世界书 EJS getvar 与状态栏显示正则？② 新增或修改的世界书条目是否配妥了默认双防递归、避开了 scanDepth=0 死锁与漏开 selective 的泛词误触？③ 重构长条目是否完整保留了原有具体细节密度？对话中输出的独立设定定稿或代码片段请用带语言标识的 Markdown 代码块包裹。
-  ```
+#### ✅ 9. 【积木 ⑧】`复杂大卡尾部自检与输出约束`（Slot 7 `post_user` · 默认关闭，多模块联动重构大卡时按需开启）
+```markdown
+输出 <cw_patch> 前请快速核对：① 若增删改了 MVU 变量路径或结构，是否已同步对齐 Schema 脚本（父对象设 `.prefault({})` 时子字段须全配齐默认值）、[InitVar]、变量更新规则，以及关联的状态栏正则或世界书 `getvar`（若有）？② 若新增或调整了世界书与局部正则，是否配妥了双防递归（`scanDepth` 勿填 `0`、配次词必开 `selective: true`）、专属防撞车定界符、`$1` 纯文本数据岛及 `iframe` 禁 `vh`/根级 `absolute`/裸 `'$1'` 防崩约束？③ 局部修改是否优先采用 `anchor` 模式，重构长条目是否完整保留了原有具体细节密度而未偷懒缩写？对话中展示的独立设定定稿或代码片段请用带语言标识的 Markdown 代码块包裹。
+```
 
 ---
 
-### 2.4 6 份 `<cw_read>` 按需深度手册草稿（待核验）
+### 2.3 全套封版 `<cw_read>` 按需深度手册原文（平时 `0 Token`，调 `target="manual"` 时回填，支持 UI 查看与用户自定义覆写）
 
-1. **`st_worldbook_official`（酒馆官方世界书全参数与 `提示词模板` 装饰器字典）**：
-   - 收录 `world-info.js` 全部字段精确语义：`position 0~7`、`selectiveLogic 0~3`、`scanDepth: null`（继承全局）vs `0`（空缓冲死锁）、`sticky`（激活后持续 N 条消息且期间免概率重投）、`cooldown`（激活或粘性结束后冷却 N 条消息）、`delay`（聊天消息数 `>= N` 才允许激活，如 `delay=2` 跳过开场白首轮）、`excludeRecursion / preventRecursion / delayUntilRecursion`（按递归层级解锁）、`group / groupWeight / groupOverride / useGroupScoring`（支持逗号分隔多互斥组）、`matchPersonaDescription` 等 6 个额外匹配源、`triggers`（`normal / continue / impersonate / swipe / regenerate / quiet`）、`outletName`（区分大小写，不可嵌套在世界书或卡面字段内）；
-   - 收录 `ST-Prompt-Template` 官方全部 16 个合法 `@@` 装饰器白名单与首行连续无空行语法规则（提醒拼错的 `@@xxx` 会被插件整行静默吞掉）。
-2. **`persona_and_prose`（立体人设因果塑造与自然中文去 AI 腔细则）**：
-   - 人设重「处境 → 防御/行事逻辑 → 日常习惯」内在因果、视线外生活痕迹与复合情绪质地；不绑死单一道具/生理反射，不写带元说明括号的动作枚举；
-   - 自然中文修辞：去除算账比例隐喻、器官/抽象词假主语、连续环境词抢句首与段尾装深沉短句连发；保留日常自然基础动作词，不生造翻译腔。
-3. **`multi_npc`（多角色群像防全知串台与焦点外时间线规范）**：
-   - 四级物理空间感知边界（同室视线内 / 同室背对仅听觉 / 隔墙模糊动静 / 不在场零知情）+ 焦点外空闲行动惯性，推荐直接精炼挂载在各核心 NPC 条目末尾随角色同步生效；
-   - 群像或多身份关系使用带明确参照人物的绝对关系词（如“甲的妹妹”而非裸写“自己的妹妹”）；多人互动明确接话分工并在结尾将话语权交还 `{{user}}`。
-4. **`stage_and_routes`（长线多阶段记忆闸门与多路线开局指南）**：
-   - 三层阶段记忆闸门（常驻层写跨阶段不变量不剧透终局 + 阶段可见性协议仅认当前及既往阶段为既定记忆 + 按阶段隔离素材包）；
-   - 开场白可选后置「当期开场导演简报」与三套原生多路线开局落地方案选型细则。
-5. **`mvu_ejs_cookbook`（现代 `MVU_ZOD` 进阶接口与世界书 EJS 防崩速查）**：
-   - 收录 `Mvu.events.COMMAND_PARSED` / `VARIABLE_UPDATE_ENDED` 监听纠偏、`Mvu.parseMessage`、只读 `_` 前缀与动态 `z.record` 时间戳淘汰写法；
-   - 收录世界书 EJS 四条防崩准则：含 `const/let/await` 首行必写 `@@private`、`@@if` 通过 `getvar('stat_data.xxx')` 或 `variables.xxx` 读取并做好未初始化空值保护、内含阶段分支的核心路由条目设为蓝灯常驻、多阶段条件区间闭合无真空且单分支内不写跨分支悬空引用。
-6. **`doc_extract`（长篇参考设定/小说分轨拆卡与纯文风剥离规范）**：
-   - 分轨聚焦提取（世界观轨 / 人物轨 / 事件关系轨），严格区分 `[原文明示] / [合理推断] / [未明或前后出入待确认]` 三态证据；
-   - 从样文提炼可复用文风时 100% 剥离具体人名、身份、CP 与剧情事件，仅抽离视角距离、长短句节奏、五感侧重、潜台词留白与用词质地。
+#### ✅ 手册 1：`st_worldbook_official`（酒馆官方世界书全参数与 `提示词模板` 装饰器字典）
+```markdown
+[手册: st_worldbook_official — SillyTavern 世界书全字段与 ST-Prompt-Template 装饰器官方字典]
+1. 核心触发与扫描边界（world-info.js 源码语义）：
+- scanDepth：传 null 继承全局扫描深度；严禁传 0（源码 depth <= startDepth 直接返回空缓冲导致永久死锁）。
+- selective 与 selectiveLogic：填了 keysecondary 时必须同时设 selective: true（否则次词静默失效退化为裸主词触发）；0=AND_ANY(任一次词命中)、1=NOT_ALL(非全部次词同时出现)、2=NOT_ANY(出现任一次词即屏蔽)、3=AND_ALL(全部次词同时命中)。
+- matchWholeWords：底层使用无 /u 的 \W 边界；纯中文词建议保持 false 或 null，否则中文紧邻英文字母、数字或下划线时会静默失灵。
+- 额外扫描源开关（默认均 false）：matchPersonaDescription(扫玩家人设)、matchCharacterDescription / Personality / DepthPrompt / Scenario / CreatorNotes。
+- triggers（生成类型过滤）：空数组 [] 表示全场景生效；可限定 ["normal","continue","impersonate","swipe","regenerate","quiet"]。
+
+2. 时序状态、递归与互斥组：
+- sticky：激活后持续驻留 N 条消息（驻留期内免除 probability 概率重投）；cooldown：激活或粘性结束后冷却 N 条消息；delay：聊天总消息数 >= N 时才允许激活（如 delay: 2 可跳过第 0 楼开场白首轮）。
+- 递归三开关：excludeRecursion: true(不被其他条目文本递归拉起)；preventRecursion: true(自身正文不再去触发其他绿灯)；delayUntilRecursion: N(仅在第 N 轮及更深递归扫描时才解锁参与匹配)。
+- Inclusion Group（互斥包含组）：同 group 名称（支持逗号分隔归属多组）默认仅胜出 1 条；groupOverride: true 按优先级直接胜出，否则开启 useGroupScoring 时比命中词数、未开时按 groupWeight（默认 100）权重随机抽签。
+- Outlet（position: 7 + outletName）：不自动按位插入，仅在角色卡或预设中通过 {{outlet::名称}}（严格区分大小写，不可在世界书条目内嵌套）定点展开。
+
+3. ST-Prompt-Template（提示词模板）16 个合法 @@ 装饰器白名单：
+- 语法铁律：必须从条目正文第 1 行起顶格连续书写，装饰器之间严禁夹杂空行；任何拼写错误或名单外的虚构 @@xxx 会被插件整行静默吞除！
+- 合法白名单（仅此 16 项）：@@activate（强制激活）、@@dont_activate（强制不激活）、@@always_enabled、@@only_preload、@@preload、@@dont_preload、@@private（独立函数作用域，正文含 const/let/await 时首行必加）、@@if 条件表达式（整条条件开关）、@@initial_variables（声明初始变量）、@@generate_before、@@generate_after、@@render_before、@@render_after、@@message_formatting、@@preprocessing、@@iframe。
+```
+
+#### ✅ 手册 2：`persona_and_prose`（立体人设因果塑造与自然中文去 AI 腔精修细则）
+```markdown
+[手册: persona_and_prose — 立体人设因果链与自然中文去 AI 腔精修细则]
+1. 人物内在因果与动静分离：
+- 因果立体化：按「成长处境/过往烙印 → 内在防御机制与行事准则 → 日常微习惯、说话节奏与反差切面」构建人物，不堆砌互不关联的空洞性格标签；不将人物全部情绪反应绑死在单一道具或机械生理动作上，不在设定中写带元说明括号的动作枚举。
+- 静态底子与动态表象分离：常驻人设仅写跨场景恒定的体态骨相、气质底色与审美偏好；会随时间、季节或剧情变化的具体当场穿搭与临时状态归入开场白或动态变量。
+
+2. 自然中文叙事与去 AI 腔准则：
+- 禁用套路化伪修辞：剔除算账式比例神态（如“三分凉薄七分漫不经心”）、器官或抽象情绪词抢夺主语（如“一丝苦涩爬上喉头”“理智的弦崩断”）、机械复读玩家尾句反问、以及段尾连续四五字装深沉短句刷屏。
+- 具象动线承载潜台词：保留准确自然的日常基础动词，用具体的视线停顿、手头器物交互、语速断句变化与环境声光反衬人物心理温度。
+```
+
+#### ✅ 手册 3：`multi_npc`（多角色群像防全知串台、空间感知四级与焦点外时间线规范）
+```markdown
+[手册: multi_npc — 多角色群像防全知串台、物理空间四级感知与焦点外时间线]
+1. 物理空间四级感知边界（防角色开启上帝视角全知玩家私密言行）：
+- 同室视线内：可感知公开动作、神态微表情与正常交谈，仍不可直接读心；
+- 同室背对/视线遮挡：仅凭听觉感知声响与对话，不知无声小动作或屏幕/信件私密文字；
+- 隔门/隔墙邻室：仅能察觉剧烈响动或高声呼喊，对室内正常音量交谈零知情；
+- 不在场：对当场事件零实时知情，仅能在事后经由目击者转述、公开传闻或亲眼见到遗留痕迹后按自身性格做出反应。
+
+2. 群像防串台与多人同场调度：
+- 绝对参照称谓：多角色世界书条目中严禁裸写无参照主语的相对关系词（如“自己的妹妹/师父/上司”），统一写明带姓名的绝对参照（如“甲的妹妹”“乙的直属上司”），防止多条目同时激活时身份张冠李戴。
+- 焦点外时间线惯性：未登场角色按各自职责、作息与既有目标推进日常动线，不在原地冻结等待玩家召唤。
+- 同场主次分工：多人同场互动时按利害关系与性格主动性区分主次接话，避免所有在场角色按固定顺序排队逐一表态，结尾干净停在 {{user}} 接管点。
+```
+
+#### ✅ 手册 4：`stage_and_routes`（长线多阶段记忆闸门、开局导演简报与多线隔离指南）
+```markdown
+[手册: stage_and_routes — 长线多阶段记忆闸门、复杂开局简报与多线隔离指南]
+1. 长线演进卡的三层阶段记忆闸门（防早期剧透与跨阶段记忆错乱）：
+- 常驻不变量层：蓝灯底盘仅记录跨全周期成立的世界法则与角色本性底色，不提前写入中后期才会揭晓的真相或终局关系定论；
+- 阶段可见性协议：在阶段路由条目中明确规定角色仅拥有「当前及已历经阶段」的记忆与情感刻度，未解锁阶段的事件与称谓尚未发生；
+- 阶段素材隔离：各阶段专属的态度反馈、亲密尺度与核心矛盾通过 EJS 条件区间或阶段关键词（配合 selectiveLogic: 2 NOT_ANY 屏蔽旧阶段）严格隔离。
+
+2. 复杂开局辅助与无脚本纯世界书路线锚定（备选）：
+- 当期开场导演简报（适合多方暗流交汇的复杂开局）：可在开场白正文末尾分隔线后附极简简报，标明当场在场者知情范围、暗处未触发伏笔及玩家接管停靠点。
+- 纯世界书无 MVU 跨长线选线锚定（仅在不启用任何脚本却需跨数十轮硬隔离平行路线总纲时使用）：在各路线开场白首段埋入唯一完整路线标识短语，仅将该路线总纲条目的 scanDepth 设为 999 以永久锚定第 0 楼，其余普通绿灯维持 scanDepth: null。
+```
+
+#### ✅ 手册 5：`mvu_ejs_cookbook`（现代 `MVU_ZOD` 进阶事件接口与世界书 EJS 条件防崩速查）
+```markdown
+[手册: mvu_ejs_cookbook — 现代 MVU_ZOD 进阶脚本事件与世界书 EJS 防崩速查]
+1. 卡级脚本 MVU 进阶监听与手动解析（顶部须先 await waitGlobalInitialized('Mvu')）：
+- 入库前修正命令路径：eventOn(Mvu.events.COMMAND_PARSED, (vars, commands, msg) => { ... })（注意第 2 个参数才是 commands 数组）可在执行前清洗模型偶发写歪的路径连字符或繁简字。
+- 更新后对比旧值联动：eventOn(Mvu.events.VARIABLE_UPDATE_ENDED, (newVars, oldVars) => { ... }) 可读取 oldVars 强制钳制单轮最大增减幅度（如 _.clamp(cur, old - 5, old + 5)）、在首次突破阈值时写入一次性里程碑布尔标记、或用 _.pickBy 自动清理数量 <= 0 的动态字典项及按上限淘汰最旧记录。
+- 自定义生成手动结算：脚本自行调用 generate() 不会自动触发楼层变量更新，需配合 const next = await Mvu.parseMessage(replyText, oldMvuData); await Mvu.replaceMvuData(next, { type: 'message', message_id: targetId }); 手动落盘。
+
+2. 世界书 EJS（ST-Prompt-Template）四条防崩铁律：
+- 局部作用域保护：条目内凡使用 const / let / await 或定义临时变量，正文第 1 行顶格必写 @@private，防止多条目拼合进同一执行上下文时因变量重名整批编译崩溃。
+- 未初始化空值兜底：第 0 楼或新存档首轮可能尚未生成深层字段，读取统一写安全兜底（如 const val = Number(getvar('stat_data.角色.指标') ?? 0);），不裸写未保护的深层链式属性。
+- 路由条目蓝灯常驻：内含多阶段 <% if ... else if ... %> 分支的核心路由条目应设为蓝灯常驻（因实际仅命中的单一分支文本会发给模型，Token 可控且不会因漏关键词导致阶段表现掉线）。
+- 区间闭合无真空且分支自洽：多阶段数值判断须首尾严丝合缝（如 < 20、20~59、>= 60），避免边界值落空；单一分支内部不引用仅在其他分支才声明的专属设定概念。
+```
+
+#### ✅ 手册 6：`doc_extract`（长篇参考设定/小说分轨拆卡与纯文风剥离规范）
+```markdown
+[手册: doc_extract — 长篇参考资料分轨拆卡（三态证据）与样文纯文风剥离规范]
+1. 长篇设定集/原著小说分轨拆卡与三态证据准则：
+- 三轨结构化拆解：面对长篇参考文本，按「① 世界观法则与势力地理轨 → ② 核心及群像人物因果、口癖与关系轨 → ③ 关键历史事件与开局切口时间线轨」分轨提炼，再映射为世界书蓝绿灯编排方案。
+- 三态证据严格标定：汇报拆卡结论时显式区分 [原文明示]（原文直接给出的硬事实）、[合理推断]（由多处细节交叉推导的衔接设定）与 [未明/前后出入待确认]（原文留白或前后冲突处，集中列出供用户拍板，不擅自脑补定死）。
+
+2. 参考样文「纯文风标尺」100% 去剧情剥离准则：
+- 当用户提供小说片段用于提炼文风标尺（如写入 ↓EM 示例槽或文风条目）时，必须 100% 剥离样文中的一切具体人名、专有地名、特定身份、CP 关系与故事情节；仅抽象提取「叙述视角距离、段落与长短句呼吸节奏、五感侧重偏好、对白与动作穿插比例、潜台词克制度与用词冷暖质地」，确保零跨作品串味污染。
+```
 
 ---
 
-## 三、Phase 5 中颗粒度工程实施计划（已对齐通过，待提示词封版后施工）
+## 三、Phase 5 中颗粒度工程实施计划（零上下文直接开工契约）
 
-严守 [AGENTS.md](../AGENTS.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md) 全部红线（`dist/index.js <= 15 KB` 薄启动壳、重模块按需异步分包、零第三方重依赖、核心用户资产零静默丢失），按 **Milestone 5A → Milestone 5B** 顺序实施：
+严守 [AGENTS.md](../AGENTS.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md) 全部红线，按 **Milestone 5A → Milestone 5B** 顺序实施：
 
-### Milestone 5A — 上下文/输出解限、7 层前缀缓存拼装、经验配方库、全字段协议直写与零依赖设定稿吃入
+### 3.1 Milestone 5A — 上下文/输出解限、7 层前缀缓存拼装、经验配方库、全字段协议直写与零依赖资料吃入
 
-1. **透明上下文与输出上限守护**：
-   - 解除 [protocolParser.ts](../src/domain/protocolParser.ts) `12,000` 字、[cardCatalogBuilder.ts](../src/domain/cardCatalogBuilder.ts) `4,800/800` 字及 [liveFloorDiagnostics.ts](../src/domain/liveFloorDiagnostics.ts) `2,400` 字硬锁，改为可配置软上限 + 一键「无上限透传模式」；
-   - [promptAssembler.ts](../src/domain/promptAssembler.ts) 取消历史 `<cw_read>` 次轮静默折叠，改为默认完整保留近期 N 轮查阅全文（可设无上限）+ 气泡一键手动折叠/展开；
-   - 顶栏/抽屉透明展示输入估算 Token 与生效 `max_tokens`；支持工作台独立设置可选的「写卡单次最大输出 Token 覆盖值」（不污染宿主外层 RP 预设）；在 [chatCompletionChannel.ts](../src/services/chatCompletionChannel.ts) 检测 `finish_reason === 'length'`，亮起截断提醒横幅并提供「▶️ 一键续写」。
-2. **7 层波动率升序拼装 + 8 个专项职责积木 + 6 份 `<cw_read>` 内置手册**：
-   - 上移纯静态 `Protocol Guide` 至 `residentCardCatalog` 之前锁定 API Prefix Cache；常驻世界书目录补齐 `order`、次词与互斥组摘要；
-   - 扩展 `<cw_read>` 支持 `target="manual"` 零延迟读取 6 份内置手册（支持 UI 查看与用户自定义覆写）及 `target="archived_history"` 回查归档对话原话；
-   - 安全无损升级 `updatedAt === 1` 未手改旧内置积木，100% 保护用户已修改积木并提供对比/同步入口。
+1. **透明上下文预算与单次输出上限守护**：
+   - 解除 [protocolParser.ts](../src/domain/protocolParser.ts) `12,000` 字、[cardCatalogBuilder.ts](../src/domain/cardCatalogBuilder.ts) `4,800/800` 字及 [liveFloorDiagnostics.ts](../src/domain/liveFloorDiagnostics.ts) `2,400` 字死锁截断，改为用户可配置软上限 + 一键「无上限透传模式」（保留随机 nonce 数据边界包裹）；
+   - [promptAssembler.ts](../src/domain/promptAssembler.ts) 取消历史 `<cw_read>` 次轮强制静默折叠，改为默认完整保留近期 N 轮（可设无上限）`<cw_read>` 查阅正文 + 消息气泡手动折叠/展开切换；
+   - 顶栏/抽屉透明展示输入估算 Token 与当前生效 `max_tokens`；支持工作台独立设置可选的「写卡单次最大输出 Token 覆盖值」（仅覆盖工作台 `ChatCompletionService` 请求 payload，绝不改动宿主 RP 预设文件）；在 [chatCompletionChannel.ts](../src/services/chatCompletionChannel.ts) 检测 `finish_reason === 'length'`，在消息气泡亮起截断提醒横幅并提供「▶️ 一键续写」。
+2. **7 层波动率升序拼装 + 8 个封版内置积木平滑迁移 + 6 份 `<cw_read>` 内置手册**：
+   - 调整 [promptAssembler.ts](../src/domain/promptAssembler.ts) 组装顺序严格对齐 `§2.1`：将纯静态 `Protocol Guide`（Slot 3）移至 `Confirmed Scratchpad + residentCardCatalog`（Slot 4）之前以最大化 API Prefix Cache 命中；常驻世界书目录补齐 `order`、次词与 `group` 互斥组摘要；
+   - 升级 [builtinPacks.ts](../src/domain/builtinPacks.ts) 为 `§2.2` 封版的 **8 个专项积木**（保持既有 ID 稳定映射：`builtin_card_architect` [① `before_history`, 默认 `enabled: true`]、`builtin_worldbook_spec` [② `after_history`, 默认 `false`]、`builtin_mvu_zod_workflow` [③ `after_history`, 默认 `false`]、`builtin_greetings_workshop` [④ `after_history`, 默认 `false`]、`builtin_status_bar_studio` [⑤ `after_history`, 默认 `false`]、`builtin_micro_ui_studio` [⑥ `after_history`, 默认 `false`]、`builtin_full_card_review` [⑦ `after_history`, 默认 `false`]、`builtin_output_format_guard` [⑧ `post_user`, 默认 `false`]，并为各积木配置贴合职责的快捷胶囊）：
+     - **无损升级不变量**：对旧配置中 `updatedAt === 1`（用户从未手改过）的旧版内置积木原地无缝升级至 Phase 5 定稿文本（并将未修改过的旧重叠积木 `builtin_mvu_widget_spec` 自动归并退役以避免重复冗余）；对 `updatedAt > 1`（用户已手改定制）的内置积木 **100% 保留用户内容不覆盖**，并在积木面板提供「查看最新官方版 / 一键同步重置」入口；已删除的内置积木通过 `seededBuiltinPackIds` 保证永不复活；
+   - 扩展 `<cw_read>` 支持 `target="manual"`（读取 `§2.3` 的 6 份内置手册，支持用户在配置页查看或保存自定义覆写 `manualOverrides`）及 `target="archived_history"`（按 `turnRange` 回查已折叠/归档的早期对话原文）。
 3. **可编辑「制卡经验配方库（Authoring Blueprints）」架构（出厂留白，实战沉淀复用）**：
-   - 在持久化配置与备份迁移管线中新增 `authoringBlueprints`（初始为空，不预塞空中楼阁假配方）；
-   - 支持手动新建/自由编辑配方，以及「📦 从当前绑定卡/会话提炼经验配方」（自动剥离角色专名，抽取出模块切分、槽位与触发组合草稿供编辑入库）；
-   - 对话输入栏上方提供轻量配方选择器，选中后直接挂载至当前会话 `after_history`（Slot 6）。
+   - 在持久化配置（保持 `schemaVersion: 1` 向后兼容可选字段）及 [assetMerge.ts](../src/domain/assetMerge.ts) / [assetTransferService.ts](../src/services/assetTransferService.ts) 导出合并管线中新增 `authoringBlueprints`（出厂默认为空数组 `[]`）与会话级挂载 `activeBlueprintId`；
+   - 支持手动新建/编辑/导入导出配方，以及「📦 从当前绑定卡提炼经验配方草稿」（抽取当前卡的世界书槽位分布、模块切分与触发组合骨架草稿并辅助剥离角色名，供用户编辑入库）；对话输入栏上方提供轻量配方下拉挂载器，选中后注入当前会话 Slot 6（`after_history`）。
 4. **放开老卡全字段 + 官方世界书全参数 + 气泡「一键写入酒馆」**：
-   - 放开 `name / personality / scenario / mes_example / system_prompt / post_history_instructions / depth_prompt / tags` 的 `<cw_patch>` 更新支持；
-   - 补齐官方世界书全部字段（含 `matchPersonaDescription` 等 6 个扫描源开关、`sticky/cooldown/delay`、`delayUntilRecursion`、`outletName`、`triggers` 及下划线字段名兼容）；
-   - 未绑定主世界书时支持随补丁自动创建并绑定同名专属主世界书；在含 `<cw_patch>` 的聊天消息气泡底部直接提供 `[⚡ 一键写入酒馆 (N项)]` + `[🔍 审阅 Diff]`（底层仍走 `AssetWriteTransaction` 自动留存回滚快照）。
+   - [protocolParser.ts](../src/domain/protocolParser.ts)、[diffEngine.ts](../src/domain/diffEngine.ts) 与 [assetWriteTransaction.ts](../src/services/assetWriteTransaction.ts) 放开卡面 `name / personality / scenario / mes_example / system_prompt / post_history_instructions / depth_prompt / tags` 的 `<cw_patch>` 读写与回滚；补齐官方世界书全参数（含 `matchPersonaDescription` 等 6 个额外匹配源、`sticky / cooldown / delay`、`delayUntilRecursion`、`outletName`、`triggers` 及下划线别名兼容）；
+   - 当前绑定卡尚未绑定主世界书且 `<cw_patch>` 含 `worldbook_*` 操作时，支持在写入事务内自动创建并绑定同名专属主世界书；
+   - 在含有效提案的聊天消息气泡底部直接提供 `[⚡ 一键写入酒馆 (N项)]` + `[🔍 审阅 Diff]`——一键写入必须复用现有 `workbenchStore` 双向互斥锁、`AssetWriteTransaction` 新鲜读冲突校验与 `SnapshotRepository` 写前滚动快照，确保随时可一键无损回滚。
 5. **四态草稿本、零依赖本地资料吃入与 Diff 防偷懒缩写徽章**：
-   - 草稿本支持 `Confirmed / Proposed / Open / Rejected` 四态整理与可选挂载 `Confirmed` 分区；
-   - 零第三方包支持拖入 `.txt`（原生 `TextDecoder` 多编码启发式打分防中文 `GB18030/GBK` 乱码）、`.md / .csv` 及 `.docx`（原生 `DataView + DecompressionStream('deflate-raw')` 提取纯文本），前端以折叠附件卡展示；
-   - Staging Diff 对长文本更新后字数跌破原长 `65%` 亮起 `⚠️ 字数缩水` 警示徽章；`<cw_patch>` 写脚本时自动剥除外层误包的 Markdown 代码围栏。
+   - 草稿本升级支持 `Confirmed / Proposed / Open / Rejected` 四态分区管理与可选将 `Confirmed` 分区挂载至 Slot 4；
+   - 零第三方依赖支持拖入/选择本地参考文档作为折叠附件注入会话：`.txt / .md / .csv`（利用原生 `TextDecoder('utf-8', { fatal: true })` + `gb18030` 回退启发式解码，彻底解决中文 TXT 乱码）及 `.docx`（原生 `DataView` ZIP Central Directory 解析 + `DecompressionStream('deflate-raw')` 提取 `word/document.xml` 段落纯文本）；
+   - Staging Diff 对长文本（如原长 `>= 200` 字）更新后字数跌破原长 `65%` 的条目自动亮起 `⚠️ 字数大幅缩水` 警示徽章；`<cw_patch>` 解析卡级脚本代码时自动剥除首尾误包的 Markdown ``` 代码围栏。
 
-### Milestone 5B — `ST-Prompt-Template` 深度兼容、现代 `MVU_ZOD` 四件套脚手架、世界书拓扑总览、主动干跑矩阵与全卡静态体检中心
+### 3.2 Milestone 5B — `ST-Prompt-Template` 深度兼容、现代 `MVU_ZOD` 四条目脚手架、世界书拓扑总览、主动干跑矩阵与全卡静态体检中心
 
-1. **`提示词模板 (ST-Prompt-Template)` 全链路兼容与 `Preset Lens` EJS 标记**：
-   - `PresetLensPane` 为含 `<% ... %>` / `getPromptsInjected` 的宿主预设条目加注 `[EJS]` 徽标防误勾；
-   - 干跑器、预览沙盒与静态体检全面识别官方 16 个 `@@` 装饰器及首行连续无空行规则，精准拦截会被静默吞行的拼写错误/虚构 `@@xxx` 装饰器。
-2. **现代 `MVU_ZOD` 四条目标准脚手架与原生开局选线模板**：
-   - 升级 [mvuScaffold.ts](../src/domain/mvuScaffold.ts) 与 [liveFloorDiagnostics.ts](../src/domain/liveFloorDiagnostics.ts)：修正 `z.boolean()` 与 `_.clamp` 默认推荐；支持官方标准四条目世界书脚手架（`[InitVar]` + 无前缀 `变量状态列表` + `[mvu_update]变量更新规则` + `@D0` `[mvu_update]变量输出格式`），完整兼容 `<JSONPatch>` 与旧版 `_.set`；升级剥离正则兼容未闭合尾部标签；提供三套多路线开局快捷模板。
+1. **`提示词模板 (ST-Prompt-Template)` 全链路兼容与沙盒增强**：
+   - [PresetLensPane.vue](../src/ui/components/PresetLensPane.vue) 为含 `<% ... %>` 或 `getPromptsInjected` 的宿主预设条目显式标注 `[EJS]` 徽标防误勾；
+   - 干跑器、预览沙盒与静态体检全面识别官方 16 个合法 `@@` 装饰器及首行顶格无空行规则，精准剥离合法装饰器并报警会被静默吞行的拼写错误/虚构 `@@xxx`；
+   - [sandboxRuntimeProvider.ts](../src/domain/sandboxRuntimeProvider.ts) 补齐 `Mvu.replaceMvuData`（对齐 `replaceVariables` 双向同步）并对 `triggerSlash('/setinput ...')` 在沙盒控制栏给出可视化填词预览反馈，100% 匹配【积木 ⑤/⑥】交互接口。
+2. **现代 `MVU_ZOD` 四条目标准脚手架与双形态开局快捷模板**：
+   - 升级 [mvuScaffold.ts](../src/domain/mvuScaffold.ts) 与 [liveFloorDiagnostics.ts](../src/domain/liveFloorDiagnostics.ts) 严格对齐【积木 ③】定稿规范：修正默认模板为 `z.boolean()` 与 `_.clamp`；世界书脚手架升级为官方标准四条目（`[InitVar]` 禁用 `↑Char` + 无前缀 `变量状态列表` 使用单数裸标签 `<status_current_variable>` 及外侧英文只读提示 + `@D0` `[mvu_update]变量更新规则` + `@D0` `[mvu_update]变量输出格式` `<JSONPatch>`），同时在幂等检测与实机楼层诊断中完整兼容四条目 `<JSONPatch>` 与旧版单条 `D1` `_.set` 卡；升级剥离正则兼容流式未闭合 `<UpdateVariable>`；
+   - 对齐【积木 ④】提供开局快捷辅助模板（多开场差异初始变量 `<UpdateVariable>` 覆盖片段 & 第 0 楼 `[开局设置]` 防吞人称组装模板）。
 3. **世界书插槽拓扑总览 + Mini-`trace` + 主动可解释干跑矩阵**：
-   - [AssetsWorkspacePane.vue](../src/ui/components/AssetsWorkspacePane.vue) 新增 `[📋 列表 | 🧩 插槽拓扑]` 视图（覆盖全部 `0~7` 官方位置、蓝绿灯预算统计、`[mvu_plot]/[mvu_update]` 徽章、一键整十数 `order` 整理提案、单条目上下游触发/递归/变量引用 Mini-`trace`）；
-   - 修正 [worldInfoDryRun.ts](../src/domain/worldInfoDryRun.ts) `scanDepth === 0` 假阳性 Bug，同步宿主递归/整词设置与关键词 `{{char}}/{{user}}` 宏替换；提供未激活原因明示（`Why Skipped` + 同 `group` 权重胜率 `%`）、**「全开场白冷启动触发矩阵」**与**「日常中性句防误触反证扫描」**。
-4. **零 Token 全卡静态防呆体检中心（升级异步分包 [mvuPathAuditor.ts](../src/domain/mvuPathAuditor.ts)）**：
-   - **World Info 静默失效**：`scanDepth === 0` 死锁、填 `keysecondary` 但 `selective === false` 副键失效、`matchWholeWords` 中英数字边界失灵、`XX档案` 人工后缀死键、绿灯空关键词、未设防递归的循环触发链；
-   - **EJS 与变量结构**：含 `const/let/await` 漏首行 `@@private`、非法或夹空行的 `@@xxx` 装饰器、`@@if` 裸写未定义标识符、绿灯包裹阶段 EJS 漏激活风险、`schema.ts` 同层重复键、複合对象 `.prefault({})` 子字段漏配 `.prefault`、多阶段区间重叠/真空抽样、单分支悬空引用、状态栏漏读变量；
-   - **正则安全沙盒与样式隔离**：内联 `Blob` Web Worker `1s` 硬超时防灾难性回溯（测试后立即 `terminate` 零残留）+ `$` 二次宏展开提示、显示正则↔世界书说明配对检查、易被预设剥除的 `<!-- -->` 路由注释预警、局部 `<style>` 裸全局选择器防污染与楼层 `iframe` 误用 `vh` / 根级 `absolute` 预警。
+   - 世界书编辑区新增异步按需加载的 `[📋 列表 | 🧩 插槽拓扑]` 视图（覆盖 `position 0~7` 全槽位与 `@D` 深度泳道、蓝绿灯字符/Token 预算占比、`[mvu_plot]/[mvu_update]` 阶段徽标、一键整十数 `order` 重排提案、以及单条目上下游关键词/递归/`stat_data` 变量引用 Mini-`trace`）；
+   - 修复 [worldInfoDryRun.ts](../src/domain/worldInfoDryRun.ts) 中 `scanDepth === 0` 退化为默认深度的假阳性 Bug（严格对齐酒馆源码返回不匹配），同步关键词 `{{char}}/{{user}}` 宏展开与整词边界逻辑；升级可解释干跑报告（展示未命中条目的精确跳过原因 `Why Skipped` 及同 `group` 互斥权重胜出率 `%`），并提供一键**「全开场白冷启动触发矩阵」**与**「日常中性句防误触反证扫描」**。
+4. **零 Token 全卡静态防呆体检中心（扩展异步分包 [mvuPathAuditor.ts](../src/domain/mvuPathAuditor.ts) + 独立体检面板）**：
+   - **World Info 静默失效类**：`scanDepth === 0` 永久死锁、填 `keysecondary` 但 `selective === false` 副键失效、`matchWholeWords` 中英数字边界失灵、`XX档案/设定` 人工目录后缀死键、绿灯空主词、未开双防递归的潜在循环触发链；
+   - **EJS 与 MVU Schema 类**：含 `const/let/await` 漏首行 `@@private`、非法或夹空行的 `@@xxx` 装饰器、`@@if` 裸写未定义标识符、绿灯包裹多阶段 EJS 漏激活风险、Schema 同层重复键、父对象 `.prefault({})` 子字段漏配默认值、`z.coerce.boolean()` 误用、多阶段数值区间重叠或真空抽样、以及跨资产死变量路径；
+   - **正则安全与前端样式隔离类**：使用内联 `Blob` Web Worker 执行 `1s` 硬超时正则灾难性回溯（ReDoS）检测（跑完或 `dispose()` 时立即 `worker.terminate()` + `URL.revokeObjectURL`，零后台残留）；检查替换串 `<script>` 中误写会被酒馆外层吞空的 `'$1'` / `$<...>` 字面量、直接将 `"$1"` 拼入 JS 字符串而未走 `text/plain` 数据岛的语法崩溃隐患、局部 `<style>` 裸全局标签选择器污染、以及楼层 `iframe` 误用 `vh` 高度或根级 `position: absolute / fixed`。
+
+### 3.3 架构红线与交付验收门禁（Mandatory Delivery Gates）
+
+1. **薄启动壳与按需分包预算**：`src/index.ts` 保持纯启动器（零 Vue/Store/特性静态导入），所有 `.vue` 组件严禁写 `<style>` 块（样式统一写入 `src/ui/styles/workbench.css` 并使用 `st-cw-*` 前缀），重型新增视图（插槽拓扑、静态体检中心、`.docx` 解析器等）按需异步加载，`node scripts/check-bundle.mjs` 必须通过（`dist/index.js <= 15 KB`）。
+2. **闲置零驻留闭环（Idle Zero-Footprint）**：关闭或禁用工作台时，所有新增状态、临时 `Blob` URL / Web Worker、防抖计时器及持久化队列必须在 `dispose()` 中干净销毁排空。
+3. **测试、隐私与文档同步**：所有新增测试仅使用合成占位数据（`"Alice"`, `mock-model`, `example.invalid`）；交付并自动推送 `origin/feat/phase5-authoring-upgrade` 前必须全绿通过 `npx vue-tsc --noEmit`、`npm test`、`npm run build`、`node scripts/check-bundle.mjs` 与 `node scripts/check-privacy.mjs`（0 findings），并在 Phase 5 全部完成时同步更新 [docs/ARCHITECTURE.md](ARCHITECTURE.md) 里程碑账本。
+

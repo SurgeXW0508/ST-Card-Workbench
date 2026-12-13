@@ -470,17 +470,22 @@ export function evaluateSingleOpAgainstFresh(
           actualValue: previewValue(actual),
         };
       }
-      if (op.edit.mode === 'anchor') {
-        const res = applyTextEdit(actual, op.edit);
-        if (!res.ok) {
-          return {
-            diffId: item.id,
-            summary: item.summary,
-            reason: `字段「${op.field}」${res.error}`,
-            expectedValue: previewValue(op.edit.find),
-            actualValue: previewValue(actual),
-          };
-        }
+      const editPreview = applyTextEdit(actual, op.edit);
+      if (!editPreview.ok) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `字段「${op.field}」${editPreview.error}`,
+          expectedValue: op.edit.mode === 'anchor' ? previewValue(op.edit.find) : undefined,
+          actualValue: previewValue(actual),
+        };
+      }
+      if (op.field === 'name' && !editPreview.value.trim()) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: '角色名称（name）不能为空（否则酒馆角色列表会隐藏该角色卡）',
+        };
       }
       return null;
     }
@@ -1046,6 +1051,9 @@ export function applyOpsToFresh(
         const edited = applyTextEdit(current, op.edit);
         if (!edited.ok) {
           return { ok: false, error: `字段「${op.field}」应用失败：${edited.error}`, diffId: item.id };
+        }
+        if (op.field === 'name' && !edited.value.trim()) {
+          return { ok: false, error: '角色名称（name）不能为空，已阻止落盘以避免酒馆隐藏该角色卡', diffId: item.id };
         }
         if (op.field === 'tags') {
           const parsedTags = parseTagsString(edited.value);

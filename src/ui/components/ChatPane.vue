@@ -72,6 +72,14 @@ function itemHasShrinkWarning(item: StagingDiffItem): boolean {
       return computeDiffShrinkWarning(before, op.patch.content).isShrunk;
     }
   }
+  if (op.kind === 'regex_update') {
+    const before =
+      typeof op.expectedBefore.replaceString === 'string' ? op.expectedBefore.replaceString : '';
+    const after = typeof op.patch.replaceString === 'string' ? op.patch.replaceString : '';
+    if (before && typeof op.patch.replaceString === 'string') {
+      return computeDiffShrinkWarning(before, after).isShrunk;
+    }
+  }
   return false;
 }
 

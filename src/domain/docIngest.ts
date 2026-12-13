@@ -64,8 +64,11 @@ export function decodeTextBuffer(input: ArrayBuffer | Uint8Array): DecodedTextRe
   }
 }
 
+export const MAX_REFERENCE_DOC_BYTES = 20 * 1024 * 1024;
+
 export interface FileLikeInput {
   name: string;
+  size?: number;
   arrayBuffer: () => Promise<ArrayBuffer>;
 }
 
@@ -76,13 +79,26 @@ export interface FileLikeInput {
  */
 export async function ingestReferenceDocument(
   file: FileLikeInput,
+  options: { maxBytes?: number } = {},
 ): Promise<ReferenceDocAttachment> {
   const fileType = detectReferenceDocType(file.name);
   if (!fileType) {
     throw new Error(`不支持的文件类型「${file.name}」，仅支持 .txt / .md / .csv / .docx`);
   }
 
+  const maxBytes = options.maxBytes ?? MAX_REFERENCE_DOC_BYTES;
+  if (typeof file.size === 'number' && file.size > maxBytes) {
+    throw new Error(
+      `参考文档「${file.name}」体积超过上限（最大 ${Math.round(maxBytes / (1024 * 1024))} MB），请拆分后导入`,
+    );
+  }
+
   const buffer = await file.arrayBuffer();
+  if (buffer.byteLength > maxBytes) {
+    throw new Error(
+      `参考文档「${file.name}」体积超过上限（最大 ${Math.round(maxBytes / (1024 * 1024))} MB），请拆分后导入`,
+    );
+  }
   let content = '';
   let encoding = 'utf-8';
 

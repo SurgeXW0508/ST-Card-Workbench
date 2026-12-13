@@ -16,7 +16,7 @@ export function parseTemplateHeader(source: string) {
   let start = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (!/^\s*@@/.test(line)) continue;
+    if (!/^\s*@@[A-Za-z_]/.test(line)) continue;
     const match = /^@@(\S+)(?:\s+(.*))?$/.exec(line);
     if (!line.startsWith('@@') || i !== start) {
       warnings.push('第 ' + (i + 1) + ' 行装饰器未从首行连续顶格排列，检查缩进或空行。');
@@ -36,5 +36,6 @@ export function parseTemplateHeader(source: string) {
 export function previewSlashInput(payload: unknown): string | null {
   const command = (payload as { command?: unknown } | null)?.command;
   if (typeof command !== 'string') return null;
-  return /^\/setinput(?:\s+([\s\S]*))?$/i.exec(command.trim())?.[1] ?? null;
+  const match = /^\/setinput(?:\s+([\s\S]*))?$/i.exec(command.trim());
+  return match ? (match[1] ?? '') : null;
 }

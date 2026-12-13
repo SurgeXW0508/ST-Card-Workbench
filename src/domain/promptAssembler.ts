@@ -94,6 +94,7 @@ function pushItem(
 export function formatMessageWithAttachments(
   baseText: string,
   attachments?: readonly ReferenceDocAttachment[],
+  turnNumber?: number,
 ): string {
   if (!Array.isArray(attachments) || attachments.length === 0) {
     return baseText;
@@ -102,12 +103,13 @@ export function formatMessageWithAttachments(
   if (baseText.trim().length > 0) {
     blocks.push(baseText);
   }
+  const turnCue = typeof turnNumber === 'number' && turnNumber >= 1 ? ` · 第 ${turnNumber} 轮` : '';
   for (const att of attachments) {
     if (!att || typeof att.content !== 'string') continue;
     const encLabel = att.encoding ? `, ${att.encoding}` : '';
     if (att.collapsed) {
       blocks.push(
-        `[参考文档附件已折叠: ${att.fileName} (${att.charCount} 字${encLabel})；如需全文请展开附件或调 <cw_read> target="archived_history" 回查]`,
+        `[参考文档附件已折叠${turnCue}: ${att.fileName} (${att.charCount} 字${encLabel})；如需全文请展开附件或调 <cw_read> target="archived_history"${turnCue ? ` turnRange:[${turnNumber},${turnNumber}]` : ''} 回查]`,
       );
     } else {
       blocks.push(
@@ -277,10 +279,16 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
 
   // Slot 5: Thread History (completed non-empty messages only)
   const retentionCutoff = computeReadRetentionCutoffIndex(threadHistory, retainRecentReadTurns);
+  let turnCounter = 0;
 
   threadHistory.forEach((msg, index) => {
     if (!msg || typeof msg.content !== 'string') return;
     if (msg.status === 'error' || msg.status === 'streaming') return;
+    if (msg.role === 'user' && msg.kind !== 'read_result') {
+      turnCounter++;
+    } else if (turnCounter === 0) {
+      turnCounter = 1;
+    }
     const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
     if (msg.content.trim().length === 0 && !hasAttachments) return;
 
@@ -297,7 +305,7 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
           (msg.collapsedInContext !== false && index < retentionCutoff));
 
       if (shouldFold) {
-        effectiveContent = `[历史按需查阅已折叠：${msg.readSummary || '曾查阅绑定角色卡正文'}；如需回查可展开消息或调 <cw_read> archived_history / 重新查阅]`;
+        effectiveContent = `[历史按需查阅已折叠 · 第 ${turnCounter} 轮：${msg.readSummary || '曾查阅绑定角色卡正文'}；如需回查可展开消息或调 <cw_read> target="archived_history" turnRange:[${turnCounter},${turnCounter}] / 重新查阅]`;
         sourceName = `查阅记录(已折叠) #${index + 1}`;
       } else {
         sourceName = inActiveChain
@@ -310,7 +318,7 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
           ? msg.content
           : compressHistoricalPatchBlocks(msg.content, msg.patchSummary);
     } else if (msg.role === 'user' && hasAttachments) {
-      effectiveContent = formatMessageWithAttachments(msg.content, msg.attachments);
+      effectiveContent = formatMessageWithAttachments(msg.content, msg.attachments, turnCounter);
     }
 
     pushItem(items, {

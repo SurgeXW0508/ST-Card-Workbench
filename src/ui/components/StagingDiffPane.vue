@@ -418,20 +418,25 @@ function startTweak(item: StagingDiffItem): void {
     editKeysDraft.value = Array.isArray(op.fields.key) ? op.fields.key.join(', ') : '';
     editTextDraft.value = op.fields.content ?? '';
   } else if (op.kind === 'worldbook_update') {
+    const asset = props.store.boundAsset.value;
+    const wbKey = asset?.worldbook ? findWorldbookEntryKey(asset.worldbook, op.uid) : null;
+    const currentEntry = wbKey && asset?.worldbook ? asset.worldbook.entries[wbKey] : undefined;
     editCommentDraft.value =
       typeof op.fields.comment === 'string'
         ? op.fields.comment
         : typeof op.expectedBefore.comment === 'string'
           ? op.expectedBefore.comment
-          : '';
+          : (currentEntry?.comment ?? '');
     const keysSource = Array.isArray(op.fields.key)
       ? op.fields.key
       : Array.isArray(op.expectedBefore.key)
         ? op.expectedBefore.key
-        : [];
+        : Array.isArray(currentEntry?.key)
+          ? currentEntry.key
+          : [];
     editKeysDraft.value = keysSource.join(', ');
     const preview = getTextDiffPreview(item);
-    editTextDraft.value = preview ? preview.after : '';
+    editTextDraft.value = preview ? preview.after : (currentEntry?.content ?? '');
   } else if (op.kind === 'regex_add') {
     editRegexNameDraft.value = op.script.scriptName;
     editRegexFindDraft.value = op.script.findRegex;
@@ -503,13 +508,25 @@ function saveTweak(item: StagingDiffItem): void {
       op.fields.key = splitWorldbookKeywords(editKeysDraft.value);
       op.fields.content = editTextDraft.value;
     } else if (op.kind === 'worldbook_update') {
+      const asset = props.store.boundAsset.value;
+      const wbKey = asset?.worldbook ? findWorldbookEntryKey(asset.worldbook, op.uid) : null;
+      const currentEntry = wbKey && asset?.worldbook ? asset.worldbook.entries[wbKey] : undefined;
       if (editCommentDraft.value !== initialEditComment) {
+        if (op.expectedBefore.comment === undefined && currentEntry) {
+          op.expectedBefore.comment = currentEntry.comment;
+        }
         op.fields.comment = editCommentDraft.value;
       }
       if (editKeysDraft.value !== initialEditKeys) {
+        if (op.expectedBefore.key === undefined && currentEntry) {
+          op.expectedBefore.key = [...(currentEntry.key ?? [])];
+        }
         op.fields.key = splitWorldbookKeywords(editKeysDraft.value);
       }
       if (editTextDraft.value !== initialEditText) {
+        if (op.expectedBefore.content === undefined && currentEntry) {
+          op.expectedBefore.content = currentEntry.content ?? '';
+        }
         op.contentEdit = { mode: 'full', value: editTextDraft.value };
         delete op.fields.content;
       }

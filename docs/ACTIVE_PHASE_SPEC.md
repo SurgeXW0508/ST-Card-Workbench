@@ -2,7 +2,7 @@
 
 > **跨对话零上下文开工契约（Ready-to-Code Execution Contract）**
 >
-> 1. **当前阶段状态（2026-12-13）**：5A 修复（315848a）与 5B 已完成开发，22 个测试文件共 161 项测试通过。下一步由用户实机验收 Phase 5，尚未合入 main。
+> 1. **当前阶段状态（2026-12-13）**：5A 修复（`315848a`）、5B（`3b9a0e5`）与合前审查加固（sandbox `getCurrentMessageId` 桩、iframe 版 `[开局设置]`、重生成/删消息提案清理、内置积木哈希无损升级、`max_completion_tokens` 覆写、MVU 输出格式去重、`.docx` 容错上限、体检去误报与拓扑顺序校准）均已完成，23 个测试文件共 172 项测试通过。下一步由用户实机验收 Phase 5，尚未合入 main。
 >    - 已完成全部前期调研、SillyTavern / `ST-Prompt-Template` / `MagVarUpdate` / `tavern_resource` 官方源码核验；
 >    - 已与用户逐条审定封版**全部内置提示词体系**（Slot 3 静态读写协议 + 8 个专项内置积木 `①～⑧` + 6 份 `<cw_read>` 按需深度手册全文 + 可编辑「制卡经验配方库」架构）；
 >    - 已对齐确认 **Milestone 5A / Milestone 5B** 中颗粒度架构与工程实施方案。

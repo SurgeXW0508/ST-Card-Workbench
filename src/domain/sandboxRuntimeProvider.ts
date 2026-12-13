@@ -305,7 +305,8 @@ function buildRuntimeStubScript(
       VARIABLE_INITIALIZED: 'mag_variable_initialized',
       VARIABLE_UPDATE_STARTED: 'mag_variable_update_started',
       VARIABLE_UPDATE_ENDED: 'mag_variable_update_ended',
-      SINGLE_VARIABLE_UPDATED: 'mag_single_variable_updated'
+      SINGLE_VARIABLE_UPDATED: 'mag_single_variable_updated',
+      COMMAND_PARSED: 'mag_command_parsed'
     },
     replaceMvuData: function(data) {
       return Promise.resolve(replaceVariables(data));
@@ -354,12 +355,18 @@ function buildRuntimeStubScript(
     };
   }
 
-  window.createChatMessages = function(messages) {
+  function getCurrentMessageId() {
+    return 0;
+  }
+
+  function createChatMessages(messages) {
     if (Array.isArray(messages)) messages.forEach(function(msg) {
       if (msg && msg.role === 'user') post('extensions', 'ext:slash_command', { command: '/setinput ' + String(msg.message || '') });
     });
     return Promise.resolve();
-  };
+  }
+  window.createChatMessages = createChatMessages;
+  window.getCurrentMessageId = getCurrentMessageId;
 
   function triggerSlash(command) {
     post('extensions', 'ext:slash_command', { command: String(command || '') });
@@ -420,6 +427,8 @@ function buildRuntimeStubScript(
   window.eventRemoveListener = eventRemoveListener;
   window.triggerSlash = triggerSlash;
   window.TavernHelper = {
+    getCurrentMessageId: getCurrentMessageId,
+    createChatMessages: createChatMessages,
     getAllVariables: getAllVariables,
     getVariables: getVariables,
     insertOrAssignVariables: insertOrAssignVariables,

@@ -131,6 +131,10 @@ function appendOverride() {
 function stageOpening() {
   const asset = props.store.boundAsset.value;
   if (!asset) return;
+  if (isCardDirty.value || isRxDirty.value) {
+    openingNote.value = '请先保存或取消当前角色卡/正则草稿后再生成开局提案。';
+    return;
+  }
   const items = openingSetupProposals(asset, props.store.stagingDiffItems.value);
   if (!items.length) { openingNote.value = '开场与配套正则已存在或已暂存。'; return; }
   if (props.store.stageDiffItems(items)) emit('open-diff');

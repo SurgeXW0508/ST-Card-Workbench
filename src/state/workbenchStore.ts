@@ -2410,7 +2410,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const pack = config.promptPacks.find((p) => p.id === packId);
     if (!pack) return;
     pack.enabled = !pack.enabled;
-    pack.updatedAt = Date.now();
+    // Preserve `updatedAt === 1` on unmodified built-in packs so toggling never blocks future template upgrades.
+    if (!(pack.builtin && pack.updatedAt === 1)) {
+      pack.updatedAt = Date.now();
+    }
     void enqueueConfigSave();
   }
 
@@ -2520,8 +2523,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (current.order === neighbor.order) {
       current.order = direction === 'up' ? neighbor.order - 1 : neighbor.order + 1;
     }
-    current.updatedAt = Date.now();
-    neighbor.updatedAt = Date.now();
+    if (!(current.builtin && current.updatedAt === 1)) {
+      current.updatedAt = Date.now();
+    }
+    if (!(neighbor.builtin && neighbor.updatedAt === 1)) {
+      neighbor.updatedAt = Date.now();
+    }
     void enqueueConfigSave();
   }
 
@@ -4173,6 +4180,14 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const idx = activeThread.value.messages.findIndex((m) => m.id === messageId);
     if (idx < 0) return;
     activeThread.value.messages.splice(idx, 1);
+    if (Array.isArray(activeThread.value.stagingDiff)) {
+      activeThread.value.stagingDiff = activeThread.value.stagingDiff.filter(
+        (item) =>
+          item.sourceMessageId !== messageId ||
+          item.status === 'applied' ||
+          (item.op.kind === 'worldbook_add' && Boolean(item.op.pendingBinding)),
+      );
+    }
     activeThread.value.updatedAt = Date.now();
     void enqueueActiveThreadSave();
   }

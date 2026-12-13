@@ -490,6 +490,69 @@ function parseReadRequestItem(raw: unknown, idx: number): { request?: CwReadRequ
   }
 }
 
+const WORLDBOOK_STRING_FIELDS = new Set<string>([
+  'comment',
+  'content',
+  'group',
+  'outletName',
+  'automationId',
+]);
+
+const WORLDBOOK_BOOLEAN_FIELDS = new Set<string>([
+  'constant',
+  'vectorized',
+  'selective',
+  'addMemo',
+  'disable',
+  'ignoreBudget',
+  'excludeRecursion',
+  'preventRecursion',
+  'useProbability',
+  'groupOverride',
+  'matchPersonaDescription',
+  'matchCharacterDescription',
+  'matchCharacterPersonality',
+  'matchCharacterDepthPrompt',
+  'matchScenario',
+  'matchCreatorNotes',
+]);
+
+const WORLDBOOK_NULLABLE_BOOLEAN_FIELDS = new Set<string>([
+  'caseSensitive',
+  'matchWholeWords',
+  'useGroupScoring',
+]);
+
+const WORLDBOOK_NULLABLE_NUMBER_FIELDS = new Set<string>([
+  'scanDepth',
+  'sticky',
+  'cooldown',
+  'delay',
+]);
+
+const WORLDBOOK_NUMBER_RANGES: Readonly<Record<string, { min: number; max?: number; integer?: boolean }>> = {
+  selectiveLogic: { min: 0, max: 3, integer: true },
+  position: { min: 0, max: 7, integer: true },
+  role: { min: 0, max: 2, integer: true },
+  depth: { min: 0, integer: true },
+  order: { min: -999999, max: 999999, integer: false },
+  probability: { min: 0, max: 100, integer: false },
+  groupWeight: { min: 0, integer: false },
+};
+
+function normalizeDepthPromptRole(raw: unknown): { ok: true; role: 'system' | 'user' | 'assistant' } | { ok: false; error: string } {
+  if (raw === 0) return { ok: true, role: 'system' };
+  if (raw === 1) return { ok: true, role: 'user' };
+  if (raw === 2) return { ok: true, role: 'assistant' };
+  if (typeof raw === 'string') {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'system' || normalized === 'user' || normalized === 'assistant') {
+      return { ok: true, role: normalized };
+    }
+  }
+  return { ok: false, error: `depth_prompt.role 无效「${String(raw)}」，仅支持 system / user / assistant` };
+}
+
 function sanitizeWorldbookFields(
   rawFields: Record<string, unknown>,
 ): { fields: Partial<RawWorldbookEntry>; error?: string } {
@@ -520,10 +583,65 @@ function sanitizeWorldbookFields(
       }
       continue;
     }
+    if (WORLDBOOK_STRING_FIELDS.has(k)) {
+      if (typeof v !== 'string') {
+        return { fields, error: `世界书字段「${k}」必须为字符串` };
+      }
+      fields[k] = v;
+      continue;
+    }
+    if (WORLDBOOK_BOOLEAN_FIELDS.has(k)) {
+      if (typeof v !== 'boolean') {
+        return { fields, error: `世界书字段「${k}」必须为布尔值` };
+      }
+      fields[k] = v;
+      continue;
+    }
+    if (WORLDBOOK_NULLABLE_BOOLEAN_FIELDS.has(k)) {
+      if (v !== null && typeof v !== 'boolean') {
+        return { fields, error: `世界书字段「${k}」必须为布尔值或 null` };
+      }
+      fields[k] = v;
+      continue;
+    }
+    if (WORLDBOOK_NULLABLE_NUMBER_FIELDS.has(k)) {
+      if (v !== null && (typeof v !== 'number' || !Number.isFinite(v) || v < 0)) {
+        return { fields, error: `世界书字段「${k}」必须为非负数字或 null` };
+      }
+      fields[k] = v;
+      continue;
+    }
+    if (k === 'delayUntilRecursion') {
+      if (typeof v !== 'boolean' && (typeof v !== 'number' || !Number.isFinite(v) || v < 0)) {
+        return { fields, error: '世界书字段「delayUntilRecursion」必须为布尔值或非负数字' };
+      }
+      fields[k] = v;
+      continue;
+    }
+    const numRule = WORLDBOOK_NUMBER_RANGES[k];
+    if (numRule) {
+      if (
+        typeof v !== 'number' ||
+        !Number.isFinite(v) ||
+        (numRule.integer && !Number.isInteger(v)) ||
+        v < numRule.min ||
+        (numRule.max !== undefined && v > numRule.max)
+      ) {
+        return {
+          fields,
+          error: `世界书字段「${k}」数值无效（要求 ${numRule.integer ? '整数' : '数字'}${numRule.max !== undefined ? ` ${numRule.min}..${numRule.max}` : ` >= ${numRule.min}`}）`,
+        };
+      }
+      fields[k] = v;
+      continue;
+    }
     fields[k] = deepClone(v);
   }
   return { fields };
 }
+
+const REGEX_STRING_FIELDS = new Set<string>(['scriptName', 'findRegex', 'replaceString']);
+const REGEX_BOOLEAN_FIELDS = new Set<string>(['disabled', 'markdownOnly', 'promptOnly', 'runOnEdit']);
 
 function sanitizeRegexPatch(
   rawPatch: Record<string, unknown>,
@@ -541,8 +659,8 @@ function sanitizeRegexPatch(
       return { patch, error: `局部正则包含不支持的字段「${k}」` };
     }
     if (k === 'placement') {
-      if (!Array.isArray(v) || v.some((n) => typeof n !== 'number')) {
-        return { patch, error: '局部正则 placement 必须是数字数组' };
+      if (!Array.isArray(v) || v.some((n) => typeof n !== 'number' || !Number.isInteger(n))) {
+        return { patch, error: '局部正则 placement 必须是整数数组' };
       }
       patch.placement = [...v];
       continue;
@@ -552,6 +670,34 @@ function sanitizeRegexPatch(
         return { patch, error: '局部正则 trimStrings 必须是字符串数组' };
       }
       patch.trimStrings = v.map(String);
+      continue;
+    }
+    if (REGEX_STRING_FIELDS.has(k)) {
+      if (typeof v !== 'string') {
+        return { patch, error: `局部正则字段「${k}」必须是字符串` };
+      }
+      patch[k] = v;
+      continue;
+    }
+    if (REGEX_BOOLEAN_FIELDS.has(k)) {
+      if (typeof v !== 'boolean') {
+        return { patch, error: `局部正则字段「${k}」必须是布尔值` };
+      }
+      patch[k] = v;
+      continue;
+    }
+    if (k === 'substituteRegex') {
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+        return { patch, error: '局部正则字段「substituteRegex」必须是非负整数' };
+      }
+      patch[k] = v;
+      continue;
+    }
+    if (k === 'minDepth' || k === 'maxDepth') {
+      if (v !== null && (typeof v !== 'number' || !Number.isInteger(v) || v < 0)) {
+        return { patch, error: `局部正则字段「${k}」必须是非负整数或 null` };
+      }
+      patch[k] = v;
       continue;
     }
     patch[k] = deepClone(v);
@@ -624,32 +770,35 @@ function validateAndBuildDiffItem(
         };
       } else if (typedField === 'depth_prompt') {
         const meta: DepthPromptMetaPatch = {};
+        const applyDepthMeta = (src: Record<string, unknown>): string | null => {
+          if (src.depth !== undefined) {
+            if (typeof src.depth !== 'number' || !Number.isInteger(src.depth) || src.depth < 0) {
+              return `ops[${idx}] depth_prompt.depth 必须为非负整数`;
+            }
+            meta.depth = src.depth;
+          }
+          if (src.role !== undefined) {
+            const roleRes = normalizeDepthPromptRole(src.role);
+            if (!roleRes.ok) {
+              return `ops[${idx}] ${roleRes.error}`;
+            }
+            meta.role = roleRes.role;
+          }
+          return null;
+        };
+
         if (isRecord(rawEditInput) && !('mode' in rawEditInput) && typeof rawEditInput.prompt === 'string') {
-          if (typeof rawEditInput.depth === 'number' && Number.isInteger(rawEditInput.depth) && rawEditInput.depth >= 0) {
-            meta.depth = rawEditInput.depth;
-          }
-          if (typeof rawEditInput.role === 'string' && rawEditInput.role.trim()) {
-            meta.role = rawEditInput.role.trim();
-          }
+          const err = applyDepthMeta(rawEditInput);
+          if (err) return { error: err };
           rawEditInput = { mode: 'full', value: rawEditInput.prompt };
         }
         if (isRecord(rawOp.depthPromptMeta)) {
-          if (
-            typeof rawOp.depthPromptMeta.depth === 'number' &&
-            Number.isInteger(rawOp.depthPromptMeta.depth) &&
-            rawOp.depthPromptMeta.depth >= 0
-          ) {
-            meta.depth = rawOp.depthPromptMeta.depth;
-          }
-          if (typeof rawOp.depthPromptMeta.role === 'string' && rawOp.depthPromptMeta.role.trim()) {
-            meta.role = rawOp.depthPromptMeta.role.trim();
-          }
+          const err = applyDepthMeta(rawOp.depthPromptMeta);
+          if (err) return { error: err };
         }
-        if (typeof rawOp.depth === 'number' && Number.isInteger(rawOp.depth) && rawOp.depth >= 0) {
-          meta.depth = rawOp.depth;
-        }
-        if (typeof rawOp.role === 'string' && rawOp.role.trim()) {
-          meta.role = rawOp.role.trim();
+        if (rawOp.depth !== undefined || rawOp.role !== undefined) {
+          const err = applyDepthMeta(rawOp);
+          if (err) return { error: err };
         }
         if (meta.depth !== undefined || meta.role !== undefined) {
           depthPromptMeta = meta;
@@ -664,6 +813,9 @@ function validateAndBuildDiffItem(
       const preview = applyTextEdit(current, parsedEdit.edit);
       if (!preview.ok) {
         return { error: `ops[${idx}] 字段「${typedField}」${preview.error}` };
+      }
+      if (typedField === 'name' && !preview.value.trim()) {
+        return { error: `ops[${idx}] 安全拦截：角色名称（name）不能为空（否则酒馆角色列表会隐藏该卡）` };
       }
       return {
         item: makeItem(
@@ -1347,7 +1499,7 @@ function extractArchivedHistorySection(
   let current: { turnNumber: number; items: WorkbenchMessage[] } | null = null;
 
   for (const msg of messages) {
-    if (!msg || msg.status === 'streaming') continue;
+    if (!msg || msg.status === 'streaming' || msg.status === 'error') continue;
     if (msg.role === 'user' && msg.kind !== 'read_result') {
       current = { turnNumber: turns.length + 1, items: [msg] };
       turns.push(current);

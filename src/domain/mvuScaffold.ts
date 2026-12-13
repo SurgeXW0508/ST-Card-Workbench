@@ -327,11 +327,14 @@ function updateRules(root: ZodFieldNode): string {
   function walk(node: ZodFieldNode, indent: string) {
     for (const field of node.children ?? []) {
       if (field.key.startsWith('_')) continue;
-      lines.push(indent + JSON.stringify(field.key) + ':');
-      if (field.kind === 'object' && field.children?.some(n => !n.key.startsWith('_'))) {
+      if (field.kind === 'object') {
+        const writableChildren = (field.children ?? []).filter(n => !n.key.startsWith('_'));
+        if (!writableChildren.length) continue;
+        lines.push(indent + JSON.stringify(field.key) + ':');
         walk(field, indent + '  ');
         continue;
       }
+      lines.push(indent + JSON.stringify(field.key) + ':');
       if (field.kind !== 'string') lines.push(indent + '  type: ' + JSON.stringify(fieldType(field)));
       if (field.min !== undefined || field.max !== undefined) {
         lines.push(indent + '  range: ' + (field.min ?? '-∞') + '~' + (field.max ?? '+∞'));
@@ -359,7 +362,7 @@ const OUTPUT_FORMAT = [
   '    - replace 覆盖已有值、delta 增减数值、insert 新增键或向数组 /- 追加，均使用 path 和 value。',
   '    - remove 使用 path 删除已有项，move 使用 from 和 to 移动已有值。',
   '  format: |-', '    <UpdateVariable>', '    <Analysis>简述经过的时间与本轮事件对各变量的影响。</Analysis>',
-  '    <JSONPatch>', '    []', '    </JSONPatch>', '    </UpdateVariable>', '    <StatusPlaceHolderImpl/>',
+  '    <JSONPatch>', '    []', '    </JSONPatch>', '    </UpdateVariable>',
 ].join('\n');
 
 export function generateStatusBarRegexReplace(root: ZodFieldNode): string {

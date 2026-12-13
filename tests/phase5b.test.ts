@@ -186,9 +186,10 @@ describe('card inspection', () => {
   });
 
   it('identifies replacement hazards, global styles and iframe sizing issues', () => {
-    const bad = '<html><style>body {height:100vh;position:fixed}</style><script>const v="$1"</script></html>';
-    expect(inspectMarkup(bad,true)).toHaveLength(5);
-    expect(inspectMarkup('<script type="text/plain">$1</script>',true)).toEqual([]);
+    const badIframe = '<html><style>body {height:100vh;position:fixed}</style><script>const v="$1"</script></html>';
+    expect(inspectMarkup(badIframe, true)).toHaveLength(4);
+    expect(inspectMarkup('<style>body { color: red; } div span { font-size: 12px; }</style>', true)).toHaveLength(1);
+    expect(inspectMarkup('<script type="text/plain">$1</script>', true)).toEqual([]);
   });
 
   it('reclaims a blocked worker after exactly one second and aborts immediately on teardown', async () => {

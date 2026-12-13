@@ -1,4 +1,5 @@
 import type { PromptPack } from '@/types';
+import { sha256Hex } from './fingerprint';
 
 const BUILTIN_PACK_TEMPLATES: readonly PromptPack[] = [
   {
@@ -564,6 +565,28 @@ export function getBuiltinPromptPackById(id: string): PromptPack | null {
   return found ? clonePack(found) : null;
 }
 
+/**
+ * SHA-256 hashes of Phase 1–4 unmodified factory built-in pack contents.
+ * Used so legacy configs whose built-in packs were merely toggled on/off or reordered
+ * (which historically bumped `updatedAt > 1` without editing prompt text) still upgrade
+ * or retire cleanly while genuinely user-customized packs remain 100% untouched.
+ */
+const LEGACY_FACTORY_PACK_CONTENT_HASHES: Readonly<Record<string, readonly string[]>> = {
+  builtin_card_architect: ['355ea7d5a5a3e04a47dee540f4175e0d4e4d491036202af31ffa76282efa9304'],
+  builtin_worldbook_spec: ['39898fec1a6c196f8e94a75e6de490eca20fd5b69ade989dbaedb11cacf551ab'],
+  builtin_mvu_widget_spec: ['41a0544f6f0a344d571671520548e8ff6e4c359dd19964c8faf0380afb0ead3b'],
+  builtin_output_format_guard: ['75e49c4694823dc8c83bf86a5248468af9835ebfecac304e976abca23d50cdfc'],
+  builtin_mvu_zod_workflow: ['b98a03de835953406990286ff4a5f20095ba42bd50972090144c8bdcfcb93e3d'],
+  builtin_status_bar_studio: ['557b2e74b321564f46ee2e1545f36b84d085a6d0393ac8fb947f113aca70b335'],
+};
+
+function isUnmodifiedFactoryBuiltinPack(pack: PromptPack): boolean {
+  if (pack.updatedAt === 1) return true;
+  const legacyHashes = LEGACY_FACTORY_PACK_CONTENT_HASHES[pack.id];
+  if (!legacyHashes || typeof pack.content !== 'string') return false;
+  return legacyHashes.includes(sha256Hex(pack.content));
+}
+
 export function isBuiltinPackId(id: string): boolean {
   return BUILTIN_PACK_TEMPLATES.some((pack) => pack.id === id);
 }
@@ -621,11 +644,11 @@ export function reconcileBuiltinPackSeeding(
     const pack = clonePack(rawPack);
     if (retiredSet.has(pack.id)) {
       seededSet.add(pack.id);
-      if (pack.updatedAt === 1) {
+      if (isUnmodifiedFactoryBuiltinPack(pack)) {
         retiredIds.push(pack.id);
         continue;
       }
-      // User customized this retired pack (`updatedAt > 1`): preserve 100% untouched!
+      // User customized this retired pack: preserve 100% untouched!
       nextPacks.push(pack);
       continue;
     }
@@ -633,7 +656,7 @@ export function reconcileBuiltinPackSeeding(
     const official = templateMap.get(pack.id);
     if (official) {
       seededSet.add(pack.id);
-      if (pack.updatedAt === 1) {
+      if (isUnmodifiedFactoryBuiltinPack(pack)) {
         const needsUpgrade =
           pack.content !== official.content ||
           pack.name !== official.name ||
@@ -651,7 +674,7 @@ export function reconcileBuiltinPackSeeding(
         }
         continue;
       }
-      // User customized this built-in pack (`updatedAt > 1`): preserve 100% untouched!
+      // User customized this built-in pack (`updatedAt > 1` with edited content): preserve 100% untouched!
       nextPacks.push(pack);
       continue;
     }

@@ -61,7 +61,7 @@ function patchCommands(block: string): { changed: boolean; invalid: boolean } {
     try {
       const list: unknown = JSON.parse(match[1]);
       if (!Array.isArray(list) || !list.every(op => op && typeof op === 'object' &&
-          (op.op === 'move' ? typeof op.from === 'string' && typeof op.to === 'string' :
+          (op.op === 'move' ? typeof op.from === 'string' && (typeof op.to === 'string' || typeof op.path === 'string') :
             ['replace', 'delta', 'insert', 'remove'].includes(op.op) && typeof op.path === 'string' &&
             (op.op === 'remove' || 'value' in op)))) invalid = true;
       else if (list.length) changed = true;

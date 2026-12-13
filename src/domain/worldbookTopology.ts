@@ -7,16 +7,21 @@ import { generateSafeId } from './fingerprint';
 import { expandScanNames, formatWorldInfoSlotBadge, matchesWorldKey, runWorldInfoDryRun, type RunWorldInfoDryRunParams,
   type ScanNames } from './worldInfoDryRun';
 
+// Matches SillyTavern prompt injection order: ↑Char -> ↓Char -> ↑EM -> ↓EM -> ↑AN -> ↓AN -> @D(high->low) -> Outlet.
+// Within positions 0..6, SillyTavern sorts descending then unshifts, so prompt order is ascending by `order`.
+// Within position 7 (Outlet), SillyTavern pushes descending by `order`.
+const PROMPT_SLOT_SEQUENCE = [0, 1, 5, 6, 2, 3, 4, 7] as const;
+
 export function bookLanes(asset: BoundAssetState) {
   const all = getSortedWorldbookEntries(asset);
   const lanes = [];
-  for (let position = 0; position < 8; position++) {
+  for (const position of PROMPT_SLOT_SEQUENCE) {
     const entries = all.filter(e => e.position === position);
     const depths = position === 4 && entries.length
       ? [...new Set(entries.map(e => e.depth ?? 4))].sort((a,b) => b - a) : [undefined];
     for (const depth of depths) {
       const items = entries.filter(e => depth === undefined || (e.depth ?? 4) === depth)
-        .sort((a, b) => b.order - a.order || a.uid - b.uid);
+        .sort((a, b) => (position === 7 ? b.order - a.order : a.order - b.order) || a.uid - b.uid);
       lanes.push({ position, depth, items, label: depth === undefined && position === 4
         ? '@D 深度' : formatWorldInfoSlotBadge(position, depth) });
     }
@@ -41,7 +46,7 @@ export function orderProposals(asset: BoundAssetState): StagingDiffItem[] {
   const items: StagingDiffItem[] = [];
   for (const lane of bookLanes(asset)) {
     lane.items.forEach((entry, i) => {
-      const order = (lane.items.length - i) * 10;
+      const order = lane.position === 7 ? (lane.items.length - i) * 10 : (i + 1) * 10;
       if (order === entry.order) return;
       items.push({ id: generateSafeId('order'), targetAvatar: asset.avatar,
         op: { kind: 'worldbook_update', worldbookName: asset.primaryWorldbookName, uid: entry.uid,

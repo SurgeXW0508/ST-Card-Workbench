@@ -5,6 +5,7 @@ import { resolveCardMvuState } from './mvuScaffold';
 import type { ZodFieldNode } from './mvuZodParser';
 import { parseTemplateHeader } from './templateDirectives';
 import { traceBook } from './worldbookTopology';
+import { parseWorldbookSlashRegex } from './worldbookDefaults';
 import type { Probe } from './regexProbe';
 
 export interface CardIssue {
@@ -21,6 +22,9 @@ function schemaIssues(root: ZodFieldNode) {
     if (node.kind === 'boolean' && node.coerce) issues.push(path + ' 使用 z.coerce.boolean()，字符串 "false" 会变为真。');
     if (node.kind === 'raw_expr') {
       if (/\bz\.coerce\.boolean\s*\(/.test(node.rawExpr ?? '')) issues.push(path + ' 含布尔强制转换。');
+      if (/\.(?:passthrough|strict)\s*\(/.test(node.rawExpr ?? '')) {
+        issues.push(path + ' 使用了 Zod 4 已移除的 .passthrough() / .strict()，请改用 z.looseObject / z.strictObject。');
+      }
       return;
     }
     for (const child of node.children ?? []) {
@@ -40,32 +44,233 @@ function schemaIssues(root: ZodFieldNode) {
   return issues;
 }
 
-// Sample only simple numeric comparisons. Never evaluate user-provided code.
-export function sampleStageRanges(code: string): string[] {
-  const ranges = new Map<string, Array<Array<{ op: string; bound: number }>>>();
-  const normalized = code.replace(/getvar\(\s*['"]([\w.\u3400-\u9fff]+)['"]\s*\)/g, '$1');
-  for (const [, condition] of normalized.matchAll(/\bif\s*\(([^()]*)\)/g)) {
-    const parts = condition.split('&&').map(term =>
-      /^\s*([\w$.\u3400-\u9fff]+)\s*(<=|>=|<|>|===?)\s*(-?\d+(?:\.\d+)?)\s*$/.exec(term));
-    const key = parts[0]?.[1];
-    if (!key || parts.some(p => p?.[1] !== key)) continue;
-    const list = ranges.get(key) ?? [];
-    list.push(parts.map(p => ({ op: p![2], bound: Number(p![3]) })));
-    ranges.set(key, list);
+interface RangeTerm {
+  op: '<' | '<=' | '>' | '>=' | '==' | '===';
+  bound: number;
+}
+
+function evalRangeTerms(terms: readonly RangeTerm[], x: number): boolean {
+  return terms.every(({ op, bound: b }) =>
+    op === '<' ? x < b : op === '<=' ? x <= b : op === '>' ? x > b : op === '>=' ? x >= b : x === b);
+}
+
+function branchDirection(terms: readonly RangeTerm[]): 'upper' | 'lower' | 'other' {
+  if (terms.length !== 1) return 'other';
+  const op = terms[0].op;
+  if (op === '<' || op === '<=') return 'upper';
+  if (op === '>' || op === '>=') return 'lower';
+  return 'other';
+}
+
+function skipBalanced(src: string, start: number, openCh: string, closeCh: string): number {
+  let depth = 0;
+  let quote: string | null = null;
+  let escaped = false;
+  for (let i = start; i < src.length; i++) {
+    const ch = src[i];
+    if (quote) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') { quote = ch; continue; }
+    if (ch === '/' && src[i + 1] === '/') {
+      const nl = src.indexOf('\n', i + 2);
+      i = nl < 0 ? src.length : nl;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      i = end < 0 ? src.length : end + 1;
+      continue;
+    }
+    if (ch === openCh) depth++;
+    else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
   }
+  return -1;
+}
+
+function extractIfChains(code: string): Array<{ conditions: string[]; hasElse: boolean }> {
+  const chains: Array<{ conditions: string[]; hasElse: boolean }> = [];
+  const skipWs = (pos: number): number => {
+    let i = pos;
+    while (i < code.length) {
+      if (/\s/.test(code[i])) { i++; continue; }
+      if (code[i] === '/' && code[i + 1] === '/') {
+        const nl = code.indexOf('\n', i + 2);
+        i = nl < 0 ? code.length : nl + 1;
+        continue;
+      }
+      if (code[i] === '/' && code[i + 1] === '*') {
+        const end = code.indexOf('*/', i + 2);
+        i = end < 0 ? code.length : end + 2;
+        continue;
+      }
+      break;
+    }
+    return i;
+  };
+  const matchKw = (pos: number, kw: string): boolean => {
+    if (!code.startsWith(kw, pos)) return false;
+    const prev = pos > 0 ? code[pos - 1] : ' ';
+    const next = code[pos + kw.length] ?? ' ';
+    return !/[\w$]/.test(prev) && !/[\w$]/.test(next);
+  };
+  const skipBody = (pos: number): number => {
+    const start = skipWs(pos);
+    if (start >= code.length) return start;
+    if (code[start] === '{') {
+      const end = skipBalanced(code, start, '{', '}');
+      return end < 0 ? code.length : end + 1;
+    }
+    const semi = code.indexOf(';', start);
+    const nl = code.indexOf('\n', start);
+    const cut = semi >= 0 && (nl < 0 || semi < nl) ? semi + 1 : nl >= 0 ? nl + 1 : code.length;
+    return cut;
+  };
+
+  let i = 0;
+  let quote: string | null = null;
+  let escaped = false;
+  while (i < code.length) {
+    const ch = code[i];
+    if (quote) {
+      if (escaped) { escaped = false; i++; continue; }
+      if (ch === '\\') { escaped = true; i++; continue; }
+      if (ch === quote) quote = null;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') { quote = ch; i++; continue; }
+    if (ch === '/' && code[i + 1] === '/') {
+      const nl = code.indexOf('\n', i + 2);
+      i = nl < 0 ? code.length : nl + 1;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2);
+      i = end < 0 ? code.length : end + 2;
+      continue;
+    }
+    if (matchKw(i, 'if')) {
+      const lp = skipWs(i + 2);
+      if (code[lp] === '(') {
+        const rp = skipBalanced(code, lp, '(', ')');
+        if (rp > lp) {
+          const conditions = [code.slice(lp + 1, rp)];
+          let hasElse = false;
+          let cursor = skipBody(rp + 1);
+          while (cursor < code.length) {
+            const after = skipWs(cursor);
+            if (!matchKw(after, 'else')) break;
+            const afterElse = skipWs(after + 4);
+            if (matchKw(afterElse, 'if')) {
+              const elp = skipWs(afterElse + 2);
+              if (code[elp] !== '(') break;
+              const erp = skipBalanced(code, elp, '(', ')');
+              if (erp <= elp) break;
+              conditions.push(code.slice(elp + 1, erp));
+              cursor = skipBody(erp + 1);
+            } else {
+              hasElse = true;
+              cursor = skipBody(afterElse);
+              break;
+            }
+          }
+          chains.push({ conditions, hasElse });
+          i = cursor;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+  return chains;
+}
+
+function parseNumericBranchCondition(rawCond: string): { key: string; terms: RangeTerm[] } | null {
+  const normalized = rawCond
+    .replace(/Number\(\s*getvar\(\s*['"]([^'"]+)['"]\s*\)\s*(?:\?\?|\|\|)\s*-?\d+(?:\.\d+)?\s*\)/g, '$1')
+    .replace(/Number\(\s*getvar\(\s*['"]([^'"]+)['"]\s*\)\s*\)/g, '$1')
+    .replace(/getvar\(\s*['"]([^'"]+)['"]\s*\)/g, '$1')
+    .replace(/\(\s*([\w$.\-\u3400-\u9fff]+)\s*(?:\?\?|\|\|)\s*-?\d+(?:\.\d+)?\s*\)/g, '$1');
+  if (normalized.includes('||')) return null;
+
+  const flip: Record<string, RangeTerm['op']> = { '<': '>', '<=': '>=', '>': '<', '>=': '<=', '==': '==', '===': '===' };
+  const terms: RangeTerm[] = [];
+  let key: string | null = null;
+  for (const part of normalized.split('&&')) {
+    const clean = part.trim().replace(/^\((.+)\)$/, '$1').trim();
+    const fwd = /^([\w$.\-\u3400-\u9fff]+)\s*(<=|>=|<|>|===?)\s*(-?\d+(?:\.\d+)?)$/.exec(clean);
+    const rev = !fwd ? /^(-?\d+(?:\.\d+)?)\s*(<=|>=|<|>|===?)\s*([\w$.\-\u3400-\u9fff]+)$/.exec(clean) : null;
+    if (!fwd && !rev) return null;
+    const termKey = fwd ? fwd[1] : rev![3];
+    const op = (fwd ? fwd[2] : flip[rev![2]]) as RangeTerm['op'];
+    const bound = Number(fwd ? fwd[3] : rev![1]);
+    if (!key) key = termKey;
+    else if (key !== termKey) return null;
+    terms.push({ op, bound });
+  }
+  return key && terms.length ? { key, terms } : null;
+}
+
+// Sample only simple numeric comparisons per if/else-if chain. Never evaluate user-provided code.
+export function sampleStageRanges(code: string): string[] {
   const warnings: string[] = [];
-  for (const [key, branches] of ranges) {
-    if (branches.length < 2) continue;
-    const bounds = [...new Set(branches.flat().map(c => c.bound))].sort((a,b) => a - b);
-    const samples = [...bounds, ...bounds.slice(1).map((v,i) => (bounds[i] + v) / 2)];
+  for (const chain of extractIfChains(code)) {
+    if (chain.conditions.length < 2) continue;
+    const parsed = chain.conditions.map(parseNumericBranchCondition);
+    const key = parsed[0]?.key;
+    if (!key || parsed.some(p => !p || p.key !== key)) continue;
+    const branches = parsed.map(p => p!.terms);
+    const bounds = [...new Set(branches.flat().map(c => c.bound))].sort((a, b) => a - b);
+    const innerSamples = [...bounds, ...bounds.slice(1).map((v, i) => (bounds[i] + v) / 2)];
+    const fullSamples = [bounds[0] - 1, ...innerSamples, bounds[bounds.length - 1] + 1];
+
+    const exclusiveMatches = branches.map((terms, idx) =>
+      fullSamples.filter(x =>
+        evalRangeTerms(terms, x) && branches.slice(0, idx).every(prev => !evalRangeTerms(prev, x)),
+      ),
+    );
+
     const seen = new Set<string>();
-    for (const x of samples) {
-      const count = branches.filter(terms => terms.every(({ op, bound: b }) =>
-        op === '<' ? x < b : op === '<=' ? x <= b : op === '>' ? x > b : op === '>=' ? x >= b : x === b)).length;
-      const issue = count > 1 ? '区间重叠' : !count && !/\belse\s*\{/.test(code) ? '区间空缺' : '';
-      if (issue && !seen.has(issue)) {
-        warnings.push(key + ' = ' + x + ' 时可能出现' + issue + '，请核对阶段条件。');
-        seen.add(issue);
+    for (let idx = 1; idx < branches.length; idx++) {
+      if (exclusiveMatches[idx].length === 0 && !seen.has('区间重叠')) {
+        const sampleX = branches[idx][0].bound;
+        warnings.push(key + ' = ' + sampleX + ' 时可能出现区间重叠（后续分支被前序条件完全覆盖），请核对阶段条件。');
+        seen.add('区间重叠');
+      }
+    }
+
+    for (const x of innerSamples) {
+      const matched = branches
+        .map((terms, idx) => ({ idx, terms }))
+        .filter(({ terms }) => evalRangeTerms(terms, x));
+
+      if (matched.length > 1 && !seen.has('区间重叠')) {
+        let accidentalOverlap = false;
+        for (let a = 0; a < matched.length && !accidentalOverlap; a++) {
+          for (let b = a + 1; b < matched.length; b++) {
+            const dirA = branchDirection(matched[a].terms);
+            const dirB = branchDirection(matched[b].terms);
+            const isShortCircuitLadder = dirA !== 'other' && dirA === dirB && exclusiveMatches[matched[b].idx].length > 0;
+            if (!isShortCircuitLadder) {
+              accidentalOverlap = true;
+              break;
+            }
+          }
+        }
+        if (accidentalOverlap) {
+          warnings.push(key + ' = ' + x + ' 时可能出现区间重叠，请核对阶段条件。');
+          seen.add('区间重叠');
+        }
+      } else if (matched.length === 0 && !chain.hasElse && !seen.has('区间空缺')) {
+        warnings.push(key + ' = ' + x + ' 时可能出现区间空缺，请核对阶段条件。');
+        seen.add('区间空缺');
       }
     }
   }
@@ -74,19 +279,24 @@ export function sampleStageRanges(code: string): string[] {
 
 export function inspectMarkup(text: string, replacement: boolean): string[] {
   const warnings = new Set<string>();
+  const isIsolatedIframeDoc = /~{3}html|\x60{3}html|<iframe\b|<html\b|<!doctype\s+html/i.test(text);
   if (replacement) {
     for (const [, script, body] of text.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
       if (/type\s*=\s*["']?text\/plain/i.test(script)) continue;
       if (/\$(?:\d+|<[^>]+>)/.test(body)) warnings.add('脚本中的 $数字 或命名捕获会先被酒馆替换，未匹配值可能消失。');
-      if (/["'\x60][^\n"'\x60]*\$(?:\d+|<[^>]+>)/.test(body)) warnings.add('捕获值直接拼进 JS 字符串，可能破坏语法。建议用 text/plain 数据岛。');
+      if (/["'][^\n"']*\$(?:\d+|<[^>]+>)|`[^`]*\$(?:\d+|<[^>]+>)/.test(body)) {
+        warnings.add('捕获值直接拼进 JS 字符串，可能破坏语法。建议用 text/plain 数据岛。');
+      }
     }
   }
-  for (const [, css] of text.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
-    if (/(?:^|[{},])\s*(?:\*|html|body|p|div|button|input|span|a|h[1-6]|textarea|img|table|ul|li|pre|code)(?=\s*[{,:])/im.test(css)) {
-      warnings.add('存在裸标签或全局样式选择器，可能影响其他楼层。');
+  if (!isIsolatedIframeDoc) {
+    for (const [, css] of text.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
+      if (/(?:^|[{},])\s*(?:\*|html|body|p|div|button|input|span|a|h[1-6]|textarea|img|table|ul|li|pre|code)(?=\s*[{,:>+~]|\s+[a-z.#\[*])/im.test(css)) {
+        warnings.add('存在裸标签或全局样式选择器，可能影响其他楼层。');
+      }
     }
   }
-  if (/~{3}html|\x60{3}html|<iframe\b|<html\b/i.test(text)) {
+  if (isIsolatedIframeDoc) {
     if (/\d(?:\.\d+)?vh\b/i.test(text)) warnings.add('楼层 iframe 使用 vh，可能导致高度反馈循环。');
     if (/(?:html|body|:root|#(?:app|root)|\.container)\s*\{[^}]*position\s*:\s*(absolute|fixed)|<body[^>]*position\s*:\s*(absolute|fixed)/i.test(text)) {
       warnings.add('iframe 根容器使用绝对或固定定位，可能无法撑开楼层。');
@@ -112,14 +322,19 @@ export function inspectCard(asset: BoundAssetState, user = 'User') {
       if (keys.some(k => /(?:档案|设定)$/.test(k))) warn('主词带目录后缀「档案 / 设定」，正文可能无法直接命中。');
       if (e.matchWholeWords && keys.some(k => /[\u3400-\u9fff]/.test(k))) warn('中文整词匹配遇相邻英文字母、数字或下划线可能失效。');
     }
-    for (const key of [...keys, ...(e.keysecondary ?? [])]) {
-      if (/^\/.+\/[a-z]*$/i.test(key)) jobs.push({ label, pattern: key });
+    for (const rawKey of [...keys, ...(e.keysecondary ?? [])]) {
+      const trimmed = rawKey.trim();
+      const slashMatch = /^\/([\s\S]+?)\/([gimsuy]*)$/.exec(trimmed);
+      if (slashMatch && !/(^|[^\\])\//.test(slashMatch[1])) {
+        if (parseWorldbookSlashRegex(trimmed)) jobs.push({ label, pattern: trimmed });
+        else warn('正则关键词无法编译，将被酒馆退化为纯文本匹配：' + trimmed);
+      }
     }
     const header = parseTemplateHeader(e.content ?? '');
     const template = (problem: string) => add('模板', label, problem, e.uid);
     header.warnings.forEach(template);
     const code = [...header.body.matchAll(/<%([\s\S]*?)%>/g)].map(m => m[1]).join('\n');
-    if (/\b(?:const|let|await)\b/.test(code) && !/^@@private(?:\s|$)/.test(e.content)) template('使用局部声明或 await 时，首行应为 @@private。');
+    if (/\b(?:const|let|await)\b/.test(code) && !header.directives.has('private')) template('使用局部声明或 await 时，头部应包含 @@private。');
     if (header.directives.has('if')) {
       const condition = header.directives.get('if')!;
       if (!condition || (/^[\w$\u3400-\u9fff]+(?:\s*(?:[<>!=]|$))/.test(condition) && !/^(?:true|false|\d+)\b/.test(condition))) {

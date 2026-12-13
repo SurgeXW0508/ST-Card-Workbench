@@ -87,9 +87,10 @@ function normalizeRawReply(response: ChatCompletionExtractedData, ctx: SillyTave
   const blocks = Array.isArray(parts) ? parts : Array.isArray(response?.content) ? response.content : [];
   const thoughts = blocks.filter(p => p?.thought || p?.type === 'thinking')
     .map(p => p.thinking ?? p.text).filter(Boolean).join('\n\n');
+  const directMsgContent = typeof message?.content === 'string' ? message.content : '';
   const content = typeof response?.content === 'string' ? response.content :
     ctx.extractMessageFromData?.(response, CHAT_COMPLETION_API_TYPE) ||
-    message?.content || response?.choices?.[0]?.text || response?.text ||
+    directMsgContent || response?.choices?.[0]?.text || response?.text ||
     blocks.filter(p => !p?.thought && p?.type !== 'thinking').map(p => p?.text).filter(Boolean).join('\n\n');
   const mistral = Array.isArray(message?.content) ? message.content[0]?.thinking : undefined;
   const reasoning = response?.reasoning ?? message?.reasoning_content ?? message?.reasoning ??
@@ -214,10 +215,13 @@ export class ChatCompletionChannel {
 
     const messages = orderedPrompts.map(({ role, content }) => ({ role, content }));
 
-    // Build quiet-semantic base payload using empty preset override + active model + ordered messages.
+    const overrideMaxTokens = parsePositiveInt(maxTokensOverride);
+    const overridePreset = overrideMaxTokens !== null ? { openai_max_tokens: overrideMaxTokens } : {};
+
+    // Build quiet-semantic base payload using cloned preset override + active model + ordered messages.
     const basePayload = await service.presetToGeneratePayload(
       {},
-      {},
+      overridePreset,
       {
         model,
         messages,
@@ -228,12 +232,20 @@ export class ChatCompletionChannel {
       return { content: '', reasoning: '', aborted: true };
     }
 
-    const overrideMaxTokens = parsePositiveInt(maxTokensOverride);
+    const useCompletionTokensField =
+      'max_completion_tokens' in basePayload && !('max_tokens' in basePayload);
+    const maxTokensPatch =
+      overrideMaxTokens === null
+        ? {}
+        : useCompletionTokensField
+          ? { max_completion_tokens: overrideMaxTokens }
+          : { max_tokens: overrideMaxTokens };
+
     const payload = {
       ...basePayload,
       stream: shouldStream,
       include_reasoning: true,
-      ...(overrideMaxTokens !== null ? { max_tokens: overrideMaxTokens } : {}),
+      ...maxTokensPatch,
     };
 
     let response: ChatCompletionExtractedData | ChatCompletionStreamFactory;

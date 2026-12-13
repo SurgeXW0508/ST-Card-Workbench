@@ -6,7 +6,7 @@
 
 ## 1. Milestone Status
 
-**Feature branch checkpoint (2026-12-13)** — Phase 4 is the last merged baseline. Phase 5A and 5B passed typecheck, 22 Vitest suites (161 tests), two byte-identical builds, the bundle gate and privacy checks. Live host verification remains outstanding. See [ACTIVE_PHASE_SPEC.md](ACTIVE_PHASE_SPEC.md).
+**Feature branch checkpoint (2026-12-13)** — Phase 4 is the last merged baseline. Phase 5A, 5B, and pre-merge hardening passed typecheck, 23 Vitest suites (172 tests), two byte-identical builds, the bundle gate and privacy checks. Live host verification remains outstanding. See [ACTIVE_PHASE_SPEC.md](ACTIVE_PHASE_SPEC.md).
 
 | Phase | Scope Summary | Status | Notes |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@
 | **Phase 3** | Official remote-ESM `MVU_ZOD` scaffolding, lossless card script IO, arbitrary-depth Zod tree/code dual view, cross-asset path check, and staged-diff-overlay sandbox preview | **Completed** | Implemented & hardened on `feat/phase3-mvu-zod-and-sandbox` (`vue-tsc`, 17 Vitest suites / 112 tests, deterministic split `dist/` with lazy MVU/Sandbox chunks, bundle gate, privacy check passing) |
 | **Phase 4** | Lossless `[Workbench_Test]` live chat audition (retained by default + script hot-reload), collapsible edge pill / mobile capsule, visually layered pure-local World Info dry-run inspector, and live floor MVU variable diff & diagnostic feedback | **Completed** | Implemented & hardened on `feat/phase4-live-audition-and-diagnostics` (`vue-tsc`, 19 Vitest suites / 125 tests, deterministic split `dist/` with lazy `LiveAuditionPane.chunk.js`, bundle gate, privacy check passing) |
 | **Phase 5A** | Authoring budgets, seven prompt layers, manuals, blueprints, reference documents and direct proposals | **Locally verified** | Follow-up to d6d9bfc covers first bindings, depth metadata conflicts, continuation recovery, attachment ownership and empty pack upgrades. See [regression tests](../tests/phase5aFix.test.ts). |
-| **Phase 5B** | Template compatibility, modern MVU scaffolding, worldbook topology, dry runs and static checks | **Locally verified** | See [5B tests](../tests/phase5b.test.ts) and §3.2 of the active spec. Host acceptance pending. |
+| **Phase 5B** | Template compatibility, modern MVU scaffolding, worldbook topology, dry runs and static checks | **Locally verified** | Pre-merge hardening completed (`getCurrentMessageId` stub, iframe `[开局设置]` wrapper, `max_completion_tokens` override, pack upgrade hash check, regen/delete diff cleanup, `.docx` bounds, audit false-positive fixes, prompt-order topology). See [5B tests](../tests/phase5b.test.ts) & [hardening tests](../tests/phase5Hardening.test.ts). Host acceptance pending. |
 
 ---
 
@@ -75,11 +75,12 @@
 - **Phase 5 authoring**. Seven prompt layers, on-demand manuals, reusable blueprints, reference documents and scoped proposals share the existing review flow. Template diagnostics use the same directive parser in dry runs, preview and inspection. Sandbox message and input actions stay inside preview.
 - **MVU compatibility**. New cards receive disabled InitVar, a status list and two D0 update entries. Existing D1 cards retain their update logic. Opening overrides edit a draft. Opening setup and slot reordering generate reviewable Diff items.
 - **Worldbook and card inspection**. The lazy topology pane groups entries by slot and depth. The trigger matrix tests one greeting at a time or neutral controls. Estimates include all eligible group candidates and one recursive scan. Weights indicate relative chances. Dynamic EJS, timers, random draws and budget pruning remain host responsibilities. The lazy audit pane samples ranges and literal recursion paths. Regex probes run in an isolated Worker with a one-second limit per pattern, termination on cancellation and URL cleanup. These checks are advisory.
-- **Automated Verification Suite (22 Suites / 161 Tests, Synthetic Fixtures Only)**:
+- **Automated Verification Suite (23 Suites / 172 Tests, Synthetic Fixtures Only)**:
   - Phase 1 baseline: [tests/workbenchShell.test.ts](../tests/workbenchShell.test.ts), [tests/chatCompletionChannel.test.ts](../tests/chatCompletionChannel.test.ts), [tests/hostPresetSync.test.ts](../tests/hostPresetSync.test.ts), [tests/promptAssembler.test.ts](../tests/promptAssembler.test.ts), [tests/persistenceQueue.test.ts](../tests/persistenceQueue.test.ts), [tests/storage.test.ts](../tests/storage.test.ts), [tests/assetTransfer.test.ts](../tests/assetTransfer.test.ts), [tests/hostLauncher.test.ts](../tests/hostLauncher.test.ts), and [tests/workbenchStore.test.ts](../tests/workbenchStore.test.ts).
   - Phase 2 suites: [tests/hostAssetBridge.test.ts](../tests/hostAssetBridge.test.ts), [tests/assetWriteTransaction.test.ts](../tests/assetWriteTransaction.test.ts), [tests/protocolParser.test.ts](../tests/protocolParser.test.ts), [tests/snapshotsAndBackup.test.ts](../tests/snapshotsAndBackup.test.ts), and [tests/draftPreservation.test.ts](../tests/draftPreservation.test.ts).
   - Phase 3 suites: [tests/cardScriptsIo.test.ts](../tests/cardScriptsIo.test.ts), [tests/mvuZodAndAudit.test.ts](../tests/mvuZodAndAudit.test.ts), and [tests/sandboxPreview.test.ts](../tests/sandboxPreview.test.ts).
   - Phase 4 suites: [tests/liveAudition.test.ts](../tests/liveAudition.test.ts) and [tests/worldInfoDryRunAndFloors.test.ts](../tests/worldInfoDryRunAndFloors.test.ts).
+  - Phase 5 suites: [tests/phase5aAuthoring.test.ts](../tests/phase5aAuthoring.test.ts), [tests/phase5aFix.test.ts](../tests/phase5aFix.test.ts), [tests/phase5b.test.ts](../tests/phase5b.test.ts), and [tests/phase5Hardening.test.ts](../tests/phase5Hardening.test.ts).
 
 ---
 

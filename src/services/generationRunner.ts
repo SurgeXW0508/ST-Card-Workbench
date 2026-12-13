@@ -557,6 +557,20 @@ export class GenerationRunner {
       ? deepClone(target.thread.stagingDiff)
       : undefined;
 
+    // On full regeneration (not continuation), drop unapplied non-pendingBinding proposals from
+    // the replaced chain so discarded proposals never mix with newly regenerated ops under the
+    // reused message ID. Abort/error still restores `originalStagingDiff` completely.
+    if (!append && Array.isArray(target.thread.stagingDiff)) {
+      const replacedIds = new Set(originalChain.map((m) => m.id));
+      target.thread.stagingDiff = target.thread.stagingDiff.filter(
+        (item) =>
+          !item.sourceMessageId ||
+          !replacedIds.has(item.sourceMessageId) ||
+          item.status === 'applied' ||
+          (item.op.kind === 'worldbook_add' && Boolean(item.op.pendingBinding)),
+      );
+    }
+
     // Anchor object for hop 0 (reuse `assistantMessage` when single-message regen so external refs stay synced)
     const firstAssistant: WorkbenchMessage =
       originalChain.length === 1 && target.thread.messages[startIndex] === assistantMessage

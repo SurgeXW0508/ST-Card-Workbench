@@ -15,6 +15,7 @@ import type {
   WorkbenchMessage,
 } from '@/types';
 import { validateAuthoringBlueprint } from './authoringBlueprints';
+import { getBuiltinManualById } from './builtinManuals';
 import { validatePromptPack } from './packTransfer';
 import {
   backfillPendingDiffTargetAvatar,
@@ -369,14 +370,14 @@ export function mergeWorkbenchData(
     ).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
   }
 
-  // Phase 5A: Union merge manualOverrides (incoming wins on key collision)
+  // Phase 5A: Union merge manualOverrides (incoming wins on key collision, whitelisted to known manual IDs)
   if (existingConfig?.manualOverrides || incoming.config.manualOverrides) {
     const mergedOverrides: Record<string, string> = {};
     for (const [k, v] of Object.entries(existingConfig?.manualOverrides ?? {})) {
-      if (typeof v === 'string' && v.trim()) mergedOverrides[k] = v;
+      if (getBuiltinManualById(k) && typeof v === 'string' && v.trim()) mergedOverrides[k] = v;
     }
     for (const [k, v] of Object.entries(incoming.config.manualOverrides ?? {})) {
-      if (typeof v === 'string' && v.trim()) mergedOverrides[k] = v;
+      if (getBuiltinManualById(k) && typeof v === 'string' && v.trim()) mergedOverrides[k] = v;
     }
     if (Object.keys(mergedOverrides).length > 0) {
       mergedConfig.manualOverrides = mergedOverrides;

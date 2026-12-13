@@ -210,7 +210,17 @@ export function composeVirtualPreviewAsset(
           overlayWarnings.push(`待审提案「${item.summary}」已跳过预览叠加：${conflict.reason}`);
           continue;
         }
-        const applied = applyOpsToFresh(baseAsset.avatar, [item], workingCard, workingWb);
+        const canAutoCreateVirtualWb =
+          !workingWb &&
+          baseAsset.primaryWorldbookStatus === 'none' &&
+          !baseAsset.primaryWorldbookName &&
+          item.op.kind === 'worldbook_add';
+        const applied = applyOpsToFresh(
+          baseAsset.avatar,
+          [item],
+          workingCard,
+          canAutoCreateVirtualWb ? { entries: {} } : workingWb,
+        );
         if (applied.ok) {
           workingCard = applied.nextCard;
           workingWb = applied.nextWorldbook;

@@ -22,6 +22,7 @@ import {
   normalizeStagingDiff,
 } from '@/services/storage/threadRepository';
 import { validateAuthoringBlueprint } from './authoringBlueprints';
+import { getBuiltinManualById } from './builtinManuals';
 import { generateSafeId } from './fingerprint';
 
 const VALID_ROLES = new Set<PromptRole>(['system', 'user', 'assistant']);
@@ -579,7 +580,7 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
   if (isRecord(rawConfig.manualOverrides)) {
     const cleaned: Record<string, string> = {};
     for (const [k, v] of Object.entries(rawConfig.manualOverrides)) {
-      if (typeof v === 'string' && v.trim()) {
+      if (getBuiltinManualById(k) && typeof v === 'string' && v.trim()) {
         cleaned[k] = v;
       }
     }

@@ -16,9 +16,23 @@ export function appendOpeningOverride(text: string, path: string, rawValue: stri
 const marker = '[开局设置]';
 const panel = [
   '```html',
+  '<!DOCTYPE html>',
+  '<html lang="zh-CN">',
+  '<head>',
+  '<meta charset="utf-8">',
+  '<style>',
+  '*{box-sizing:border-box}body{margin:0;padding:12px;background:transparent;color:#eef2f9;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}',
+  '#cw-opening{display:flex;flex-direction:column;gap:10px;width:100%;max-width:520px;padding:14px;border:1px solid rgba(109,139,255,.35);border-radius:10px;background:rgba(20,25,37,.88)}',
+  '#cw-opening label{display:flex;flex-direction:column;gap:4px;font-size:13px}',
+  '#cw-opening input,#cw-opening select,#cw-opening button{padding:8px 10px;border-radius:6px;border:1px solid rgba(255,255,255,.18);background:rgba(12,16,24,.9);color:inherit;font:inherit}',
+  '#cw-opening button{cursor:pointer;background:#4f6df5;border-color:transparent;font-weight:600}',
+  '#cw-opening button:disabled{opacity:.6;cursor:not-allowed}',
+  '</style>',
+  '</head>',
+  '<body>',
   '<form id="cw-opening"><label>姓名 <input name="hero" required></label>',
   '<label>旁白人称 <select name="voice"><option>我</option><option>你</option></select></label>',
-  '<button>开始故事</button><output></output></form>',
+  '<button type="submit">开始故事</button><output></output></form>',
   '<script>',
   'const form = document.getElementById("cw-opening");',
   'form.onsubmit = async event => {',
@@ -39,7 +53,10 @@ const panel = [
   '    form.querySelector("output").textContent = sent ? "已提交，请手动触发生成" : "提交失败，请检查酒馆助手";',
   '  }',
   '};',
-  '</script>', '```',
+  '</script>',
+  '</body>',
+  '</html>',
+  '```',
 ].join('\n');
 
 export function openingSetupProposals(asset: BoundAssetState, staged: StagingDiffItem[]) {

@@ -10,7 +10,7 @@ import { parseTemplateHeader } from './templateDirectives';
 import { getCardTextField, getSortedWorldbookEntries } from './cardCatalogBuilder';
 import { estimateTokens } from './promptAssembler';
 import {
-  parseHostRegexString,
+  parseWorldbookSlashRegex,
   WORLDBOOK_LOGIC,
   WORLDBOOK_POSITION,
 } from './worldbookDefaults';
@@ -307,10 +307,8 @@ export function expandScanNames(text: string, names: ScanNames): string {
 export function matchesWorldKey(haystack: string, raw: string, entry: RawWorldbookEntry, names: ScanNames): boolean {
   const keyword = expandScanNames(raw.trim(), names);
   if (!keyword) return false;
-  if (keyword.startsWith('/') && keyword.lastIndexOf('/') > 0) {
-    const pattern = parseHostRegexString(keyword);
-    if (pattern) return pattern.test(haystack);
-  }
+  const pattern = parseWorldbookSlashRegex(keyword);
+  if (pattern) return pattern.test(haystack);
   const sensitive = entry.caseSensitive ?? names.sensitive;
   const text = sensitive ? haystack : haystack.toLowerCase();
   const needle = sensitive ? keyword : keyword.toLowerCase();
@@ -393,10 +391,13 @@ function runLocalPrimarySimulation(entries: RawWorldbookEntry[], chat: string[],
         pools.set(g, pool);
       }
     }
-    for (const [g, pool] of pools) {
+    for (const [g, rawPool] of pools) {
+      const pool = rawPool.filter(e => hits.has(e.uid));
+      if (!pool.length) continue;
       const priority = pool.filter(e => e.groupOverride).sort((a, b) => b.order - a.order)[0];
       const weight = (e: RawWorldbookEntry) => Math.max(0, e.groupWeight ?? 100);
       const total = pool.reduce((sum, e) => sum + weight(e), 0);
+      let anySurvived = false;
       for (const e of pool) {
         const pct = claimed.has(g) ? 0 : pool.length === 1 ? 100 : priority ? (priority === e ? 100 : 0)
           : total ? 100 * weight(e) / total : 100 / pool.length;
@@ -404,9 +405,13 @@ function runLocalPrimarySimulation(entries: RawWorldbookEntry[], chat: string[],
         if (!pct) {
           hits.delete(e.uid);
           reasons.set(e.uid, '互斥组 ' + g + (claimed.has(g) ? ' 已在主扫激活' : ' 被高优先级或权重排除'));
+        } else {
+          anySurvived = true;
         }
       }
-      claimed.add(g);
+      if (anySurvived) {
+        claimed.add(g);
+      }
     }
   }
   pass();

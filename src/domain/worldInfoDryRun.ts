@@ -391,26 +391,44 @@ function runLocalPrimarySimulation(entries: RawWorldbookEntry[], chat: string[],
         pools.set(g, pool);
       }
     }
+    // Resolve deterministic exclusions before computing odds or claiming groups.
+    // A candidate rejected in any group must not reserve its other groups.
+    const reject = (e: RawWorldbookEntry, g: string) => {
+      hits.delete(e.uid);
+      chances.set(e.uid, [g + ' 0%']);
+      reasons.set(e.uid, '互斥组 ' + g + (claimed.has(g) ? ' 已在主扫激活' : ' 被高优先级或权重排除'));
+    };
+    for (const [g, pool] of pools) {
+      if (claimed.has(g)) for (const e of pool) reject(e, g);
+    }
+    const winners = new Map<string, RawWorldbookEntry>();
+    const overrides = entries.filter(e => e.groupOverride && hits.has(e.uid) && !chances.has(e.uid))
+      .sort((a, b) => b.order - a.order || a.uid - b.uid);
+    for (const e of overrides) {
+      const keys = groups(e);
+      const blocked = keys.find(g => winners.has(g));
+      if (blocked) reject(e, blocked);
+      else for (const g of keys) winners.set(g, e);
+    }
+    for (const [g, winner] of winners) {
+      for (const e of pools.get(g) ?? []) {
+        if (e !== winner && hits.has(e.uid)) reject(e, g);
+      }
+    }
+    const weight = (e: RawWorldbookEntry) => Math.max(0, e.groupWeight ?? 100);
+    for (const [g, pool] of pools) {
+      if (pool.some(e => hits.has(e.uid) && weight(e) > 0)) {
+        for (const e of pool) if (hits.has(e.uid) && !weight(e)) reject(e, g);
+      }
+    }
     for (const [g, rawPool] of pools) {
       const pool = rawPool.filter(e => hits.has(e.uid));
       if (!pool.length) continue;
-      const priority = pool.filter(e => e.groupOverride).sort((a, b) => b.order - a.order)[0];
-      const weight = (e: RawWorldbookEntry) => Math.max(0, e.groupWeight ?? 100);
+      claimed.add(g);
       const total = pool.reduce((sum, e) => sum + weight(e), 0);
-      let anySurvived = false;
       for (const e of pool) {
-        const pct = claimed.has(g) ? 0 : pool.length === 1 ? 100 : priority ? (priority === e ? 100 : 0)
-          : total ? 100 * weight(e) / total : 100 / pool.length;
+        const pct = total ? 100 * weight(e) / total : 100 / pool.length;
         chances.set(e.uid, [...(chances.get(e.uid) ?? []), g + ' ' + Number(pct.toFixed(2)) + '%']);
-        if (!pct) {
-          hits.delete(e.uid);
-          reasons.set(e.uid, '互斥组 ' + g + (claimed.has(g) ? ' 已在主扫激活' : ' 被高优先级或权重排除'));
-        } else {
-          anySurvived = true;
-        }
-      }
-      if (anySurvived) {
-        claimed.add(g);
       }
     }
   }

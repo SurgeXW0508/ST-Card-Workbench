@@ -2410,7 +2410,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const pack = config.promptPacks.find((p) => p.id === packId);
     if (!pack) return;
     pack.enabled = !pack.enabled;
-    // Preserve `updatedAt === 1` on unmodified built-in packs so toggling never blocks future template upgrades.
+    // Preference changes do not count as template edits.
     if (!(pack.builtin && pack.updatedAt === 1)) {
       pack.updatedAt = Date.now();
     }

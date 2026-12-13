@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { oldArchitect, oldWidget, oldWorldbook } from './legacyPackFixtures';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   BoundAssetState,
@@ -297,45 +298,9 @@ describe('Phase 5 pre-merge hardening regressions', () => {
   });
 
   it('upgrades toggled/reordered Phase 1-4 factory built-in packs, retires toggled builtin_mvu_widget_spec, and keeps updatedAt=1 on UI toggles', async () => {
-    const legacyWbContent = [
-      '在协助设计 SillyTavern 世界书（World Info / Lorebook）时，请遵循以下工程规范：',
-      '1. 单条目聚焦单一实体、势力、地点或规则，控制字数精炼，减少无用铺陈。',
-      '2. 明确区分常驻条目（Constant）与关键词触发条目（Selective），给出精准且不易误触发的触发词列表。',
-      '3. 输出拆分清单时，为每条标注：标题（comment）、策略（常驻/关键词）、触发词（keys）及正文草案。',
-    ].join('\n');
-    const legacyRetiredContent = [
-      '当用户讨论状态栏、好感度、日程、物品栏或论坛等微界面功能时：',
-      '1. 优先以单一 Schema 视角梳理变量字段名、数据类型、合法范围与默认值，保持路径命名扁平清晰。',
-      '2. 将“模型输出更新标签的规则”与“前端展示美化样式”解耦，确保模型仅输出极简数据标记。',
-    ].join('\n');
-
     const toggledLegacyPacks: PromptPack[] = [
-      {
-        id: 'builtin_worldbook_spec',
-        name: '世界书条目拆分规范',
-        category: '世界书',
-        enabled: true,
-        order: 20,
-        role: 'system',
-        placement: 'before_history',
-        content: legacyWbContent,
-        quickPrompts: [],
-        builtin: true,
-        updatedAt: 1_750_000_000_000, // bumped by Phase 1-4 togglePackEnabled
-      },
-      {
-        id: 'builtin_mvu_widget_spec',
-        name: '变量与状态栏设计指导',
-        category: '变量与前端',
-        enabled: true,
-        order: 30,
-        role: 'system',
-        placement: 'before_history',
-        content: legacyRetiredContent,
-        quickPrompts: [],
-        builtin: true,
-        updatedAt: 1_750_000_000_000,
-      },
+      { ...oldWorldbook, enabled: true, order: 77, updatedAt: 1_750_000_000_000 },
+      { ...oldWidget, enabled: true, updatedAt: 1_750_000_000_000 },
     ];
 
     const reconciled = reconcileBuiltinPackSeeding(toggledLegacyPacks, [
@@ -345,6 +310,7 @@ describe('Phase 5 pre-merge hardening regressions', () => {
     const upgradedWb = reconciled.packs.find((p) => p.id === 'builtin_worldbook_spec')!;
     expect(upgradedWb.placement).toBe('after_history');
     expect(upgradedWb.content).toBe(getBuiltinPromptPackById('builtin_worldbook_spec')!.content);
+    expect(upgradedWb.order).toBe(77);
     expect(upgradedWb.enabled).toBe(true);
     expect(upgradedWb.updatedAt).toBe(1);
     expect(reconciled.packs.some((p) => p.id === 'builtin_mvu_widget_spec')).toBe(false);
@@ -363,6 +329,70 @@ describe('Phase 5 pre-merge hardening regressions', () => {
       expect(wb.updatedAt).toBe(1);
     } finally {
       await store.dispose();
+    }
+  });
+
+  it('keeps custom settings and retired capsules even with legacy text or a stale timestamp', () => {
+    for (const base of [oldWorldbook, oldWidget]) {
+      for (const change of [
+        { role: 'assistant' as const }, { name: 'Alice' }, { category: 'demo' }, { description: 'demo' },
+        { placement: 'post_user' as const }, { quickPrompts: [] },
+        { quickPrompts: base.quickPrompts.map(q => ({ ...q, prompt: 'demo' })) },
+      ]) {
+        for (const updatedAt of [1, 12345]) {
+          const custom = { ...base, ...change, updatedAt };
+          const result = reconcileBuiltinPackSeeding([custom], [custom.id]);
+          expect(result.packs.find(p => p.id === custom.id)).toEqual(custom);
+          expect(result.retiredIds).toEqual([]);
+          expect(result.upgradedIds).toEqual([]);
+        }
+      }
+    }
+  });
+
+  it('persists custom capsule, order and enabled state through a full store reopen', async () => {
+    const storage = makeMemoryStorage();
+    const open = async () => {
+      const store = createWorkbenchStore({ storageFactory: () => storage, storagePreferenceDeps: { localStorageImpl: null } });
+      await store.initialize();
+      return store;
+    };
+    const first = await open();
+    const id = oldWorldbook.id;
+    const architect = oldArchitect.id;
+    try {
+      first.togglePackEnabled(id);
+      first.movePromptPackOrder(id, 'up');
+      const pack = first.config.promptPacks.find(p => p.id === 'builtin_status_bar_studio')!;
+      first.savePromptPack({ ...pack, quickPrompts: [{ id: 'demo', label: 'demo', prompt: 'demo', action: 'fill' }] });
+      await first.flushSaves();
+    } finally { await first.dispose(); }
+    const second = await open();
+    try {
+      const wb = second.config.promptPacks.find(p => p.id === id)!;
+      expect(wb.order).toBe(10);
+      expect(wb.enabled).toBe(true);
+      const studio = second.config.promptPacks.find(p => p.id === 'builtin_status_bar_studio')!;
+      expect(studio.quickPrompts.map(q => q.prompt)).toEqual(['demo']);
+      expect(second.config.promptPacks.find(p => p.id === architect)!.order).toBe(20);
+    } finally { await second.dispose(); }
+  });
+
+  it('resolves shared groups before recursion and weighting regardless of group spelling order', async () => {
+    for (const group of ['A, B', 'B, A']) {
+      for (const withPeer of [true, false]) {
+        const asset = makeAsset([
+          { key: ['go'], group, order: 50 },
+          { key: ['go'], group: 'A', groupOverride: true, order: 100, content: 'triggerB' },
+          { key: ['triggerB'], group: 'B' },
+          { key: ['go'], group: 'B', disable: !withPeer },
+        ]);
+        const { primaryItems } = await runWorldInfoDryRun({
+          asset, context: null, liveHostAvatar: null, sourceMode: 'custom_text', customText: 'go',
+        });
+        expect(primaryItems.map(i => i.activated)).toEqual([false, true, !withPeer, withPeer]);
+        expect(primaryItems[withPeer ? 3 : 2].groupOdds).toEqual(['B 100%']);
+      }
     }
   });
 

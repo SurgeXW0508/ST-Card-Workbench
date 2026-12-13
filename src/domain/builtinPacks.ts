@@ -533,7 +533,7 @@ export const LEGACY_PHASE1_BUILTIN_PACK_IDS: readonly string[] = [
 ];
 
 /**
- * Built-in packs retired in Phase 5A (automatically removed on upgrade ONLY if untouched `updatedAt === 1`).
+ * Built-in packs retired in Phase 5A (automatically removed on upgrade only on an exact legacy factory match).
  */
 export const RETIRED_BUILTIN_PACK_IDS: readonly string[] = [
   'builtin_mvu_widget_spec',
@@ -565,26 +565,28 @@ export function getBuiltinPromptPackById(id: string): PromptPack | null {
   return found ? clonePack(found) : null;
 }
 
-/**
- * SHA-256 hashes of Phase 1–4 unmodified factory built-in pack contents.
- * Used so legacy configs whose built-in packs were merely toggled on/off or reordered
- * (which historically bumped `updatedAt > 1` without editing prompt text) still upgrade
- * or retire cleanly while genuinely user-customized packs remain 100% untouched.
- */
-const LEGACY_FACTORY_PACK_CONTENT_HASHES: Readonly<Record<string, readonly string[]>> = {
-  builtin_card_architect: ['355ea7d5a5a3e04a47dee540f4175e0d4e4d491036202af31ffa76282efa9304'],
-  builtin_worldbook_spec: ['39898fec1a6c196f8e94a75e6de490eca20fd5b69ade989dbaedb11cacf551ab'],
-  builtin_mvu_widget_spec: ['41a0544f6f0a344d571671520548e8ff6e4c359dd19964c8faf0380afb0ead3b'],
-  builtin_output_format_guard: ['75e49c4694823dc8c83bf86a5248468af9835ebfecac304e976abca23d50cdfc'],
-  builtin_mvu_zod_workflow: ['b98a03de835953406990286ff4a5f20095ba42bd50972090144c8bdcfcb93e3d'],
-  builtin_status_bar_studio: ['557b2e74b321564f46ee2e1545f36b84d085a6d0393ac8fb947f113aca70b335'],
+// Snapshots of factory settings in 90af09e, 9aa877f and ca892e5.
+// Keep capsule order, but ignore property order and the user's enable/sort preferences.
+const LEGACY_FACTORY_SIGNATURES: Readonly<Record<string, readonly string[]>> = {
+  builtin_card_architect: ['b6ac0eeb7a6a608004d113b6b0c123047411137c15dd249176a9ae43decfb3c4'],
+  builtin_worldbook_spec: ['de4e50e05a10b467fbac08f86787569ae44914963f237d7ba673a93f1fa2405b'],
+  builtin_mvu_widget_spec: ['d90657fed3f01ef5c5b3d2165448fabd6b6f1be842b1e69100e6fd3520b8cd1c'],
+  builtin_output_format_guard: ['32a8024858886c0557aa96ae708ffd9603722e71f98f3ea1beee44f2c1b5ef4c'],
+  builtin_mvu_zod_workflow: ['7f8c839b7d9bf846cfde32909817b5cee06511abf7d8b37f6b351e78df0f6e79', 'e3ff444407f6f981e238ee6be1d242e72097a4293b58583870e2c6e0a235eef3'],
+  builtin_status_bar_studio: ['cf4c689789e2c5e72c6671332a0b96c824988e41c5eae27212d2f216be60b1e5'],
 };
 
-function isUnmodifiedFactoryBuiltinPack(pack: PromptPack): boolean {
-  if (pack.updatedAt === 1) return true;
-  const legacyHashes = LEGACY_FACTORY_PACK_CONTENT_HASHES[pack.id];
-  if (!legacyHashes || typeof pack.content !== 'string') return false;
-  return legacyHashes.includes(sha256Hex(pack.content));
+function templateFields(pack: PromptPack): string {
+  return JSON.stringify([
+    pack.name, pack.category, pack.description, pack.role, pack.placement, pack.content,
+    pack.quickPrompts.map(q => [q.id, q.label, q.prompt, q.action]),
+  ]);
+}
+
+function matchesLegacyFactory(pack: PromptPack): boolean {
+  if (!pack.builtin) return false;
+  const known = LEGACY_FACTORY_SIGNATURES[pack.id];
+  return !!known && known.includes(sha256Hex(templateFields(pack)));
 }
 
 export function isBuiltinPackId(id: string): boolean {
@@ -597,20 +599,12 @@ export function isBuiltinPackId(id: string): boolean {
 export function isBuiltinPackOutdatedOrCustomized(pack: PromptPack): boolean {
   const official = BUILTIN_PACK_TEMPLATES.find((t) => t.id === pack.id);
   if (!official) return false;
-  return (
-    pack.content !== official.content ||
-    pack.placement !== official.placement ||
-    pack.name !== official.name
-  );
+  return templateFields(pack) !== templateFields(official);
 }
 
 /**
  * One-time safe built-in pack seeding & Phase 5A lossless upgrade reconciliation (§3.1 item 2):
- * - Unmodified built-in packs (`updatedAt === 1`) seamlessly upgrade in-place to the finalized Phase 5
- *   official template (preserving user's `enabled` state); unmodified retired `builtin_mvu_widget_spec`
- *   (`updatedAt === 1`) is retired cleanly to avoid redundant overlap.
- * - User-edited built-in packs (`updatedAt > 1`, including customized `builtin_mvu_widget_spec`) are
- *   preserved 100% untouched.
+ * - Only known factory templates upgrade or retire. Keep unknown versions and customizations.
  * - Legacy configs without `seededBuiltinPackIds` treat Phase 1-2 IDs as already seeded so deleted
  *   Phase 1-2 packs never resurrect, while newly introduced built-in packs seed once (`enabled: false`).
  * - Configs with `seededBuiltinPackIds` never resurrect any deleted built-in pack.
@@ -644,7 +638,7 @@ export function reconcileBuiltinPackSeeding(
     const pack = clonePack(rawPack);
     if (retiredSet.has(pack.id)) {
       seededSet.add(pack.id);
-      if (isUnmodifiedFactoryBuiltinPack(pack)) {
+      if (matchesLegacyFactory(pack)) {
         retiredIds.push(pack.id);
         continue;
       }
@@ -656,26 +650,12 @@ export function reconcileBuiltinPackSeeding(
     const official = templateMap.get(pack.id);
     if (official) {
       seededSet.add(pack.id);
-      if (isUnmodifiedFactoryBuiltinPack(pack)) {
-        const needsUpgrade =
-          pack.content !== official.content ||
-          pack.name !== official.name ||
-          pack.placement !== official.placement ||
-          pack.category !== official.category ||
-          pack.description !== official.description;
-        const upgraded = clonePack({
-          ...official,
-          enabled: pack.enabled,
-          updatedAt: 1,
-        });
-        nextPacks.push(upgraded);
-        if (needsUpgrade) {
-          upgradedIds.push(pack.id);
-        }
-        continue;
+      if (templateFields(pack) !== templateFields(official) && matchesLegacyFactory(pack)) {
+        nextPacks.push(clonePack({ ...official, enabled: pack.enabled, order: pack.order }));
+        upgradedIds.push(pack.id);
+      } else {
+        nextPacks.push(pack);
       }
-      // User customized this built-in pack (`updatedAt > 1` with edited content): preserve 100% untouched!
-      nextPacks.push(pack);
       continue;
     }
 

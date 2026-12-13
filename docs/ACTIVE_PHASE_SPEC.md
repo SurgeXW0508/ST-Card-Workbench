@@ -2,7 +2,7 @@
 
 > **跨对话零上下文开工契约（Ready-to-Code Execution Contract）**
 >
-> 1. **当前阶段状态（2026-12-13）**：5A 修复（`315848a`）、5B（`3b9a0e5`）与合前审查加固（sandbox `getCurrentMessageId` 桩、iframe 版 `[开局设置]`、重生成/删消息提案清理、内置积木哈希无损升级、`max_completion_tokens` 覆写、MVU 输出格式去重、`.docx` 容错上限、体检去误报与拓扑顺序校准）均已完成，23 个测试文件共 172 项测试通过。下一步由用户实机验收 Phase 5，尚未合入 main。
+> 1. **当前阶段状态（2026-12-13）**：5A 修复（`315848a`）、5B（`3b9a0e5`）与合前审查加固（sandbox `getCurrentMessageId` 桩、iframe 版 `[开局设置]`、重生成/删消息提案清理、内置积木哈希无损升级、`max_completion_tokens` 覆写、MVU 输出格式去重、`.docx` 容错上限、体检去误报与拓扑顺序校准）均已完成，另已修复积木定制与排序保留、多互斥组递归占用。23 个测试文件共 175 项测试通过。下一步由用户实机验收 Phase 5，尚未合入 main。
 >    - 已完成全部前期调研、SillyTavern / `ST-Prompt-Template` / `MagVarUpdate` / `tavern_resource` 官方源码核验；
 >    - 已与用户逐条审定封版**全部内置提示词体系**（Slot 3 静态读写协议 + 8 个专项内置积木 `①～⑧` + 6 份 `<cw_read>` 按需深度手册全文 + 可编辑「制卡经验配方库」架构）；
 >    - 已对齐确认 **Milestone 5A / Milestone 5B** 中颗粒度架构与工程实施方案。
@@ -520,7 +520,7 @@ await triggerSlash(`/setinput ${actionText}`);
 2. **7 层波动率升序拼装 + 8 个封版内置积木平滑迁移 + 6 份 `<cw_read>` 内置手册**：
    - 调整 [promptAssembler.ts](../src/domain/promptAssembler.ts) 组装顺序严格对齐 `§2.1`：将纯静态 `Protocol Guide`（Slot 3）移至 `Confirmed Scratchpad + residentCardCatalog`（Slot 4）之前以最大化 API Prefix Cache 命中；常驻世界书目录补齐 `order`、次词与 `group` 互斥组摘要；
    - 升级 [builtinPacks.ts](../src/domain/builtinPacks.ts) 为 `§2.2` 封版的 **8 个专项积木**（保持既有 ID 稳定映射：`builtin_card_architect` [① `before_history`, 默认 `enabled: true`]、`builtin_worldbook_spec` [② `after_history`, 默认 `false`]、`builtin_mvu_zod_workflow` [③ `after_history`, 默认 `false`]、`builtin_greetings_workshop` [④ `after_history`, 默认 `false`]、`builtin_status_bar_studio` [⑤ `after_history`, 默认 `false`]、`builtin_micro_ui_studio` [⑥ `after_history`, 默认 `false`]、`builtin_full_card_review` [⑦ `after_history`, 默认 `false`]、`builtin_output_format_guard` [⑧ `post_user`, 默认 `false`]，并为各积木配置贴合职责的快捷胶囊）：
-     - **无损升级不变量**：对旧配置中 `updatedAt === 1`（用户从未手改过）的旧版内置积木原地无缝升级至 Phase 5 定稿文本（并将未修改过的旧重叠积木 `builtin_mvu_widget_spec` 自动归并退役以避免重复冗余）；对 `updatedAt > 1`（用户已手改定制）的内置积木 **100% 保留用户内容不覆盖**，并在积木面板提供「查看最新官方版 / 一键同步重置」入口；已删除的内置积木通过 `seededBuiltinPackIds` 保证永不复活；
+     - **无损升级不变量**：仅对完整匹配已知历史出厂模板的旧版内置积木原地无缝升级至 Phase 5 定稿文本（并将未修改过的旧重叠积木 `builtin_mvu_widget_spec` 自动归并退役以避免重复冗余）；启用与排序独立保留，时间戳不单独作为升级依据。对无法确认出厂版本或已手改定制（含快捷胶囊）的内置积木 **100% 保留用户内容不覆盖**，并在积木面板提供「查看最新官方版 / 一键同步重置」入口；已删除的内置积木通过 `seededBuiltinPackIds` 保证永不复活；
    - 扩展 `<cw_read>` 支持 `target="manual"`（读取 `§2.3` 的 6 份内置手册，支持用户在配置页查看或保存自定义覆写 `manualOverrides`）及 `target="archived_history"`（按 `turnRange` 回查已折叠/归档的早期对话原文）。
 3. **可编辑「制卡经验配方库（Authoring Blueprints）」架构（出厂留白，实战沉淀复用）**：
    - 在持久化配置（保持 `schemaVersion: 1` 向后兼容可选字段）及 [assetMerge.ts](../src/domain/assetMerge.ts) / [assetTransferService.ts](../src/services/assetTransferService.ts) 导出合并管线中新增 `authoringBlueprints`（出厂默认为空数组 `[]`）与会话级挂载 `activeBlueprintId`；

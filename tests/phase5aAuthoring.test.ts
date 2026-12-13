@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { oldArchitect, oldWidget } from './legacyPackFixtures';
 import { createApp, h, nextTick } from 'vue';
 import { describe, expect, it, vi } from 'vitest';
 import BlueprintsPane from '@/ui/components/BlueprintsPane.vue';
@@ -593,19 +594,7 @@ describe('Phase 5A — 7-Layer Volatility Assembly, 8 Finalized Packs & 6 On-Dem
     expect(getBuiltinPromptPackById('builtin_mvu_zod_workflow')?.content).toContain('<JSONPatch>');
 
     const legacyPacks: PromptPack[] = [
-      {
-        id: 'builtin_card_architect',
-        name: 'Old Architect',
-        category: '老版',
-        enabled: false,
-        order: 10,
-        role: 'system',
-        placement: 'before_history',
-        content: 'OLD UNMODIFIED CONTENT',
-        quickPrompts: [],
-        builtin: true,
-        updatedAt: 1,
-      },
+      { ...oldArchitect, enabled: false },
       {
         id: 'builtin_worldbook_spec',
         name: 'My Custom Worldbook Rules',
@@ -619,19 +608,7 @@ describe('Phase 5A — 7-Layer Volatility Assembly, 8 Finalized Packs & 6 On-Dem
         builtin: true,
         updatedAt: 999_999,
       },
-      {
-        id: 'builtin_mvu_widget_spec',
-        name: 'Old MVU Widget',
-        category: 'MVU',
-        enabled: false,
-        order: 40,
-        role: 'system',
-        placement: 'before_history',
-        content: 'RETIRED',
-        quickPrompts: [],
-        builtin: true,
-        updatedAt: 1,
-      },
+      oldWidget,
     ];
 
     const reconciled = reconcileBuiltinPackSeeding(legacyPacks, [

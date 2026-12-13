@@ -749,6 +749,9 @@ watch(
                   </div>
                 </div>
 
+                <div v-if="item.skipReason" class="st-cw-card-desc">{{ item.skipReason }}</div>
+                <div v-if="item.groupOdds?.length" class="st-cw-card-desc">组内候选权重 · {{ item.groupOdds.join(' / ') }}</div>
+                <div v-for="warning in item.warnings" :key="warning" class="st-cw-banner st-cw-banner--warn">{{ warning }}</div>
                 <!-- Muted diagnostic meta line for inactive green-light entries -->
                 <div v-if="item.status === 'inactive_green'" class="st-cw-wi-miss-meta">
                   <span>关键词：{{ item.keys.length > 0 ? item.keys.join(', ') : '（未配置关键词）' }}</span>

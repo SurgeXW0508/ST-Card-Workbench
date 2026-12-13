@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { hasEjs } from '@/domain/templateDirectives';
 import { computed, reactive, ref } from 'vue';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 
@@ -186,6 +187,7 @@ function handleNamedPresetChange(event: Event): void {
         </div>
 
         <div class="st-cw-card-badges">
+          <span v-if="hasEjs(entry.content)" class="st-cw-badge st-cw-badge--warn">[EJS]</span>
           <span class="st-cw-badge">{{ entry.role }}</span>
           <span
             class="st-cw-badge"

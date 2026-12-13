@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { previewSlashInput } from '@/domain/templateDirectives';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   PHASE3_MVU_PACK_ID,
@@ -200,6 +201,7 @@ const runtimeErrors = ref<string[]>([]);
 const runtimeUndefinedReads = ref<string[]>([]);
 const sandboxSrcdoc = ref('');
 const iframeRef = ref<HTMLIFrameElement | null>(null);
+const inputPreview = ref<string | null>(null);
 const sessionToken = ref(createSandboxSessionToken());
 
 let lastInitializedCardAvatar: string | null = null;
@@ -284,6 +286,7 @@ function rebuildPreviewScene(options: { reloadIframe?: boolean } = {}): void {
   composedScene.value = scene;
 
   if (options.reloadIframe !== false) {
+    inputPreview.value = null;
     runtimeErrors.value = [];
     runtimeUndefinedReads.value = [];
     const nextToken = createSandboxSessionToken();
@@ -403,6 +406,11 @@ onMounted(() => {
       },
     },
   );
+
+  bridgeController.registerExtensionHandler('ext:slash_command', payload => {
+    const next = previewSlashInput(payload);
+    if (next !== null) inputPreview.value = next;
+  });
 
   if (stageRef.value) {
     stageAvailableWidth.value = stageRef.value.clientWidth || 640;
@@ -683,6 +691,10 @@ defineExpose({
         </p>
       </details>
 
+      <div v-if="inputPreview !== null" class="st-cw-card">
+        <strong>沙盒填词预览 · 未发送到酒馆</strong>
+        <pre class="st-cw-preview-item-body">{{ inputPreview }}</pre>
+      </div>
       <!-- Sample Message & Lightweight EJS Worldbook Entry Preview -->
       <details class="st-cw-mock-panel">
         <summary>

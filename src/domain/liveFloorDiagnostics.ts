@@ -54,6 +54,22 @@ export interface LiveAuditionDiagnosticPackParams {
 }
 
 const UPDATE_VAR_BLOCK_RE = /<UpdateVariable\b[^>]*>([\s\S]*?)<\/UpdateVariable>/gi;
+function patchCommands(block: string): { changed: boolean; invalid: boolean } {
+  let changed = false;
+  let invalid = false;
+  for (const match of block.matchAll(/<JSONPatch\b[^>]*>([\s\S]*?)<\/JSONPatch>/gi)) {
+    try {
+      const list: unknown = JSON.parse(match[1]);
+      if (!Array.isArray(list) || !list.every(op => op && typeof op === 'object' &&
+          (op.op === 'move' ? typeof op.from === 'string' && typeof op.to === 'string' :
+            ['replace', 'delta', 'insert', 'remove'].includes(op.op) && typeof op.path === 'string' &&
+            (op.op === 'remove' || 'value' in op)))) invalid = true;
+      else if (list.length) changed = true;
+    } catch { invalid = true; }
+  }
+  return { changed, invalid };
+}
+
 const UPDATE_CMD_RE = /\b_\.(?:set|add|assign|remove|delete|push|unset)\s*\(/i;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -84,7 +100,7 @@ export function extractUpdateVariableBlocks(messageText: string): {
   while ((match = UPDATE_VAR_BLOCK_RE.exec(messageText)) !== null) {
     blocks.push(match[0].trim());
   }
-  const hasUpdateCommands = blocks.some((b) => UPDATE_CMD_RE.test(b));
+  const hasUpdateCommands = blocks.some(b => /<JSONPatch\b/i.test(b) ? patchCommands(b).changed : UPDATE_CMD_RE.test(b));
   return { blocks, hasUpdateCommands };
 }
 
@@ -332,6 +348,12 @@ export function analyzeLiveFloor(
 
   const anomalies: string[] = [];
 
+  const incomplete = /<UpdateVariable\b/i.test(floor.messageText.replace(UPDATE_VAR_BLOCK_RE, ''));
+  if (incomplete) anomalies.push('本楼 UpdateVariable 未闭合，请检查流式输出是否中断。');
+  if (floor.updateVariableBlocks.some(b => patchCommands(b).invalid ||
+      /<JSONPatch\b/i.test(b.replace(/<JSONPatch\b[^>]*>[\s\S]*?<\/JSONPatch>/gi, '')))) {
+    anomalies.push('JSONPatch 格式异常，请核对数组、操作名及路径。');
+  }
   if (floor.hasUpdateCommands) {
     if (!floor.statData) {
       anomalies.push(
@@ -342,8 +364,8 @@ export function analyzeLiveFloor(
         '本楼输出了 <UpdateVariable> 更新语句，但相对上一楼层 stat_data 未产生实际变化（请排查变量路径拼写、脚本语法或 Schema 范围回弹）。',
       );
     }
-  } else if (!floor.isUser && floor.floorIndex > 0 && mvuState?.mode === 'mvu_zod') {
-    anomalies.push('本楼 AI 回复未检测到 <UpdateVariable> 变量更新块（若设定要求每轮输出，请检查 D1 更新规则条目是否激活）。');
+  } else if (!incomplete && !floor.updateVariableBlocks.length && !floor.isUser && floor.floorIndex > 0 && mvuState?.mode === 'mvu_zod') {
+    anomalies.push('本楼 AI 回复未检测到 <UpdateVariable> 变量更新块（若设定要求每轮输出，请检查变量输出格式或旧版 D1 条目是否激活）。');
   }
 
   if (schemaIssues.length > 0) {

@@ -406,7 +406,7 @@ export function inferZodTreeFromData(
       id: generateSafeId('zn'),
       key,
       kind: 'boolean',
-      coerce: true,
+      coerce: false,
       defaultMode: 'prefault',
       defaultValue: value,
       description: desc,

@@ -133,8 +133,8 @@ describe('Phase 3 MVU (Zod) Scaffold, Arbitrary-Depth Tree, Legacy Migration, Pa
   it('generates MVU_ZOD scaffold idempotently without duplicating scripts, worldbook entries, or regexes', () => {
     const asset = makeEmptyAliceAsset();
     const firstOps = buildMvuZodScaffoldOps(asset);
-    // Loader + Schema + [InitVar] + D1 rule + 3 card regexes = 7 ops
-    expect(firstOps.length).toBe(7);
+    // Loader + Schema + 4 worldbook entries + 3 card regexes = 9 ops
+    expect(firstOps.length).toBe(9);
     expect(firstOps.every((o) => o.targetAvatar === 'Alice.png')).toBe(true);
 
     const applied = applyOpsToFresh('Alice.png', firstOps, asset.card, asset.worldbook);

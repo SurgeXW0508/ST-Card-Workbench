@@ -160,7 +160,7 @@ export type WorkbenchRightTab = 'assets' | 'diff' | 'preview' | 'audition' | 'co
 
 export type ConfigSubTab = 'packs' | 'blueprints' | 'manuals' | 'preset' | 'scratchpad';
 
-export type AssetSubTab = 'card' | 'worldbook' | 'regex' | 'scripts' | 'mvu' | 'snapshots';
+export type AssetSubTab = 'card' | 'worldbook' | 'regex' | 'scripts' | 'mvu' | 'audit' | 'snapshots';
 
 export interface MvuCdnPreference {
   /** Preferred jsDelivr mirror host (e.g. testingcf.jsdelivr.net / gcore.jsdelivr.net / cdn.jsdelivr.net) */

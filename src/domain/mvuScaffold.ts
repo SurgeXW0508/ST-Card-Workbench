@@ -88,7 +88,7 @@ export interface MvuScaffoldOptions extends MvuRemoteUrlOptions {
   schemaRoot?: ZodFieldNode;
   /** Include card-scoped status bar display & tag-stripping regexes (defaults to true) */
   includeRegexes?: boolean;
-  /** Include primary worldbook [InitVar] and D1 update-rule entries (defaults to true when primary WB is loaded) */
+  /** Include primary worldbook [InitVar], current state, update rules and output format (defaults to true when primary WB is loaded) */
   includeWorldbookEntries?: boolean;
   /**
    * Explicitly converts a legacy JSON `[InitVar]` entry into clean YAML (used ONLY by
@@ -275,7 +275,7 @@ export function createStarterMvuZodTree(): ZodFieldNode {
               id: generateSafeId('zn'),
               key: '*',
               kind: 'boolean',
-              coerce: true,
+              coerce: false,
               defaultMode: 'prefault',
               defaultValue: false,
             },
@@ -313,48 +313,54 @@ export function generateMvuSchemaScriptContent(
   ].join('\n');
 }
 
-export function generateD1UpdateRuleContent(root: ZodFieldNode): string {
-  const paths = collectSchemaPathIndex(root).filter(
-    (p) => p.kind !== 'object' || p.path.split('.').length === 1,
-  );
-  const pathListLines = paths
-    .slice(0, 24)
-    .map((p) => {
-      const range =
-        typeof p.min === 'number' || typeof p.max === 'number'
-          ? ` [${p.min ?? '-∞'}..${p.max ?? '+∞'}]`
-          : '';
-      const desc = p.description ? ` — ${p.description}` : '';
-      return `- \`${p.path}\` (${p.kind}${range})${desc}`;
-    });
-
-  return [
-    '<status_current_variables>',
-    '{{format_message_variable::stat_data}}',
-    '</status_current_variables>',
-    '',
-    '<variable_update_rules>',
-    '每次回复正文结束后，请务必在末尾输出 `<UpdateVariable>` 块（仅更新本轮实际发生变化的字段），并附带 `<StatusPlaceHolderImpl/>` 供状态栏显示：',
-    '- 使用 `_.set(\'路径\', 新值)` 覆盖字段值；',
-    '- 使用 `_.add(\'路径\', 增量)` 增减数值（自动受 Zod Schema 上下限约束）；',
-    '- 使用 `_.assign(\'对象路径\', { key: value })` 合并/新增动态键值；',
-    '- 使用 `_.remove(\'数组或对象路径\', 项或键)` 删除条目。',
-    '',
-    '已定义变量路径参考：',
-    ...(pathListLines.length > 0 ? pathListLines : ['- （按 Schema 定义路径更新）']),
-    '',
-    '输出格式示例：',
-    '<UpdateVariable>',
-    '<Analysis>',
-    '简述本轮数值变化原因',
-    '</Analysis>',
-    '_.set(\'世界.时间\', \'第一天 傍晚\');',
-    '_.add(\'角色.好感度\', 2);',
-    '</UpdateVariable>',
-    '<StatusPlaceHolderImpl/>',
-    '</variable_update_rules>',
-  ].join('\n');
+function fieldType(node: ZodFieldNode): string {
+  if (node.kind === 'object') return '{ ' + (node.children ?? []).filter(n => !n.key.startsWith('_'))
+    .map(n => JSON.stringify(n.key) + ': ' + fieldType(n)).join('; ') + ' }';
+  if (node.kind === 'record') return '{ [键名: string]: ' + (node.valueNode ? fieldType(node.valueNode) : 'unknown') + ' }';
+  if (node.kind === 'array') return 'Array<' + (node.itemNode ? fieldType(node.itemNode) : 'unknown') + '>';
+  if (node.kind === 'enum') return node.enumValues?.map(v => JSON.stringify(v)).join(' | ') || 'string';
+  return node.kind === 'raw_expr' ? '按 Schema' : node.kind;
 }
+
+function updateRules(root: ZodFieldNode): string {
+  const lines = ['---', '变量更新规则:'];
+  function walk(node: ZodFieldNode, indent: string) {
+    for (const field of node.children ?? []) {
+      if (field.key.startsWith('_')) continue;
+      lines.push(indent + JSON.stringify(field.key) + ':');
+      if (field.kind === 'object' && field.children?.some(n => !n.key.startsWith('_'))) {
+        walk(field, indent + '  ');
+        continue;
+      }
+      if (field.kind !== 'string') lines.push(indent + '  type: ' + JSON.stringify(fieldType(field)));
+      if (field.min !== undefined || field.max !== undefined) {
+        lines.push(indent + '  range: ' + (field.min ?? '-∞') + '~' + (field.max ?? '+∞'));
+      }
+      lines.push(indent + '  check:', indent + '    - ' +
+        JSON.stringify((field.description ? field.description + '。' : '') + '仅在本轮发生相关变化时更新，保持与剧情一致。'));
+    }
+  }
+  walk(root, '  ');
+  if (lines.length === 2) lines.push('  说明: 依据 Schema 更新可写字段，保留只读字段。');
+  return lines.join('\n');
+}
+
+const STATE_LIST = [
+  '<status_current_variable>',
+  '{{format_message_variable::stat_data}}',
+  '</status_current_variable>',
+  '// Readonly reference state; do NOT output or repeat <status_current_variable> in your reply.',
+].join('\n');
+
+const OUTPUT_FORMAT = [
+  '---', '变量输出格式:', '  rule:',
+  '    - 在回复末尾同时输出分析与更新指令。JSONPatch 必须是合法 JSON 数组，无变化时输出 []。',
+  '    - 使用 / 分隔的 JSON Pointer 路径，从 stat_data 内部开始。不得修改下划线开头的只读字段。',
+  '    - replace 覆盖已有值、delta 增减数值、insert 新增键或向数组 /- 追加，均使用 path 和 value。',
+  '    - remove 使用 path 删除已有项，move 使用 from 和 to 移动已有值。',
+  '  format: |-', '    <UpdateVariable>', '    <Analysis>简述经过的时间与本轮事件对各变量的影响。</Analysis>',
+  '    <JSONPatch>', '    []', '    </JSONPatch>', '    </UpdateVariable>', '    <StatusPlaceHolderImpl/>',
+].join('\n');
 
 export function generateStatusBarRegexReplace(root: ZodFieldNode): string {
   const leafFields = collectSchemaPathIndex(root)
@@ -412,9 +418,9 @@ export function findD1UpdateRuleEntry(
   return (
     entries.find(
       (e) =>
-        /UpdateVariable|变量更新规则|变量状态/i.test(e.comment ?? '') ||
-        (/format_message_variable::stat_data/i.test(e.content ?? '') &&
-          /<UpdateVariable>/i.test(e.content ?? '')),
+        /\bD1\b.*(?:变量|UpdateVariable)/i.test(e.comment ?? '') ||
+        (/<UpdateVariable>/i.test(e.content ?? '') &&
+          /format_message_variable::stat_data|\b_\.(?:set|add|assign|remove)\s*\(/i.test(e.content ?? '')),
     ) ?? null
   );
 }
@@ -540,7 +546,7 @@ export function resolveCardMvuState(
  * 1. `MVU` remote-ESM loader script
  * 2. `变量结构` (`registerMvuSchema(Schema)`) script
  * 3. Primary worldbook `[InitVar]` YAML entry (`disable: true`)
- * 4. Primary worldbook `D1` `<UpdateVariable>` rule entry (`constant: true`, `@D1`)
+ * 4. State list, update rules and JSONPatch output entries at depth 0 (preserve legacy D1)
  * 5. Card-scoped regexes: prompt-only strip, display hide `<UpdateVariable>`, `[界面] 状态栏显示`
  *
  * Existing MVU loader/Schema scripts receive surgical URL-only updates (preserving all custom code);
@@ -552,7 +558,7 @@ export function buildMvuZodScaffoldOps(
 ): StagingDiffItem[] {
   const now = Date.now();
   const urls = buildMvuRemoteUrls(options);
-  const root = options.schemaRoot ?? createStarterMvuZodTree();
+  const root = options.schemaRoot ?? resolveCardMvuState(asset).activeTree ?? createStarterMvuZodTree();
   const items: StagingDiffItem[] = [];
 
   const pushItem = (op: StagingDiffItem['op'], summary: string) => {
@@ -654,7 +660,7 @@ export function buildMvuZodScaffoldOps(
     );
   }
 
-  // 3 & 4. Primary Worldbook Entries ([InitVar] + D1 Update Rules):
+  // 3 & 4. Primary Worldbook Entries ([InitVar] + three modern responsibilities):
   // Existing entries are protected untouched (except explicit legacy JSON [InitVar] migration)
   if (
     options.includeWorldbookEntries !== false &&
@@ -696,7 +702,8 @@ export function buildMvuZodScaffoldOps(
           kind: 'worldbook_add',
           worldbookName: asset.primaryWorldbookName,
           fields: {
-            comment: '[InitVar]',
+            comment: '[InitVar]变量初始化',
+            excludeRecursion: true, preventRecursion: true,
             constant: false,
             disable: true,
             key: [],
@@ -709,27 +716,25 @@ export function buildMvuZodScaffoldOps(
       );
     }
 
-    const existingD1 = findD1UpdateRuleEntry(asset);
-    if (!existingD1) {
-      const d1Content = generateD1UpdateRuleContent(root);
-      pushItem(
-        {
-          kind: 'worldbook_add',
-          worldbookName: asset.primaryWorldbookName,
-          fields: {
-            comment: '[MVU] D1 变量状态与更新规则',
-            constant: true,
-            disable: false,
-            key: [],
-            position: WORLDBOOK_POSITION.AT_DEPTH,
-            depth: 1,
-            role: WORLDBOOK_ROLE.SYSTEM,
-            order: 100,
-            content: d1Content,
-          },
-        },
-        '新增主世界书 D1 变量状态与 <UpdateVariable> 更新规则条目',
-      );
+    if (!findD1UpdateRuleEntry(asset)) {
+      const entries = getSortedWorldbookEntries(asset);
+      const roles = [
+        { comment: '变量状态列表', order: 100, content: STATE_LIST,
+          exists: entries.some(e => /变量状态列表/.test(e.comment) || /<status_current_variables?>/i.test(e.content)) },
+        { comment: '[mvu_update]变量更新规则', order: 110, content: updateRules(root),
+          exists: entries.some(e => /变量更新规则/.test(e.comment) || /变量更新规则[:：]/.test(e.content)) },
+        { comment: '[mvu_update]变量输出格式', order: 120, content: OUTPUT_FORMAT,
+          exists: entries.some(e => /变量输出格式/.test(e.comment) || /<JSONPatch>/i.test(e.content)) },
+      ];
+      for (const { comment, order, content, exists } of roles) {
+        if (exists) continue;
+        pushItem({
+          kind: 'worldbook_add', worldbookName: asset.primaryWorldbookName,
+          fields: { comment, order, content, constant: true, disable: false, key: [],
+            position: WORLDBOOK_POSITION.AT_DEPTH, depth: 0, role: WORLDBOOK_ROLE.SYSTEM,
+            excludeRecursion: true, preventRecursion: true },
+        }, '新增主世界书 ' + comment);
+      }
     }
   }
 
@@ -745,9 +750,9 @@ export function buildMvuZodScaffoldOps(
           kind: 'regex_add',
           script: {
             scriptName: '[MVU] 去除变量更新标签与占位符 (不发给AI)',
-            findRegex: '/<(?:UpdateVariable|StatusPlaceHolderImpl)[\\s\\S]*?(?:<\\/UpdateVariable>|\\/>)/gi',
+            findRegex: '/<UpdateVariable\\b[^>]*>[\\s\\S]*?(?:<\\/UpdateVariable>|$)|<StatusPlaceHolderImpl\\s*\\/>/gi',
             replaceString: '',
-            placement: [REGEX_PLACEMENT.AI_OUTPUT],
+            placement: [REGEX_PLACEMENT.USER_INPUT, REGEX_PLACEMENT.AI_OUTPUT],
             disabled: false,
             markdownOnly: false,
             promptOnly: true,
@@ -766,9 +771,9 @@ export function buildMvuZodScaffoldOps(
           kind: 'regex_add',
           script: {
             scriptName: '[MVU] 隐藏变量更新块 (显示层)',
-            findRegex: '/<UpdateVariable>[\\s\\S]*?<\\/UpdateVariable>/gi',
+            findRegex: '/<UpdateVariable\\b[^>]*>[\\s\\S]*?(?:<\\/UpdateVariable>|$)/gi',
             replaceString: '',
-            placement: [REGEX_PLACEMENT.AI_OUTPUT],
+            placement: [REGEX_PLACEMENT.USER_INPUT, REGEX_PLACEMENT.AI_OUTPUT],
             disabled: false,
             markdownOnly: true,
             promptOnly: false,
@@ -901,7 +906,8 @@ export function buildSyncInitVarFromSchemaOp(
       kind: 'worldbook_add',
       worldbookName: asset.primaryWorldbookName,
       fields: {
-        comment: '[InitVar]',
+        comment: '[InitVar]变量初始化',
+        excludeRecursion: true, preventRecursion: true,
         constant: false,
         disable: true,
         key: [],

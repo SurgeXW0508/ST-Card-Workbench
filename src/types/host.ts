@@ -190,6 +190,8 @@ export interface WIPromptResult {
 }
 
 export interface HostWorldInfoSettingsSnapshot {
+  sensitive?: boolean;
+  whole?: boolean;
   globalSelect: string[];
   includeNames?: boolean;
   depth?: number;
@@ -245,6 +247,8 @@ export interface SillyTavernContext {
     world_info?: { globalSelect?: string[]; [key: string]: unknown };
     world_info_include_names?: boolean;
     world_info_depth?: number;
+    world_info_match_whole_words?: boolean;
+    world_info_case_sensitive?: boolean;
     globalSelect?: string[];
     includeNames?: boolean;
     depth?: number;

@@ -416,7 +416,9 @@ export class HostAssetBridge {
           : NaN;
     const depth = Number.isFinite(depthNum) && depthNum > 0 ? depthNum : undefined;
 
-    if (rawGlobal === null && includeNames === undefined && depth === undefined) {
+    const whole = candidate.world_info_match_whole_words;
+    const sensitive = candidate.world_info_case_sensitive;
+    if (rawGlobal === null && includeNames === undefined && depth === undefined && whole === undefined && sensitive === undefined) {
       return null;
     }
 
@@ -426,6 +428,8 @@ export class HostAssetBridge {
         : [],
       ...(includeNames !== undefined ? { includeNames } : {}),
       ...(depth !== undefined ? { depth } : {}),
+      ...(typeof whole === 'boolean' ? { whole } : {}),
+      ...(typeof sensitive === 'boolean' ? { sensitive } : {}),
     };
   }
 

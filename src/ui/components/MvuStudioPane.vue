@@ -319,13 +319,21 @@ async function handleSaveSchemaScript(): Promise<void> {
 const SCHEMA_DIRTY_SCAFFOLD_GUARD_MSG =
   '下方 Schema 编辑器有未保存修改，请先点击『保存 Schema 修改』或『还原草稿』后再执行脚手架 / 更新远端镜像。';
 
+function hasPendingMvuProposal(): boolean {
+  const avatar = props.store.boundAsset.value?.avatar;
+  const pending = props.store.stagingDiffItems.value.some(item =>
+    item.targetAvatar === avatar && item.id.startsWith('mvu_') && item.status !== 'applied');
+  if (pending) notice.value = { type: 'warn', text: '当前卡已有脚手架或迁移提案，请先处理暂存 Diff。' };
+  return pending;
+}
+
 function handleStageScaffold(): void {
   if (isSchemaDraftDirty.value) {
     notice.value = { type: 'warn', text: SCHEMA_DIRTY_SCAFFOLD_GUARD_MSG };
     return;
   }
   const asset = props.store.boundAsset.value;
-  if (!asset) return;
+  if (!asset || hasPendingMvuProposal()) return;
   const ops = buildMvuZodScaffoldOps(asset, {
     cdnHost: cdnHostValue.value,
     customPrefix: customPrefixValue.value,
@@ -355,7 +363,7 @@ async function handleApplyScaffoldDirectly(): Promise<void> {
     return;
   }
   const asset = props.store.boundAsset.value;
-  if (!asset) return;
+  if (!asset || hasPendingMvuProposal()) return;
   const ops = buildMvuZodScaffoldOps(asset, {
     cdnHost: cdnHostValue.value,
     customPrefix: customPrefixValue.value,
@@ -390,7 +398,7 @@ async function handleApplyScaffoldDirectly(): Promise<void> {
 
 function handleStageLegacyMigration(): void {
   const asset = props.store.boundAsset.value;
-  if (!asset) return;
+  if (!asset || hasPendingMvuProposal()) return;
   const res = buildLegacyInitVarMigrationOps(
     asset,
     props.store.mvuCdnPreference.value,
@@ -412,7 +420,7 @@ function handleStageLegacyMigration(): void {
 
 function handleAskAiMigrate(): void {
   const msg =
-    '当前角色卡使用旧版 `[InitVar]` 变量格式。请帮我梳理现有变量路径，完整迁移为现代 MVU (Zod) 架构（保留全部变量键名与语义，补齐 `registerMvuSchema(Schema)`、干净 YAML `[InitVar]`、`D1` 更新规则与状态栏正则），并通过 `<cw_patch>` 提交提案。';
+    '当前角色卡使用旧版 `[InitVar]` 变量格式。请帮我梳理现有变量路径，完整迁移为现代 MVU (Zod) 架构（保留全部变量键名与语义，补齐 `registerMvuSchema(Schema)`、干净 YAML `[InitVar]`、变量状态列表、更新规则与 JSONPatch 输出格式与状态栏正则），并通过 `<cw_patch>` 提交提案。';
   emit('insert-to-chat', msg);
 }
 
@@ -579,7 +587,7 @@ function sendAuditToChat(autoSend: boolean): void {
         </span>
       </div>
       <p class="st-cw-card-desc">
-        配齐 <code>MVU</code> 加载器、<code>registerMvuSchema(Schema)</code>、主世界书 <code>[InitVar]</code> 与 <code>D1</code> 更新规则，以及卡级剥离/状态栏正则。已存在同类职责资产时自动更新而非重复堆叠。
+        配齐 <code>MVU</code> 加载器、<code>registerMvuSchema(Schema)</code>、主世界书 <code>[InitVar]</code> 与 状态列表、更新规则、<code>JSONPatch</code> 输出格式，以及卡级剥离/状态栏正则。已存在同类职责资产时自动更新而非重复堆叠。
       </p>
 
       <div class="st-cw-form-grid">
@@ -644,7 +652,7 @@ function sendAuditToChat(autoSend: boolean): void {
         class="st-cw-card-desc"
         style="color: var(--st-cw-warn);"
       >
-        提示：当前卡未绑定主世界书，脚手架将先生成卡级脚本与局部正则；绑定主世界书后再次点击可幂等补齐 [InitVar] 与 D1 条目。
+        提示：当前卡未绑定主世界书，脚手架将先生成卡级脚本与局部正则；绑定主世界书后再次点击可幂等补齐 现代四条目（保留旧 D1）。
       </div>
 
       <div

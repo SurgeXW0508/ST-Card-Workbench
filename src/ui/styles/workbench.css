@@ -2437,3 +2437,12 @@
     width: 100%;
   }
 }
+.st-cw-lane { display: grid; grid-template-columns: 7em minmax(0, 1fr); gap: 8px; padding: 8px 0; align-items: center; }
+.st-cw-lane + .st-cw-lane { border-top: 1px solid #8884; }
+.st-cw-lane .st-cw-btn { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.st-cw-matrix { overflow: auto; max-height: 42dvh; max-width: 100%; }
+.st-cw-matrix table { border-collapse: collapse; width: 100%; }
+.st-cw-matrix th, .st-cw-matrix td { padding: 5px; text-align: center; white-space: nowrap; border-bottom: 1px solid #8884; }
+@media (max-width: 640px) {
+  .st-cw-lane { grid-template-columns: minmax(0, 1fr); }
+}

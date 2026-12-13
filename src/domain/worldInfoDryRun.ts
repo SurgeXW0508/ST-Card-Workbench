@@ -6,7 +6,8 @@ import type {
   SillyTavernContext,
   TavernHelperGlobal,
 } from '@/types';
-import { getSortedWorldbookEntries } from './cardCatalogBuilder';
+import { parseTemplateHeader } from './templateDirectives';
+import { getCardTextField, getSortedWorldbookEntries } from './cardCatalogBuilder';
 import { estimateTokens } from './promptAssembler';
 import {
   parseHostRegexString,
@@ -39,6 +40,9 @@ export interface PrimaryWorldbookInspectItem {
   keys: string[];
   secondaryKeys: string[];
   matchedKeys: string[];
+  skipReason?: string;
+  groupOdds?: string[];
+  warnings?: string[];
   scanDepth: number | null;
   charCount: number;
   content: string;
@@ -288,132 +292,128 @@ function resolveHostWorldInfoScanConfig(
   return { includeNames, defaultScanDepth };
 }
 
-function matchSingleKeyword(haystack: string, keyword: string): boolean {
-  const trimmed = keyword.trim();
-  if (!trimmed) return false;
-  if (trimmed.startsWith('/') && trimmed.lastIndexOf('/') > 0) {
-    const compiled = parseHostRegexString(trimmed);
-    if (compiled) {
-      return compiled.test(haystack);
-    }
-  }
-  return haystack.toLowerCase().includes(trimmed.toLowerCase());
+export interface ScanNames {
+  char: string;
+  user: string;
+  whole?: boolean;
+  sensitive?: boolean;
 }
 
-function findMatchedKeywords(haystack: string, keywords: readonly string[]): string[] {
-  const hits: string[] = [];
-  for (const kw of keywords) {
-    if (matchSingleKeyword(haystack, kw)) {
-      hits.push(kw.trim());
-    }
-  }
-  return hits;
+export function expandScanNames(text: string, names: ScanNames): string {
+  return text.replace(/\{\{\s*(char|user)\s*\}\}/gi, (_, key: string) =>
+    key.toLowerCase() === 'char' ? names.char : names.user);
 }
 
-function passesSecondaryLogic(
-  haystack: string,
-  secondaryKeys: readonly string[],
-  selectiveLogic: number,
-): boolean {
-  const clean = secondaryKeys.map((k) => k.trim()).filter(Boolean);
-  if (clean.length === 0) return true;
-  const matchedCount = clean.filter((k) => matchSingleKeyword(haystack, k)).length;
+export function matchesWorldKey(haystack: string, raw: string, entry: RawWorldbookEntry, names: ScanNames): boolean {
+  const keyword = expandScanNames(raw.trim(), names);
+  if (!keyword) return false;
+  if (keyword.startsWith('/') && keyword.lastIndexOf('/') > 0) {
+    const pattern = parseHostRegexString(keyword);
+    if (pattern) return pattern.test(haystack);
+  }
+  const sensitive = entry.caseSensitive ?? names.sensitive;
+  const text = sensitive ? haystack : haystack.toLowerCase();
+  const needle = sensitive ? keyword : keyword.toLowerCase();
+  if (!(entry.matchWholeWords ?? names.whole) || /\s/.test(needle)) return text.includes(needle);
+  const literal = needle.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
+  return new RegExp('(?:^|\\W)' + literal + '(?:$|\\W)').test(text);
+}
 
-  switch (selectiveLogic) {
-    case WORLDBOOK_LOGIC.AND_ANY:
-      return matchedCount > 0;
-    case WORLDBOOK_LOGIC.NOT_ALL:
-      return matchedCount < clean.length;
-    case WORLDBOOK_LOGIC.NOT_ANY:
-      return matchedCount === 0;
-    case WORLDBOOK_LOGIC.AND_ALL:
-      return matchedCount === clean.length;
-    default:
-      return matchedCount > 0;
+function secondaryPass(entry: RawWorldbookEntry, match: (key: string) => boolean) {
+  const keys = (entry.keysecondary ?? []).filter(k => k.trim());
+  if (!entry.selective || !keys.length) return true;
+  switch (entry.selectiveLogic) {
+    case WORLDBOOK_LOGIC.NOT_ALL: return !keys.every(match);
+    case WORLDBOOK_LOGIC.NOT_ANY: return !keys.some(match);
+    case WORLDBOOK_LOGIC.AND_ALL: return keys.every(match);
+    default: return keys.some(match);
   }
 }
 
-function buildScanHaystack(
-  reversedChat: readonly string[],
-  entryScanDepth: number | null | undefined,
-  defaultDepth: number,
-): string {
-  const effectiveDepth =
-    typeof entryScanDepth === 'number' && Number.isFinite(entryScanDepth) && entryScanDepth > 0
-      ? entryScanDepth
-      : defaultDepth;
-  return reversedChat.slice(0, Math.max(1, effectiveDepth)).join('\n');
+interface Hit {
+  status: 'activated_constant' | 'activated_keyword' | 'activated_recursive';
+  matchedKeys: string[];
 }
 
-/**
- * Pure in-memory deterministic primary-worldbook dry-run simulator.
- * Evaluates constant blue-light entries, primary keywords (including `/regex/flags`),
- * secondary logic (`AND_ANY` / `NOT_ALL` / `NOT_ANY` / `AND_ALL`), per-entry or default
- * `scanDepth`, and 1 bounded recursion pass honoring `preventRecursion` & `excludeRecursion`.
- */
-function runLocalPrimarySimulation(
-  primaryEntries: readonly RawWorldbookEntry[],
-  reversedChat: readonly string[],
-  defaultScanDepth: number,
-): Map<
-  number,
-  { status: 'activated_constant' | 'activated_keyword' | 'activated_recursive'; matchedKeys: string[] }
-> {
-  const hits = new Map<
-    number,
-    { status: 'activated_constant' | 'activated_keyword' | 'activated_recursive'; matchedKeys: string[] }
-  >();
+// Dry runs expose candidate probabilities, never draw a random winner or mutate host timers.
+function runLocalPrimarySimulation(entries: RawWorldbookEntry[], chat: string[], depth: number,
+  names: ScanNames, asset: BoundAssetState, persona: string) {
+  const hits = new Map<number, Hit>();
+  const reasons = new Map<number, string>();
+  const chances = new Map<number, string[]>();
+  const headers = new Map(entries.map(e => [e.uid, parseTemplateHeader(e.content ?? '')]));
+  const messages = chat.map(s => expandScanNames(s, names));
+  const groups = (e: RawWorldbookEntry) => (e.group ?? '').split(',').map(g => g.trim()).filter(Boolean);
+  const claimed = new Set<string>();
 
-  // Pass 1: Constant blue-light & primary keyword scan
-  for (const entry of primaryEntries) {
-    if (entry.disable) continue;
-    if (entry.constant) {
-      hits.set(entry.uid, { status: 'activated_constant', matchedKeys: [] });
-      continue;
+  function scan(e: RawWorldbookEntry, recursion?: string): string {
+    const directives = headers.get(e.uid)!.directives;
+    if (e.disable) return '已禁用';
+    if (directives.has('dont_activate') || directives.has('only_preload')) return '装饰器禁止普通激活';
+    if (e.useProbability && e.probability === 0) return '激活概率为 0';
+    if (recursion !== undefined && e.excludeRecursion) return reasons.get(e.uid) + '，已排除递归';
+    if (e.delayUntilRecursion && recursion === undefined) return '等待递归轮次';
+    if (Number(e.delayUntilRecursion) > 1) return '超出单轮递归模拟范围';
+    if (e.constant || directives.has('activate') || directives.has('always_enabled')) {
+      hits.set(e.uid, { status: 'activated_constant', matchedKeys: [] });
+      return '';
     }
-    const keys = Array.isArray(entry.key) ? entry.key : [];
-    if (keys.length === 0) continue;
-    const haystack = buildScanHaystack(reversedChat, entry.scanDepth, defaultScanDepth);
-    const matched = findMatchedKeywords(haystack, keys);
-    if (matched.length === 0) continue;
-    if (
-      entry.selective &&
-      !passesSecondaryLogic(haystack, entry.keysecondary ?? [], entry.selectiveLogic ?? 0)
-    ) {
-      continue;
-    }
-    hits.set(entry.uid, { status: 'activated_keyword', matchedKeys: matched });
+    const limit = e.scanDepth ?? depth;
+    if (limit <= 0) return '扫描深度为 0，主扫和递归缓冲均为空';
+    const keys = (e.key ?? []).filter(k => k.trim());
+    if (!keys.length) return '未配置主关键词';
+    const parts = messages.slice(0, limit);
+    if (e.matchPersonaDescription) parts.push(persona);
+    if (e.matchCharacterDescription) parts.push(getCardTextField(asset.card, 'description'));
+    if (e.matchCharacterPersonality) parts.push(getCardTextField(asset.card, 'personality'));
+    if (e.matchCharacterDepthPrompt) parts.push(getCardTextField(asset.card, 'depth_prompt'));
+    if (e.matchScenario) parts.push(getCardTextField(asset.card, 'scenario'));
+    if (e.matchCreatorNotes) parts.push(getCardTextField(asset.card, 'creator_notes'));
+    if (recursion) parts.push(recursion);
+    const text = expandScanNames(parts.filter(Boolean).join('\n'), names);
+    if (!text) return '扫描范围内无文本';
+    const match = (key: string) => matchesWorldKey(text, key, e, names);
+    const matchedKeys = keys.filter(match);
+    if (!matchedKeys.length) return '扫描范围内未命中主词';
+    if (!secondaryPass(e, match)) return '副词条件未满足（' + ['AND_ANY', 'NOT_ALL', 'NOT_ANY', 'AND_ALL'][e.selectiveLogic] + '）';
+    hits.set(e.uid, { status: recursion === undefined ? 'activated_keyword' : 'activated_recursive', matchedKeys });
+    return '';
   }
 
-  // Pass 2: Bounded 1-round recursion over activated entries' content
-  const recursionTexts: string[] = [];
-  for (const entry of primaryEntries) {
-    if (!hits.has(entry.uid) || entry.preventRecursion) continue;
-    if (entry.content?.trim()) recursionTexts.push(entry.content);
-  }
-  if (recursionTexts.length > 0) {
-    const recursionHaystack = recursionTexts.join('\n');
-    for (const entry of primaryEntries) {
-      if (entry.disable || hits.has(entry.uid) || entry.excludeRecursion) continue;
-      const keys = Array.isArray(entry.key) ? entry.key : [];
-      if (keys.length === 0) continue;
-      const matched = findMatchedKeywords(recursionHaystack, keys);
-      if (matched.length === 0) continue;
-      if (
-        entry.selective &&
-        !passesSecondaryLogic(
-          recursionHaystack,
-          entry.keysecondary ?? [],
-          entry.selectiveLogic ?? 0,
-        )
-      ) {
-        continue;
+  function pass(recursion?: string) {
+    const pools = new Map<string, RawWorldbookEntry[]>();
+    for (const e of entries) {
+      if (hits.has(e.uid) || chances.has(e.uid)) continue;
+      const reason = scan(e, recursion);
+      if (reason) { reasons.set(e.uid, reason); continue; }
+      reasons.delete(e.uid);
+      for (const g of new Set(groups(e))) {
+        const pool = pools.get(g) ?? [];
+        pool.push(e);
+        pools.set(g, pool);
       }
-      hits.set(entry.uid, { status: 'activated_recursive', matchedKeys: matched });
+    }
+    for (const [g, pool] of pools) {
+      const priority = pool.filter(e => e.groupOverride).sort((a, b) => b.order - a.order)[0];
+      const weight = (e: RawWorldbookEntry) => Math.max(0, e.groupWeight ?? 100);
+      const total = pool.reduce((sum, e) => sum + weight(e), 0);
+      for (const e of pool) {
+        const pct = claimed.has(g) ? 0 : pool.length === 1 ? 100 : priority ? (priority === e ? 100 : 0)
+          : total ? 100 * weight(e) / total : 100 / pool.length;
+        chances.set(e.uid, [...(chances.get(e.uid) ?? []), g + ' ' + Number(pct.toFixed(2)) + '%']);
+        if (!pct) {
+          hits.delete(e.uid);
+          reasons.set(e.uid, '互斥组 ' + g + (claimed.has(g) ? ' 已在主扫激活' : ' 被高优先级或权重排除'));
+        }
+      }
+      claimed.add(g);
     }
   }
-
-  return hits;
+  pass();
+  const buffer = entries.filter(e => hits.has(e.uid) && !e.preventRecursion)
+    .map(e => headers.get(e.uid)!.body).filter(Boolean).join('\n');
+  if (buffer) pass(buffer);
+  return { hits, reasons, chances, headers };
 }
 
 export interface RunWorldInfoDryRunParams {
@@ -422,6 +422,7 @@ export interface RunWorldInfoDryRunParams {
   liveHostAvatar: string | null;
   sourceMode: WorldInfoDryRunSourceMode;
   customText?: string;
+  singleMessage?: boolean;
   cachedWorldInfoSettings?: HostWorldInfoSettingsSnapshot | null;
 }
 
@@ -458,20 +459,28 @@ export async function runWorldInfoDryRun(
   );
 
   // Cross-card isolation invariant (§2.1 item 2): NEVER scan another character's chat messages!
-  const reversedChat = buildReversedChatForWorldInfo(sourceMode, {
+  const reversedChat = params.singleMessage && sourceMode === 'custom_text'
+    ? (customText?.trim() ? [customText] : [])
+    : buildReversedChatForWorldInfo(sourceMode, {
     hostChat: isLiveHostCardMatched ? context?.chat : [],
     customText,
     includeNames,
   });
 
-  const hits = runLocalPrimarySimulation(primaryEntries, reversedChat, defaultScanDepth);
+  const { hits, reasons, chances, headers } = runLocalPrimarySimulation(primaryEntries, reversedChat, defaultScanDepth, {
+    char: getCardTextField(asset.card, 'name') || asset.avatar.replace(/\.png$/i, ''),
+    user: context?.name1 || 'User',
+    whole: cachedWorldInfoSettings?.whole ?? context?.worldInfoSettings?.world_info_match_whole_words,
+    sensitive: cachedWorldInfoSettings?.sensitive ?? context?.worldInfoSettings?.world_info_case_sensitive,
+  }, asset, context?.powerUserSettings?.persona_description ?? '');
 
   const primaryItems: PrimaryWorldbookInspectItem[] = primaryEntries.map((entry) => {
     const keys = Array.isArray(entry.key) ? entry.key.filter(Boolean) : [];
     const secondaryKeys = Array.isArray(entry.keysecondary)
       ? entry.keysecondary.filter(Boolean)
       : [];
-    const content = entry.content ?? '';
+    const header = headers.get(entry.uid)!;
+    const content = header.body;
     const hit = hits.get(entry.uid);
 
     const status: PrimaryWorldbookEntryStatus = entry.disable
@@ -485,7 +494,7 @@ export async function runWorldInfoDryRun(
       comment: entry.comment || `条目 #${entry.uid}`,
       status,
       activated: Boolean(hit),
-      slotBadge: formatWorldInfoSlotBadge(entry.position, entry.depth),
+      slotBadge: formatWorldInfoSlotBadge(entry.position, entry.depth, entry.outletName),
       position: entry.position,
       depth: entry.depth,
       role: entry.role,
@@ -495,6 +504,9 @@ export async function runWorldInfoDryRun(
       keys,
       secondaryKeys,
       matchedKeys: hit?.matchedKeys ?? [],
+      skipReason: reasons.get(entry.uid),
+      groupOdds: chances.get(entry.uid),
+      warnings: [...header.warnings, ...(header.directives.has('if') ? ['@@if 动态条件未执行，仅展示候选'] : [])],
       scanDepth: entry.scanDepth ?? null,
       charCount: content.length,
       content,

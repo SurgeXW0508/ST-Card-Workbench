@@ -42,6 +42,10 @@ import {
 import type { WorkbenchStore } from '@/state/workbenchStore';
 
 // Lazy-loaded heavy Phase 3 MVU (Zod) Studio chunk (deterministic MvuStudioPane.chunk.js)
+import { appendOpeningOverride, openingSetupProposals } from '@/domain/greetingTemplates';
+const WorldbookTopologyPane = defineAsyncComponent(() => import('./WorldbookTopologyPane.vue'));
+const CardAuditPane = defineAsyncComponent(() => import('./CardAuditPane.vue'));
+const topology = ref(false);
 const MvuStudioPane = defineAsyncComponent(() => import('./MvuStudioPane.vue'));
 
 interface GuardUnsavedOptions {
@@ -103,6 +107,35 @@ watch(
 );
 
 const cardDraft = computed(() => draft.cardDraft);
+const openingIndex = ref(-1);
+const overridePath = ref('');
+const overrideValue = ref('');
+const openingNote = ref('');
+watch(() => draft.ownerKey, () => {
+  openingIndex.value = -1;
+  overridePath.value = overrideValue.value = openingNote.value = '';
+  topology.value = false;
+});
+function appendOverride() {
+  const idx = openingIndex.value;
+  const card = cardDraft.value;
+  const prev = idx === -1 ? card.first_mes : card.alternate_greetings[idx];
+  if (prev === undefined) { openingNote.value = '请重新选择开场。'; return; }
+  try {
+    const next = appendOpeningOverride(prev, overridePath.value.trim(), overrideValue.value);
+    if (idx === -1) card.first_mes = next;
+    else card.alternate_greetings[idx] = next;
+    openingNote.value = '已追加到开场草稿，请核对后保存。';
+  } catch (error) { openingNote.value = error instanceof Error ? error.message : String(error); }
+}
+function stageOpening() {
+  const asset = props.store.boundAsset.value;
+  if (!asset) return;
+  const items = openingSetupProposals(asset, props.store.stagingDiffItems.value);
+  if (!items.length) { openingNote.value = '开场与配套正则已存在或已暂存。'; return; }
+  if (props.store.stageDiffItems(items)) emit('open-diff');
+}
+
 function closeWorldbookEditor(): void {
   props.store.resetWorldbookSubEditorDraft();
 }
@@ -1346,6 +1379,7 @@ function selectSubTab(tab: AssetSubTab): void {
 }
 
 function openWorldbookEntry(uid: number): void {
+  topology.value = false;
   activeSubTab.value = 'worldbook';
   wbSearch.value = '';
   if (isSameOpenWorldbookEntry(uid)) {
@@ -1437,6 +1471,8 @@ defineExpose({
         >
           快照 ({{ snapshotList.length }})
         </button>
+        <button type="button" class="st-cw-subtab" :class="{ 'st-cw-subtab--active': activeSubTab === 'audit' }"
+          :disabled="!store.boundAsset.value" @click="activeSubTab = 'audit'">全卡体检</button>
       </nav>
 
       <div class="st-cw-panel-scroll">
@@ -1651,6 +1687,22 @@ defineExpose({
             </div>
           </div>
 
+          <details class="st-cw-card">
+            <summary>开场助手 · 初始变量与第 0 楼设置</summary>
+            <p class="st-cw-card-desc">为一个开场追加差异初始值，使用相对 stat_data 的路径。</p>
+            <div class="st-cw-toolbar-row">
+              <select v-model="openingIndex" class="st-cw-select">
+                <option :value="-1">主开场</option>
+                <option v-for="(_,i) in cardDraft.alternate_greetings" :key="i" :value="i">备选 {{ i + 1 }}</option>
+              </select>
+              <input v-model="overridePath" class="st-cw-input" placeholder="/角色/好感度" aria-label="初始变量路径" />
+              <input v-model="overrideValue" class="st-cw-input" placeholder="JSON 值，例如 20" aria-label="开场变量值" />
+              <button type="button" class="st-cw-btn st-cw-btn--sm" @click="appendOverride">追加 JSONPatch 到草稿</button>
+            </div>
+            <p class="st-cw-card-desc">或新增 [开局设置] 备选开场和卡级表单正则。填写姓名、选择人称后生成首幕。真实提交需酒馆助手。</p>
+            <button type="button" class="st-cw-btn st-cw-btn--sm" :disabled="store.isGenerating.value || store.isWritingAsset.value" @click="stageOpening">生成开局设置提案 → Diff</button>
+            <p v-if="openingNote">{{ openingNote }}</p>
+          </details>
           <!-- Alternate Greetings -->
           <div class="st-cw-card">
             <div class="st-cw-toolbar-row" style="justify-content: space-between;">
@@ -1824,6 +1876,7 @@ defineExpose({
             </div>
 
             <input
+              v-if="!topology"
               v-model="wbSearch"
               class="st-cw-input"
               type="search"
@@ -1831,6 +1884,10 @@ defineExpose({
             />
           </div>
 
+          <div v-if="store.boundAsset.value.primaryWorldbookStatus === 'loaded'" class="st-cw-toolbar-row">
+            <button type="button" class="st-cw-btn st-cw-btn--sm" :class="{ 'st-cw-btn--primary': !topology }" @click="topology = false">列表</button>
+            <button type="button" class="st-cw-btn st-cw-btn--sm" :class="{ 'st-cw-btn--primary': topology }" @click="topology = true">插槽拓扑</button>
+          </div>
           <!-- Worldbook Entry Editor (kept outside loaded guard so dirty drafts survive external unbind/missing) -->
           <div v-if="editingWbUid !== null" class="st-cw-card st-cw-card--active">
               <div class="st-cw-toolbar-row" style="justify-content: space-between;">
@@ -1972,8 +2029,9 @@ defineExpose({
               </div>
           </div>
 
-          <!-- Loaded Primary Worldbook Entry List -->
-          <template v-if="store.boundAsset.value.primaryWorldbookStatus === 'loaded'">
+          <WorldbookTopologyPane v-if="topology && store.boundAsset.value.primaryWorldbookStatus === 'loaded'"
+            :store="store" :asset="store.boundAsset.value" @edit="openWorldbookEntry" @diff="emit('open-diff')" />
+          <template v-else-if="store.boundAsset.value.primaryWorldbookStatus === 'loaded'">
             <article v-for="entry in filteredWorldbookEntries" :key="entry.uid" class="st-cw-card">
               <div class="st-cw-card-head">
                 <div>
@@ -2547,7 +2605,7 @@ defineExpose({
             >
               <span>
                 <strong>确认回滚到此快照？</strong>
-                将先自动留存当前态快照，再恢复该快照的内容字段、遗留字段、局部正则、卡内脚本与主世界书全量条目（不改动头像/收藏/标签/聊天指针）。注意：主世界书将整体恢复，若该世界书被其他角色卡共用也会受影响。
+                将先自动留存当前态快照，再恢复该快照的内容字段、遗留字段、局部正则、卡内脚本与主世界书全量条目（恢复名称与标签，保留头像、收藏及聊天指针）。注意：主世界书将整体恢复，若该世界书被其他角色卡共用也会受影响。
               </span>
               <div class="st-cw-toolbar-row">
                 <button
@@ -2567,6 +2625,8 @@ defineExpose({
         </template>
 
         <!-- ==================== SUB-TAB 6: MVU (ZOD) STUDIO (LAZY CHUNK) ==================== -->
+        <CardAuditPane v-if="activeSubTab === 'audit' && store.boundAsset.value"
+          :asset="store.boundAsset.value" :user="store.getHostLiveContext()?.name1" @edit="openWorldbookEntry" />
         <MvuStudioPane
           v-if="hasOpenedMvuPane && store.boundAsset.value"
           v-show="activeSubTab === 'mvu'"

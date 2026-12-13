@@ -958,7 +958,7 @@ export function createDefaultZodField(key: string, kind: ZodNodeKind): ZodFieldN
         defaultValue: 0,
       };
     case 'boolean':
-      return { id, key, kind: 'boolean', coerce: true, defaultMode: 'prefault', defaultValue: false };
+      return { id, key, kind: 'boolean', coerce: false, defaultMode: 'prefault', defaultValue: false };
     case 'enum':
       return {
         id,

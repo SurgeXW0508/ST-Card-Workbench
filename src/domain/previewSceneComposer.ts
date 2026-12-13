@@ -1,3 +1,4 @@
+import { parseTemplateHeader } from './templateDirectives';
 import type {
   BoundAssetState,
   RawCharacterCard,
@@ -671,8 +672,13 @@ export function composePreviewScene(params: ComposePreviewSceneParams): Composed
     const key = findWorldbookEntryKey(params.virtualAsset.worldbook, params.worldbookPreviewUid);
     if (key) {
       const entry = params.virtualAsset.worldbook.entries[key];
+      const header = parseTemplateHeader(entry.content ?? '');
+      for (const message of header.warnings) {
+        diagnostics.push({ id: 'diag_' + ++diagSeq, source: 'ejs', severity: 'warning',
+          label: '世界书条目 #' + entry.uid, message });
+      }
       const expanded = expandMacrosInPreview(
-        entry.content ?? '',
+        header.body,
         charName,
         userName,
         mockVariables,

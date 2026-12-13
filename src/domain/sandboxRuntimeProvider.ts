@@ -307,6 +307,9 @@ function buildRuntimeStubScript(
       VARIABLE_UPDATE_ENDED: 'mag_variable_update_ended',
       SINGLE_VARIABLE_UPDATED: 'mag_single_variable_updated'
     },
+    replaceMvuData: function(data) {
+      return Promise.resolve(replaceVariables(data));
+    },
     getMvuData: function() {
       return getAllVariables();
     },
@@ -350,6 +353,13 @@ function buildRuntimeStubScript(
       }
     };
   }
+
+  window.createChatMessages = function(messages) {
+    if (Array.isArray(messages)) messages.forEach(function(msg) {
+      if (msg && msg.role === 'user') post('extensions', 'ext:slash_command', { command: '/setinput ' + String(msg.message || '') });
+    });
+    return Promise.resolve();
+  };
 
   function triggerSlash(command) {
     post('extensions', 'ext:slash_command', { command: String(command || '') });

@@ -252,6 +252,20 @@ export function extractVariableReferencesFromText(
 
   // 5. `<UpdateVariable>` lodash commands inside worldbook rules: `_.set('a.b', ...)` / `_.add('a.b', ...)`
   if (options.includeBareUpdateVariableOps) {
+    for (const block of text.matchAll(/<JSONPatch>([\s\S]*?)<\/JSONPatch>/gi)) {
+      try {
+        const ops: unknown = JSON.parse(block[1]);
+        if (!Array.isArray(ops)) continue;
+        for (const op of ops) {
+          for (const ptr of [op?.path, op?.from, op?.to]) {
+            if (typeof ptr !== 'string' || !ptr.startsWith('/')) continue;
+            const keys = ptr.slice(1).split('/').map(key => key.replace(/~1/g, '/').replace(/~0/g, '~'));
+            if (keys.at(-1) === '-') keys.pop();
+            if (keys.length) addRef(ptr, 'stat_data.' + keys.join('.'));
+          }
+        }
+      } catch { /* Live floor diagnostics report malformed JSON separately. */ }
+    }
     const updateOpRe = /\b_\.(?:set|add|assign|remove)\s*\(\s*(['"])([^'"]+)\1/g;
     while ((m = updateOpRe.exec(text)) !== null) {
       const p = m[2].trim();

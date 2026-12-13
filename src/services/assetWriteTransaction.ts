@@ -209,6 +209,10 @@ export class AssetWriteTransaction {
           });
         }
       }
+      if (params.items.some(item => item.op.kind === 'worldbook_add' && item.op.pendingBinding)) {
+        // A second add, even via force overwrite, would duplicate an already dispatched create.
+        return { status: 'conflict', conflicts: allConflicts, freshAsset };
+      }
       const overrideSet = params.forceOverwriteConflictIds;
       const blockingConflicts = overrideSet
         ? allConflicts.filter((c) => !overrideSet.has(c.diffId))
@@ -292,6 +296,22 @@ export class AssetWriteTransaction {
         ? deepClone(applied.characterMergePayload)
         : null;
 
+      let createdName = '';
+      const unconfirmedBinding = (detail: string, asset = freshAsset, cardDispatched = true): AssetWriteOutcome => {
+        const fingerprint = computeFingerprint(applied.nextWorldbook);
+        return {
+          status: 'conflict',
+          freshAsset: asset,
+          conflicts: params.items.filter(item => cardDispatched || item.op.kind === 'worldbook_add').map(item => ({
+            diffId: item.id,
+            summary: item.summary,
+            ...(item.op.kind === 'worldbook_add' ? { pendingBinding: { name: createdName, fingerprint } } : {}),
+            reason: UNCONFIRMED_READBACK_PREFIX + '：专属书「' + createdName + '」绑定未确认（' + detail +
+              '）。请先刷新，若书已创建但未绑定，请在资产页绑定该书，勿重复新增。',
+          })),
+        };
+      };
+
       if (applied.worldbookChanged) {
         if (shouldAutoCreateWorldbook && applied.nextWorldbook) {
           try {
@@ -302,8 +322,16 @@ export class AssetWriteTransaction {
             const createdWb = await this.bridge.createUniqueWorldbook(
               `${cardName}_WB`,
               applied.nextWorldbook,
-              { autoSanitize: true },
+              { autoSanitize: true, onCreateDispatched: name => { createdName = name; } },
             );
+            createdName = createdWb.name;
+            // Creating a book spans several host requests. Do not overwrite a binding changed meanwhile.
+            const beforeBind = await this.bridge.readFreshBoundAsset(params.avatar);
+            if (beforeBind.status !== 'ok' || beforeBind.asset.primaryWorldbookStatus !== 'none' ||
+                beforeBind.asset.cardFingerprint !== freshAsset.cardFingerprint) {
+              return unconfirmedBinding('建书期间角色卡发生变化，未执行绑定',
+                beforeBind.status === 'ok' ? beforeBind.asset : freshAsset, false);
+            }
             worldbookWritten = true;
             effectiveCardChanged = true;
             if (!effectiveMergePayload) {
@@ -327,13 +355,7 @@ export class AssetWriteTransaction {
             dataPatch.extensions = extPatch;
             effectiveMergePayload.data = dataPatch;
           } catch (err) {
-            if (isPostWriteReadbackError(err)) {
-              return {
-                status: 'conflict',
-                conflicts: buildUnconfirmedReadbackConflicts(applied.worldbookOpIds, err.message),
-                freshAsset,
-              };
-            }
+            if (createdName) return unconfirmedBinding(err instanceof Error ? err.message : String(err), freshAsset, false);
             return {
               status: 'error',
               error: err instanceof Error ? err.message : String(err),
@@ -384,6 +406,7 @@ export class AssetWriteTransaction {
           const message = err instanceof Error ? err.message : String(err);
           if (worldbookWritten) {
             const refreshed = await this.bridge.readFreshBoundAsset(params.avatar).catch(() => null);
+            if (createdName) return unconfirmedBinding(message, refreshed?.status === 'ok' ? refreshed.asset : freshAsset);
             return {
               status: 'partial_failure',
               appliedIds: applied.worldbookOpIds,
@@ -406,6 +429,7 @@ export class AssetWriteTransaction {
         postRead = await this.bridge.readFreshBoundAsset(params.avatar);
       } catch (err) {
         const message = `写入后回读角色卡失败：${err instanceof Error ? err.message : String(err)}`;
+        if (createdName) return unconfirmedBinding(message);
         if (worldbookWritten) {
           return {
             status: 'partial_failure',
@@ -428,6 +452,7 @@ export class AssetWriteTransaction {
 
       if (postRead.status !== 'ok') {
         const message = '写入后回读角色卡失败：服务端未返回有效卡片';
+        if (createdName) return unconfirmedBinding(message);
         if (worldbookWritten) {
           return {
             status: 'partial_failure',
@@ -448,6 +473,11 @@ export class AssetWriteTransaction {
         return { status: 'error', error: message };
       }
 
+      if (createdName && (postRead.asset.primaryWorldbookName !== createdName ||
+        postRead.asset.primaryWorldbookStatus !== 'loaded' ||
+        postRead.asset.worldbookFingerprint !== computeFingerprint(applied.nextWorldbook))) {
+        return unconfirmedBinding('绑定或内容与新建结果不符', postRead.asset);
+      }
       if (effectiveCardChanged && effectiveMergePayload) {
         const verified = verifyCardMatchesMergePayload(
           postRead.asset.card,
@@ -479,6 +509,7 @@ export class AssetWriteTransaction {
         preWriteSnapshotId,
         freshAsset: postRead.asset,
         tavernHelperChanged: applied.tavernHelperChanged,
+        ...(createdName ? { createdWorldbookName: createdName } : {}),
       };
     });
   }

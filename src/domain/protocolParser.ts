@@ -30,6 +30,7 @@ import {
 } from './cardScriptsNormalizer';
 import {
   applyTextEdit,
+  depthPromptBaseline,
   deepClone,
   findWorldbookEntryKey,
 } from './diffEngine';
@@ -308,14 +309,14 @@ export function repairAndParseJson(rawText: string): { ok: true; data: unknown }
   }
 }
 
-function extractBlocks(content: string, tag: 'cw_read' | 'cw_patch'): { blocks: string[]; unclosed: boolean } {
+function extractBlocks(content: string, tag: 'cw_read' | 'cw_patch', processedChars = 0): { blocks: string[]; unclosed: boolean } {
   const regex = tag === 'cw_read' ? new RegExp(CW_READ_REGEX.source, 'gi') : new RegExp(CW_PATCH_REGEX.source, 'gi');
   const blocks: string[] = [];
   let match: RegExpExecArray | null;
   let lastEnd = 0;
 
   while ((match = regex.exec(content)) !== null) {
-    blocks.push(match[1]);
+    if (regex.lastIndex > processedChars) blocks.push(match[1]);
     lastEnd = regex.lastIndex;
   }
 
@@ -559,6 +560,8 @@ function sanitizeRegexPatch(
 }
 
 export interface ParseProtocolOptions {
+  /** Ignore completed blocks from an earlier suffix, including applied or dismissed ops. */
+  processedChars?: number;
   /** Session-scoped set of manually unlocked protected large script IDs */
   unlockedScriptIds?: ReadonlySet<string>;
 }
@@ -669,7 +672,7 @@ function validateAndBuildDiffItem(
             field: typedField,
             edit: parsedEdit.edit,
             expectedBefore: current,
-            ...(depthPromptMeta ? { depthPromptMeta } : {}),
+            ...(depthPromptMeta ? { depthPromptMeta, expectedDepthPromptMeta: depthPromptBaseline(asset.card) } : {}),
           },
           `更新角色卡字段「${typedField}」`,
         ),
@@ -791,7 +794,7 @@ function validateAndBuildDiffItem(
         item: makeItem(
           {
             kind: 'worldbook_add',
-            ...(lockedWbName !== undefined ? { worldbookName: lockedWbName } : {}),
+            worldbookName: lockedWbName ?? '',
             fields: {
               ...sanitized.fields,
               content: rawOp.fields.content,
@@ -1231,8 +1234,8 @@ export function parseAssistantProtocolContent(
   sourceMessageId?: string,
   options?: ParseProtocolOptions,
 ): ParsedProtocolOutput {
-  const readExtracted = extractBlocks(assistantContent, 'cw_read');
-  const patchExtracted = extractBlocks(assistantContent, 'cw_patch');
+  const readExtracted = extractBlocks(assistantContent, 'cw_read', options?.processedChars);
+  const patchExtracted = extractBlocks(assistantContent, 'cw_patch', options?.processedChars);
 
   const readRequests: CwReadRequest[] = [];
   const readErrors: string[] = [];

@@ -6,6 +6,8 @@
 
 ## 1. Milestone Status
 
+**Feature branch checkpoint (2026-12-13)** — Phase 4 is the last merged baseline. Phase 5A fixes passed typecheck, 21 Vitest suites (146 tests), two byte-identical builds, the bundle gate and privacy checks. Live host verification remains outstanding. See [ACTIVE_PHASE_SPEC.md](ACTIVE_PHASE_SPEC.md).
+
 | Phase | Scope Summary | Status | Notes |
 | --- | --- | --- | --- |
 | **Phase 0** | Repository bootstrap, hygiene check script, and master architecture anchors | **Completed** | `AGENTS.md`, `.gitignore`, `scripts/check-privacy.mjs`, and this ledger established |
@@ -13,6 +15,8 @@
 | **Phase 2** | One-Thread-One-Card binding, native lossless Card/Primary Worldbook/Card-Scoped Regex IO, read-only card scripts, resident catalog & dual-mode `<cw_read>`/`<cw_patch>` protocol, Staging Diff with op-level / `targetAvatar` / worldbook-identity conflict guard, bounded full-fidelity snapshots/rollback, Save as Copy, Data Maid self-healing, and pre-merge asset-safety hardening | **Completed** | Implemented & hardened on `feat/phase2-card-assets-and-diff` (`vue-tsc`, 14 Vitest suites / 89 tests, deterministic split `dist/` with async asset/diff chunks, bundle gate, privacy check passing) |
 | **Phase 3** | Official remote-ESM `MVU_ZOD` scaffolding, lossless card script IO, arbitrary-depth Zod tree/code dual view, cross-asset path check, and staged-diff-overlay sandbox preview | **Completed** | Implemented & hardened on `feat/phase3-mvu-zod-and-sandbox` (`vue-tsc`, 17 Vitest suites / 112 tests, deterministic split `dist/` with lazy MVU/Sandbox chunks, bundle gate, privacy check passing) |
 | **Phase 4** | Lossless `[Workbench_Test]` live chat audition (retained by default + script hot-reload), collapsible edge pill / mobile capsule, visually layered pure-local World Info dry-run inspector, and live floor MVU variable diff & diagnostic feedback | **Completed** | Implemented & hardened on `feat/phase4-live-audition-and-diagnostics` (`vue-tsc`, 19 Vitest suites / 125 tests, deterministic split `dist/` with lazy `LiveAuditionPane.chunk.js`, bundle gate, privacy check passing) |
+| **Phase 5A** | Authoring budgets, seven prompt layers, manuals, blueprints, reference documents and direct proposals | **Locally verified** | Follow-up to d6d9bfc covers first bindings, depth metadata conflicts, continuation recovery, attachment ownership and empty pack upgrades. See [regression tests](../tests/phase5aFix.test.ts). |
+| **Phase 5B** | Template compatibility, modern MVU scaffolding, worldbook topology, dry runs and static checks | **Planned** | See §3.2 of the active spec. |
 
 ---
 
@@ -123,4 +127,5 @@
 
 ## 4. Planned Roadmap Summary
 
-- All planned architecture roadmap milestones (**Phase 0 – Phase 4**) are completed and accounted for in **Current Implemented Baseline** above. Future enhancements should open a new scoped phase specification as needed while maintaining all locked anchors and budget gates.
+- Phase 5A awaits live host verification. Non-streaming requests preserve raw finish metadata through the public host service. Streams without a finish reason expose manual continuation without claiming truncation. Continuations reuse the regeneration rollback overlay and only process newly closed blocks.
+- Phase 5B follows 5A verification. Update the implemented baseline and test counts after final verification.

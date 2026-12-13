@@ -1,5 +1,6 @@
 import type {
   CardScriptPatchFields,
+  DepthPromptMetaPatch,
   EditableCardField,
   NormalizedCardScript,
   OpConflictItem,
@@ -394,6 +395,11 @@ function previewValue(value: unknown, maxLen = 120): string {
   return `${str.slice(0, maxLen)}…`;
 }
 
+export function depthPromptBaseline(card: RawCharacterCard): Required<DepthPromptMetaPatch> {
+  const current = card.data?.extensions?.depth_prompt;
+  return { depth: current?.depth ?? 4, role: current?.role ?? 'system' };
+}
+
 function resolveFreshWorldbookName(
   freshCard: RawCharacterCard,
   explicitName?: string,
@@ -440,6 +446,20 @@ export function evaluateSingleOpAgainstFresh(
 
   switch (op.kind) {
     case 'card_field_update': {
+      if (op.field === 'depth_prompt' && op.depthPromptMeta) {
+        const actual = depthPromptBaseline(freshCard);
+        for (const key of ['depth', 'role'] as const) {
+          if (op.depthPromptMeta[key] !== undefined && op.expectedDepthPromptMeta?.[key] !== actual[key]) {
+            return {
+              diffId: item.id,
+              summary: item.summary,
+              reason: '深度提示词的 ' + key + ' 已变化或缺少基线，请核对后再应用',
+              expectedValue: String(op.expectedDepthPromptMeta?.[key] ?? '未知'),
+              actualValue: String(actual[key]),
+            };
+          }
+        }
+      }
       const actual = getCardTextField(freshCard, op.field);
       if (actual !== op.expectedBefore) {
         return {
@@ -555,29 +575,22 @@ export function evaluateSingleOpAgainstFresh(
     }
 
     case 'worldbook_add': {
-      if (op.worldbookName !== undefined && op.worldbookName !== actualWorldbookName) {
+      if (op.pendingBinding) {
         return {
-          diffId: item.id,
-          summary: item.summary,
-          reason: `目标主世界书已变更：该提案原针对「${op.worldbookName}」，当前主世界书为「${actualWorldbookName || '未绑定'}」`,
-          expectedValue: op.worldbookName,
-          actualValue: actualWorldbookName || '（未绑定）',
+          diffId: item.id, summary: item.summary, pendingBinding: op.pendingBinding,
+          reason: '请核对已请求创建的「' + op.pendingBinding.name + '」，在资产页绑定原书后刷新。内容有变化时请人工核对并移除旧提案，避免重复新增。',
         };
       }
-      // Phase 5A (§3.1 item 4): when card has NO primary worldbook bound yet (`!actualWorldbookName`)
-      // and the op was staged without a locked worldbookName, allow `AssetWriteTransaction` to auto-create
-      // and bind `<cardName>_WB` cleanly inside the write transaction.
-      if (!freshWorldbook) {
-        if (!op.worldbookName && !actualWorldbookName) {
-          return null;
-        }
+      if (op.worldbookName === undefined || op.worldbookName !== actualWorldbookName) {
+        const expected = op.worldbookName === undefined ? '旧提案，目标未知' : op.worldbookName || '未绑定';
         return {
-          diffId: item.id,
-          summary: item.summary,
-          reason: actualWorldbookName
-            ? `当前角色卡绑定的主世界书「${actualWorldbookName}」文件缺失，无法新增世界书条目`
-            : '当前角色卡未绑定可用主世界书，无法新增世界书条目',
+          diffId: item.id, summary: item.summary,
+          reason: '主世界书目标需核对：原为「' + expected + '」，当前为「' + (actualWorldbookName || '未绑定') + '」',
+          expectedValue: expected, actualValue: actualWorldbookName || '未绑定',
         };
+      }
+      if (actualWorldbookName && !freshWorldbook) {
+        return { diffId: item.id, summary: item.summary, reason: '主世界书文件缺失，无法新增条目' };
       }
       return null;
     }

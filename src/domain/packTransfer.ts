@@ -493,6 +493,7 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
           if (typeof msg.protocolNotice === 'string') normalizedMsg.protocolNotice = msg.protocolNotice;
           if (typeof msg.collapsedInContext === 'boolean') normalizedMsg.collapsedInContext = msg.collapsedInContext;
           if (typeof msg.finishReason === 'string' && msg.finishReason.trim()) normalizedMsg.finishReason = msg.finishReason.trim();
+          if (typeof msg.continuationScope === 'string') normalizedMsg.continuationScope = msg.continuationScope;
           if (msg.truncatedByLength === true) normalizedMsg.truncatedByLength = true;
           const attachments = normalizeMessageAttachments(msg.attachments);
           if (attachments) normalizedMsg.attachments = attachments;

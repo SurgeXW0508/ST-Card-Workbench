@@ -60,6 +60,9 @@ function extractFinishReason(obj: unknown): string | undefined {
   const rec = obj as Record<string, unknown>;
   const candidates: unknown[] = [
     rec.finish_reason,
+    rec.stop_reason,
+    (rec.vertexMeta as Record<string, unknown> | undefined)?.finishReason,
+    (rec.candidates as Array<Record<string, unknown>> | undefined)?.[0]?.finishReason,
     rec.finishReason,
     (rec.state as Record<string, unknown> | undefined)?.finish_reason,
     (rec.state as Record<string, unknown> | undefined)?.finishReason,
@@ -74,6 +77,24 @@ function extractFinishReason(obj: unknown): string | undefined {
     }
   }
   return undefined;
+}
+
+// Raw responses retain the finish reason that the host's extracted pair omits.
+function normalizeRawReply(response: ChatCompletionExtractedData, ctx: SillyTavernContext) {
+  const message = response?.choices?.[0]?.message as Record<string, unknown> | undefined;
+  const parts = (response?.responseContent as { parts?: unknown } | undefined)?.parts ??
+    (response?.candidates as Array<{ content?: { parts?: unknown } }> | undefined)?.[0]?.content?.parts;
+  const blocks = Array.isArray(parts) ? parts : Array.isArray(response?.content) ? response.content : [];
+  const thoughts = blocks.filter(p => p?.thought || p?.type === 'thinking')
+    .map(p => p.thinking ?? p.text).filter(Boolean).join('\n\n');
+  const content = typeof response?.content === 'string' ? response.content :
+    ctx.extractMessageFromData?.(response, CHAT_COMPLETION_API_TYPE) ||
+    message?.content || response?.choices?.[0]?.text || response?.text ||
+    blocks.filter(p => !p?.thought && p?.type !== 'thinking').map(p => p?.text).filter(Boolean).join('\n\n');
+  const mistral = Array.isArray(message?.content) ? message.content[0]?.thinking : undefined;
+  const reasoning = response?.reasoning ?? message?.reasoning_content ?? message?.reasoning ??
+    (Array.isArray(mistral) ? mistral.map(p => p?.text).filter(Boolean).join('\n\n') : thoughts);
+  return normalizeChannelParts(content, reasoning);
 }
 
 function parsePositiveInt(value: unknown): number | null {
@@ -217,7 +238,7 @@ export class ChatCompletionChannel {
 
     let response: ChatCompletionExtractedData | ChatCompletionStreamFactory;
     try {
-      response = await service.sendRequest(payload, true, signal);
+      response = await service.sendRequest(payload, shouldStream, signal);
     } catch (err) {
       if (signal.aborted) {
         return { content: '', reasoning: '', aborted: true };
@@ -283,7 +304,7 @@ export class ChatCompletionChannel {
       };
     }
 
-    const normalized = normalizeChannelParts(response?.content, response?.reasoning);
+    const normalized = normalizeRawReply(response, ctx);
     if (isEmptyChannelOutput(normalized.content, normalized.reasoning)) {
       throw new Error('模型返回空响应，请重试或检查当前连接配置。');
     }

@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue';
 import type { StagingDiffItem, WorkbenchMessage } from '@/types';
-import { ingestReferenceDocument } from '@/domain/docIngest';
 import { applyTextEdit, computeDiffShrinkWarning } from '@/domain/diffEngine';
 import { isReadResultFoldedInContext } from '@/domain/promptAssembler';
 import type { ActiveQuickPromptChip, WorkbenchStore } from '@/state/workbenchStore';
@@ -33,8 +32,7 @@ const confirmDeleteThread = ref(false);
 
 const isDragOver = ref(false);
 let dragDepth = 0;
-const isParsingAttachment = ref(false);
-const attachmentError = ref<string | null>(null);
+const { isParsingAttachment, attachmentError } = props.store;
 const bubbleApplyFeedback = reactive<
   Record<string, { type: 'info' | 'warn' | 'danger'; text: string }>
 >({});
@@ -134,9 +132,10 @@ function handleBubbleQuickApply(messageId: string): void {
         text: `已安全写入 ${outcome.appliedIds.length} 项提案至酒馆，并已自动留存写前滚动快照（随时可回滚）。`,
       };
     } else if (outcome.status === 'conflict') {
+      const binding = outcome.conflicts.find(c => c.pendingBinding);
       bubbleApplyFeedback[messageId] = {
         type: 'warn',
-        text: `检测到 ${outcome.conflicts.length} 项基线冲突，已暂停整批写入。请点击右侧「🔍 审阅 Diff」处理冲突或强写。`,
+        text: binding?.reason ?? `检测到 ${outcome.conflicts.length} 项基线冲突，已暂停整批写入。请点击右侧「🔍 审阅 Diff」处理冲突或强写。`,
       };
     } else if (outcome.status === 'snapshot_failed') {
       bubbleApplyFeedback[messageId] = {
@@ -162,28 +161,7 @@ function triggerDocFilePicker(): void {
 }
 
 async function ingestSelectedFiles(files: Iterable<File>): Promise<void> {
-  const list = Array.from(files);
-  if (list.length === 0) return;
-  attachmentError.value = null;
-  isParsingAttachment.value = true;
-  const errors: string[] = [];
-  try {
-    for (const file of list) {
-      try {
-        const attachment = await ingestReferenceDocument(file);
-        props.store.addPendingAttachment(attachment);
-      } catch (fileErr) {
-        errors.push(
-          `${file.name}：${fileErr instanceof Error ? fileErr.message : String(fileErr)}`,
-        );
-      }
-    }
-    if (errors.length > 0) {
-      attachmentError.value = errors.join('；');
-    }
-  } finally {
-    isParsingAttachment.value = false;
-  }
+  await props.store.ingestAttachments(Array.from(files));
 }
 
 async function handleDocFileChange(event: Event): Promise<void> {
@@ -322,11 +300,11 @@ async function handleSend(): Promise<void> {
     props.store.isWritingAsset.value ||
     props.store.threadReadError.value !== null ||
     Boolean(props.store.boundAssetBlockReason.value) ||
+    isParsingAttachment.value ||
     !hasPayload
   ) {
     return;
   }
-  await nextTick();
   scrollToBottom(true);
   await props.store.sendUserMessage();
   await nextTick();
@@ -793,6 +771,7 @@ defineExpose({
             type="button"
             class="st-cw-btn st-cw-btn--primary"
             :disabled="
+              isParsingAttachment ||
               (!store.draftInput.value.trim() && store.pendingAttachments.value.length === 0) ||
               !store.generationAvailable.value ||
               store.isWritingAsset.value ||

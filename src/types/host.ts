@@ -256,6 +256,7 @@ export interface SillyTavernContext {
   streamingProcessor?: { isFinished?: boolean; isStopped?: boolean; [key: string]: unknown } | null;
   powerUserSettings?: { persona_description?: string; [key: string]: unknown };
   ChatCompletionService?: ChatCompletionServiceApi;
+  extractMessageFromData?: (data: unknown, activeApi: string) => string;
   chatCompletionSettings?: ChatCompletionSettings;
   getChatCompletionModel?: (settings?: ChatCompletionSettings | null) => string;
   eventSource?: SillyTavernEventSource;

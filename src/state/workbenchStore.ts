@@ -62,6 +62,7 @@ import {
   getUnboundManualProtocolGuide,
 } from '@/domain/cardCatalogBuilder';
 import { DEFAULT_DIAGNOSTICS_MAX_CHARS } from '@/domain/liveFloorDiagnostics';
+import { ingestReferenceDocument, type FileLikeInput } from '@/domain/docIngest';
 import { DEFAULT_READ_MAX_CHARS } from '@/domain/protocolParser';
 import {
   extractEditableTavernHelperState,
@@ -76,6 +77,7 @@ import {
   createRegexScriptFormState,
   createWorldbookEntryFormState,
   deepClone,
+  depthPromptBaseline,
   evaluateSingleOpAgainstFresh,
   findWorldbookEntryKey,
   type CardScriptFormState,
@@ -113,6 +115,7 @@ import {
   type EffectiveMaxTokensInfo,
 } from '@/services/chatCompletionChannel';
 import {
+  continuationScope,
   GenerationRunner,
   type BoundGenerationTarget,
   type ProtocolContinuationConfig,
@@ -485,6 +488,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   const activeThread = ref<ThreadDocument>(createDefaultThread());
   const draftInput = ref('');
   const pendingAttachments = ref<ReferenceDocAttachment[]>([]);
+  const isParsingAttachment = ref(false);
+  const attachmentError = ref<string | null>(null);
+  let attachmentRevision = 0;
   const hostPresetRevision = ref(0);
 
   const isGenerating = ref(false);
@@ -1440,7 +1446,40 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function clearPendingAttachments(): void {
+    attachmentRevision++;
     pendingAttachments.value = [];
+    attachmentError.value = null;
+    isParsingAttachment.value = false;
+  }
+
+  async function ingestAttachments(files: readonly FileLikeInput[]): Promise<void> {
+    if (!files.length || !canMutate() || threadReadError.value || isLoading.value || isWritingAsset.value) return;
+    if (isParsingAttachment.value) {
+      attachmentError.value = '上一批附件正在读取，请完成后再添加。';
+      return;
+    }
+    const revision = ++attachmentRevision;
+    const threadId = activeThread.value.id;
+    const provider = storage;
+    const current = () => !disposed && revision === attachmentRevision &&
+      activeThread.value.id === threadId && storage === provider;
+    attachmentError.value = null;
+    isParsingAttachment.value = true;
+    const errors: string[] = [];
+    try {
+      for (const file of files) {
+        if (!current()) return;
+        try {
+          const attachment = await ingestReferenceDocument(file);
+          if (current()) addPendingAttachment(attachment);
+        } catch (error) {
+          errors.push(file.name + '：' + (error instanceof Error ? error.message : String(error)));
+        }
+      }
+      if (current() && errors.length) attachmentError.value = errors.join('；');
+    } finally {
+      if (revision === attachmentRevision) isParsingAttachment.value = false;
+    }
   }
 
   function toggleMessageReadCollapse(messageId: string): void {
@@ -1522,7 +1561,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       ? { ...loaded.presetProfiles }
       : {};
 
-    const loadedPacks = Array.isArray(loaded.promptPacks) && loaded.promptPacks.length > 0
+    const loadedPacks = Array.isArray(loaded.promptPacks)
       ? loaded.promptPacks.map((pack) => ({
           ...pack,
           quickPrompts: Array.isArray(pack.quickPrompts)
@@ -1595,6 +1634,20 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   // --- Phase 2 Bound Asset Loading & Staging Diff Baseline Check ---
 
+  // Only proposals from the same assistant message may follow its own confirmed first bind.
+  function adoptCreatedBook(thread: ThreadDocument, source: StagingDiffItem, asset: BoundAssetState): void {
+    if (!source.sourceMessageId || !asset.primaryWorldbookName || source.targetAvatar !== asset.avatar) return;
+    const message = thread.messages.find(m => m.id === source.sourceMessageId);
+    const before = continuationScope({ avatar: asset.avatar, primaryWorldbookName: '' }, 'patch');
+    if (message?.continuationScope === before) message.continuationScope = continuationScope(asset, 'patch');
+    for (const sibling of thread.stagingDiff ?? []) {
+      if (sibling.sourceMessageId === source.sourceMessageId && sibling.targetAvatar === asset.avatar &&
+          sibling.op.kind === 'worldbook_add' && sibling.op.worldbookName === '' && !sibling.op.pendingBinding) {
+        sibling.op.worldbookName = asset.primaryWorldbookName;
+      }
+    }
+  }
+
   function recheckStagingDiffAgainstAsset(
     asset: BoundAssetState | null,
     targetThread: ThreadDocument = activeThread.value,
@@ -1606,6 +1659,21 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (!asset || !Array.isArray(list) || list.length === 0) return Promise.resolve();
 
     let changed = false;
+    for (const item of list) {
+      const op = item.op;
+      if (op.kind !== 'worldbook_add' || !op.pendingBinding || item.targetAvatar !== asset.avatar) continue;
+      if (asset.primaryWorldbookStatus === 'loaded' && asset.primaryWorldbookName === op.pendingBinding.name &&
+          asset.worldbookFingerprint === op.pendingBinding.fingerprint) {
+        delete op.pendingBinding;
+        op.worldbookName = asset.primaryWorldbookName;
+        item.status = 'applied';
+        item.selected = false;
+        item.conflictReason = undefined;
+        item.updatedAt = Date.now();
+        adoptCreatedBook(targetThread, item, asset);
+        changed = true;
+      }
+    }
     for (const item of list) {
       if (item.status === 'applied') continue;
       const conflict = evaluateSingleOpAgainstFresh(
@@ -1997,6 +2065,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       if (loaded.status === 'ok') {
         // P1-2: Synchronously clear old asset projection in the exact tick activeThread switches
         clearBoundAssetProjection();
+        if (activeThread.value.id !== loaded.thread.id) clearPendingAttachments();
         activeThread.value = loaded.thread;
         threadsIndex.activeThreadId = loaded.thread.id;
         await loadBoundAssetForActiveThread();
@@ -2012,6 +2081,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   async function loadFromCurrentStorage(): Promise<void> {
+    clearPendingAttachments();
     isLoading.value = true;
     coreReadError.value = null;
     threadReadError.value = null;
@@ -2686,7 +2756,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     activeThread.value = fresh;
     assetLoading.value = true;
     draftInput.value = '';
-    pendingAttachments.value = [];
+    clearPendingAttachments();
     threadReadError.value = null;
     threadActionError.value = null;
     try {
@@ -2802,10 +2872,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     diffId: string,
     updater: (item: StagingDiffItem) => StagingDiffItem,
   ): void {
-    if (!canMutate() || blockIfGenerating('微调待审提案')) return;
+    if (!canMutate() || blockIfWritingAsset('微调待审提案') || blockIfGenerating('微调待审提案')) return;
     const list = ensureStagingDiffArray();
     const idx = list.findIndex((d) => d.id === diffId);
     if (idx < 0) return;
+    const op = list[idx].op;
+    if (op.kind === 'worldbook_add' && op.pendingBinding) return;
     const updated = updater(deepClone(list[idx]));
     updated.updatedAt = Date.now();
     list.splice(idx, 1, updated);
@@ -2847,6 +2919,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       const op = item.op;
       if (op.kind === 'card_field_update') {
         op.expectedBefore = getCardTextField(asset.card, op.field);
+        if (op.depthPromptMeta) op.expectedDepthPromptMeta = depthPromptBaseline(asset.card);
       } else if (op.kind === 'greeting_set_main') {
         op.expectedBefore = getCardTextField(asset.card, 'first_mes');
       } else if (op.kind === 'greeting_update' || op.kind === 'greeting_delete') {
@@ -2858,7 +2931,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         if (asset.primaryWorldbookName) {
           op.worldbookName = asset.primaryWorldbookName;
         } else {
-          delete op.worldbookName;
+          op.worldbookName = '';
         }
       } else if (op.kind === 'worldbook_update') {
         op.worldbookName = asset.primaryWorldbookName;
@@ -2932,7 +3005,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function removeDiffItem(diffId: string): void {
-    if (!canMutate() || blockIfGenerating('移除待审提案')) return;
+    if (!canMutate() || blockIfWritingAsset('移除待审提案') || blockIfGenerating('移除待审提案')) return;
     const list = ensureStagingDiffArray();
     const idx = list.findIndex((d) => d.id === diffId);
     if (idx < 0) return;
@@ -2941,7 +3014,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function clearStagingDiff(onlyApplied = false): void {
-    if (!canMutate() || blockIfGenerating('清空待审提案队列')) return;
+    if (!canMutate() || blockIfWritingAsset('清空待审提案队列') || blockIfGenerating('清空待审提案队列')) return;
     const list = ensureStagingDiffArray();
     activeThread.value.stagingDiff = onlyApplied
       ? list.filter((item) => item.status !== 'applied')
@@ -3003,6 +3076,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         const appliedSet = new Set(outcome.appliedIds);
         for (const item of originThread.stagingDiff!) {
           if (appliedSet.has(item.id)) {
+            if (outcome.createdWorldbookName && item.op.kind === 'worldbook_add' && item.op.worldbookName === '') {
+              adoptCreatedBook(originThread, item, outcome.freshAsset);
+            }
             item.status = 'applied';
             item.selected = false;
             item.conflictReason = undefined;
@@ -3046,9 +3122,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
           }
         }
       } else if (outcome.status === 'conflict') {
-        const conflictMap = new Map(outcome.conflicts.map((c) => [c.diffId, c.reason]));
+        const conflictMap = new Map(outcome.conflicts.map((c) => [c.diffId, c]));
         for (const item of originThread.stagingDiff!) {
-          const reason = conflictMap.get(item.id);
+          const conflict = conflictMap.get(item.id);
+          if (conflict?.pendingBinding && item.op.kind === 'worldbook_add') {
+            item.op.pendingBinding = conflict.pendingBinding;
+          }
+          const reason = conflict?.reason;
           if (reason) {
             item.status = 'conflict';
             item.conflictReason = reason;
@@ -3699,7 +3779,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     clearBoundAssetProjection();
     activeThread.value = fresh;
     draftInput.value = '';
-    pendingAttachments.value = [];
+    clearPendingAttachments();
     await enqueueActiveThreadSave(true);
   }
 
@@ -3726,7 +3806,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       // P1-2: Synchronously clear old bound-card projection in the exact tick activeThread switches
       clearBoundAssetProjection();
       activeThread.value = loaded.thread;
-      pendingAttachments.value = [];
+      clearPendingAttachments();
       threadsIndex.activeThreadId = loaded.thread.id;
       if (loaded.thread.boundCard?.avatar) {
         assetLoading.value = true;
@@ -3783,7 +3863,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     if (activeThread.value.id === threadId || threadsIndex.activeThreadId === threadId) {
       threadReadError.value = null;
-      pendingAttachments.value = [];
+      clearPendingAttachments();
       clearBoundAssetProjection();
       if (threadsIndex.threads.length > 0) {
         const nextId = threadsIndex.threads[0].id;
@@ -3835,6 +3915,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     rawText?: string,
     explicitAttachments?: readonly ReferenceDocAttachment[],
   ): Promise<void> {
+    if (isParsingAttachment.value && rawText === undefined) {
+      threadActionError.value = '正在读取参考文档，请稍后发送。';
+      return;
+    }
     const attachmentsToSend =
       explicitAttachments !== undefined
         ? explicitAttachments.map((a) => ({ ...a }))
@@ -3905,7 +3989,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     if (rawText === undefined) {
       draftInput.value = '';
-      pendingAttachments.value = [];
+      clearPendingAttachments();
     }
 
     const target = createBoundTargetForActiveThread();
@@ -4044,7 +4128,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return;
     }
 
-    const rootUserMessageId = targetMsg.readTurnRootId || createId('cont');
+    const previous = messages[idx - 1];
+    const rootUserMessageId = targetMsg.readTurnRootId ||
+      (previous?.role === 'user' && previous.kind !== 'read_result' ? previous.id : createId('cont'));
     const target = createBoundTargetForActiveThread();
     const protocol = buildProtocolContinuationConfig(rootUserMessageId);
 
@@ -4066,10 +4152,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function editMessage(messageId: string, newContent: string): void {
-    if (!canMutate() || threadReadError.value !== null) return;
+    if (!canMutate() || threadReadError.value !== null || blockIfGenerating('编辑消息')) return;
     const msg = activeThread.value.messages.find((m) => m.id === messageId);
-    if (!msg) return;
+    if (!msg || msg.content === newContent) return;
     msg.content = newContent;
+    delete msg.continuationScope;
+    delete msg.truncatedByLength;
+    delete msg.finishReason;
     if (msg.status === 'error') {
       msg.status = 'done';
     }
@@ -4080,7 +4169,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function deleteMessage(messageId: string): void {
-    if (!canMutate() || threadReadError.value !== null) return;
+    if (!canMutate() || threadReadError.value !== null || blockIfGenerating('删除消息')) return;
     const idx = activeThread.value.messages.findIndex((m) => m.id === messageId);
     if (idx < 0) return;
     activeThread.value.messages.splice(idx, 1);
@@ -4364,7 +4453,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       persistenceQueue.close();
       storage.dispose?.();
       unlockedProtectedScriptKeys.clear();
-      pendingAttachments.value = [];
+      clearPendingAttachments();
       activeCharScriptReloadNotice.value = null;
       isMinimizedPill.value = false;
       auditionReturnBookmark.value = null;
@@ -4496,6 +4585,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     toggleMessageReadCollapse,
     toggleMessageAttachmentCollapse,
     addPendingAttachment,
+    ingestAttachments,
+    attachmentError,
+    isParsingAttachment,
     removePendingAttachment,
     clearPendingAttachments,
     pinMessageToScratchpad,

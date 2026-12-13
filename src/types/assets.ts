@@ -240,6 +240,7 @@ export type PatchOperation =
       expectedBefore: string;
       /** Optional metadata when updating `depth_prompt` (`depth` / `role`) */
       depthPromptMeta?: DepthPromptMetaPatch;
+      expectedDepthPromptMeta?: DepthPromptMetaPatch;
     }
   | {
       kind: 'greeting_set_main';
@@ -266,8 +267,9 @@ export type PatchOperation =
     }
   | {
       kind: 'worldbook_add';
-      /** Target primary worldbook name locked when the op was created (prevents cross-book miswrites after rebind) */
+      /** Empty means explicitly unbound. An absent name is an unverified legacy target. */
       worldbookName?: string;
+      pendingBinding?: WorldbookBindingReceipt;
       fields: Partial<RawWorldbookEntry> & { content: string };
     }
   | {
@@ -418,7 +420,13 @@ export interface SnapshotBackupBundle {
 
 // --- Write Transaction Outcomes ---
 
+export interface WorldbookBindingReceipt {
+  name: string;
+  fingerprint: string;
+}
+
 export interface OpConflictItem {
+  pendingBinding?: WorldbookBindingReceipt;
   diffId: string;
   summary: string;
   reason: string;
@@ -433,6 +441,7 @@ export type AssetWriteOutcome =
       preWriteSnapshotId: string | null;
       freshAsset: BoundAssetState;
       tavernHelperChanged?: boolean;
+      createdWorldbookName?: string;
     }
   | {
       status: 'conflict';

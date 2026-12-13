@@ -396,6 +396,17 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
         </button>
       </div>
 
+      <button
+        v-else-if="message.role === 'assistant' && message.status === 'done' && !message.finishReason && message.continuationScope"
+        type="button"
+        class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+        :disabled="isBusy"
+        title="宿主未返回结束原因。如回复不完整，可从末尾继续。"
+        @click="emit('continue', message.id)"
+      >
+        继续写
+      </button>
+
       <!-- Bubble One-Click Write to SillyTavern Bar (Phase 5A §3.1 item 4) -->
       <div
         v-if="message.role === 'assistant' && linkedDiff && linkedDiff.totalCount > 0"

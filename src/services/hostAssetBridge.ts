@@ -749,7 +749,7 @@ export class HostAssetBridge {
   public async createUniqueWorldbook(
     requestedBaseName: string,
     initialData: RawWorldbookData = { entries: {} },
-    options: { autoSanitize?: boolean } = {},
+    options: { autoSanitize?: boolean; onCreateDispatched?: (name: string) => void } = {},
   ): Promise<{ name: string; worldbook: RawWorldbookData; fingerprint: string }> {
     const rawTrimmed = typeof requestedBaseName === 'string' ? requestedBaseName.trim() : '';
     const sanitizedInput = sanitizeWorldbookName(rawTrimmed);
@@ -809,6 +809,7 @@ export class HostAssetBridge {
 
     this.beginWorldbookWrite(candidate);
     try {
+      options.onCreateDispatched?.(candidate);
       const createResp = await this.fetchImpl('/api/worldinfo/edit', {
         method: 'POST',
         headers: this.buildJsonHeaders(),

@@ -157,6 +157,7 @@ export function normalizeThreadMessages(
     if (typeof msg.protocolNotice === 'string') out.protocolNotice = msg.protocolNotice;
     if (typeof msg.collapsedInContext === 'boolean') out.collapsedInContext = msg.collapsedInContext;
     if (typeof msg.finishReason === 'string' && msg.finishReason.trim()) out.finishReason = msg.finishReason.trim();
+    if (typeof msg.continuationScope === 'string') out.continuationScope = msg.continuationScope;
     if (msg.truncatedByLength === true) out.truncatedByLength = true;
     const attachments = normalizeMessageAttachments(msg.attachments);
     if (attachments) out.attachments = attachments;

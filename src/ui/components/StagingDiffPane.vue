@@ -265,7 +265,7 @@ function getMetadataChanges(item: StagingDiffItem): Array<{ field: string; befor
   const rows: Array<{ field: string; before: string; after: string }> = [];
 
   if (op.kind === 'card_field_update' && op.field === 'depth_prompt' && op.depthPromptMeta) {
-    const currentDp = props.store.boundAsset.value?.card.data?.extensions?.depth_prompt;
+    const currentDp = op.expectedDepthPromptMeta ?? props.store.boundAsset.value?.card.data?.extensions?.depth_prompt;
     if (op.depthPromptMeta.depth !== undefined) {
       rows.push({
         field: 'depth_prompt.depth',
@@ -379,6 +379,7 @@ function getMetadataChanges(item: StagingDiffItem): Array<{ field: string; befor
 }
 
 function canInlineTweak(op: PatchOperation): boolean {
+  if (op.kind === 'worldbook_add' && op.pendingBinding) return false;
   return (
     op.kind !== 'greeting_delete' &&
     op.kind !== 'worldbook_delete' &&
@@ -743,7 +744,7 @@ function getKindLabel(op: PatchOperation): string {
         style="flex-direction: column; align-items: stretch;"
       >
         <div>
-          <strong>检测到基线冲突或写入待核对，已暂停整批落盘：</strong>
+          <strong>以下修改需要核对，确认前请勿重复写入。</strong>
           <ul class="st-cw-conflict-list">
             <li v-for="c in store.lastWriteOutcome.value.conflicts" :key="c.diffId">
               <strong>{{ c.summary }}</strong>：{{ c.reason }}
@@ -771,6 +772,7 @@ function getKindLabel(op: PatchOperation): string {
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
             :disabled="store.isWritingAsset.value || store.isGenerating.value"
+            v-if="!store.lastWriteOutcome.value.conflicts.some(c => c.pendingBinding)"
             @click="handleForceOverwriteConflicts"
           >
             3. 仅对冲突项确认强制覆盖
@@ -950,6 +952,7 @@ function getKindLabel(op: PatchOperation): string {
                 type="button"
                 class="st-cw-btn st-cw-btn--sm"
                 :disabled="store.isGenerating.value"
+                v-if="item.op.kind !== 'worldbook_add' || !item.op.pendingBinding"
                 @click="store.rebaselineDiffItem(item.id)"
               >
                 按当前基线重新核对

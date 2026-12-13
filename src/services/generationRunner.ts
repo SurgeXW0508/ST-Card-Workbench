@@ -98,6 +98,13 @@ export interface ContinueRunParams {
   maxTokensOverride?: number | null;
 }
 
+export function continuationScope(
+  asset: Pick<BoundAssetState, 'avatar' | 'primaryWorldbookName'> | null,
+  mode: AuthoringMode,
+): string {
+  return JSON.stringify([asset?.avatar ?? null, asset?.primaryWorldbookName ?? null, mode]);
+}
+
 export interface GenerationRunState {
   isRunning: boolean;
   boundThreadId: string | null;
@@ -250,13 +257,15 @@ export class GenerationRunner {
     assistantMessage: WorkbenchMessage,
     protocol: ProtocolContinuationConfig,
     hopCount: number,
+    processedChars = 0,
   ): { nextReadMessage: WorkbenchMessage | null } {
+    assistantMessage.continuationScope = continuationScope(protocol.boundAsset, protocol.authoringMode);
     const parsed = parseAssistantProtocolContent(
       assistantMessage.content,
       protocol.authoringMode,
       protocol.boundAsset,
       assistantMessage.id,
-      { unlockedScriptIds: protocol.getUnlockedScriptIds?.() },
+      { processedChars, unlockedScriptIds: protocol.getUnlockedScriptIds?.() },
     );
 
     // 1. Handle <cw_patch>
@@ -270,7 +279,9 @@ export class GenerationRunner {
         target.thread.stagingDiff = [];
       }
       target.thread.stagingDiff.push(...parsed.stagedItems);
-      assistantMessage.patchSummary = `生成 ${parsed.stagedItems.length} 项待审改卡提案`;
+      const pending = target.thread.stagingDiff.filter(item =>
+        item.sourceMessageId === assistantMessage.id && item.status !== 'applied');
+      assistantMessage.patchSummary = '生成 ' + pending.length + ' 项待审改卡提案';
       protocol.onDiffItemsStaged?.(target.thread.id, parsed.stagedItems);
     }
 
@@ -481,6 +492,23 @@ export class GenerationRunner {
    * cleanly with non-empty output, otherwise restores the entire original chain losslessly.
    */
   public startRegenerate(params: RegenerateRunParams): Promise<void> {
+    return this.replaceChain(params, false);
+  }
+
+  public startContinue(params: ContinueRunParams): Promise<void> {
+    const { target, assistantMessage, protocol } = params;
+    const index = target.thread.messages.indexOf(assistantMessage);
+    if (index < 0 || assistantMessage.role !== 'assistant') {
+      return Promise.reject(new Error('未找到原回复'));
+    }
+    if (protocol && assistantMessage.continuationScope !== continuationScope(protocol.boundAsset, protocol.authoringMode)) {
+      assistantMessage.errorMessage = '原回复的卡片、主世界书或创作模式已变化，或旧消息缺少来源。请核对后重新提问。';
+      return Promise.resolve();
+    }
+    return this.replaceChain({ ...params, chainRange: { startIndex: index, endIndex: index + 1 } }, true);
+  }
+
+  private replaceChain(params: RegenerateRunParams, append: boolean): Promise<void> {
     if (this.activeRun) {
       return Promise.reject(new Error('已有生成任务正在进行中'));
     }
@@ -543,13 +571,17 @@ export class GenerationRunner {
             status: 'streaming',
           };
 
-    firstAssistant.content = '';
-    firstAssistant.reasoning = '';
+    const prefix = append ? originalChain[0].content : '';
+    const previousReasoning = append ? originalChain[0].reasoning ?? '' : '';
+    const action = append ? '续写' : '重生成';
+    firstAssistant.content = prefix;
+    firstAssistant.reasoning = previousReasoning;
     firstAssistant.status = 'streaming';
     firstAssistant.errorMessage = undefined;
-    firstAssistant.patchSummary = undefined;
+    firstAssistant.patchSummary = append ? originalChain[0].patchSummary : undefined;
+    firstAssistant.continuationScope = undefined;
     firstAssistant.protocolNotice = undefined;
-    firstAssistant.readTurnRootId = undefined;
+    firstAssistant.readTurnRootId = append ? originalChain[0].readTurnRootId : undefined;
     firstAssistant.finishReason = undefined;
     firstAssistant.truncatedByLength = undefined;
 
@@ -591,6 +623,7 @@ export class GenerationRunner {
         assistantMessage.readTurnRootId = prev.readTurnRootId;
         assistantMessage.patchSummary = prev.patchSummary;
         assistantMessage.protocolNotice = prev.protocolNotice;
+        assistantMessage.continuationScope = prev.continuationScope;
         assistantMessage.finishReason = prev.finishReason;
         assistantMessage.truncatedByLength = prev.truncatedByLength;
         assistantMessage.errorMessage = notice;
@@ -613,6 +646,9 @@ export class GenerationRunner {
     const settlement = (async () => {
       let replaced = false;
       let currentAssistant = firstAssistant;
+      const combinedReasoning = (suffix: string) => currentAssistant === firstAssistant && previousReasoning
+        ? previousReasoning + (suffix ? '\n\n[续写思考]\n' + suffix : '')
+        : suffix;
       let currentPrompts: readonly RolePrompt[] = orderedPrompts;
       let hopCount = 0;
 
@@ -624,10 +660,10 @@ export class GenerationRunner {
             maxTokensOverride,
             onProgress: ({ content, reasoning }) => {
               if (content) {
-                currentAssistant.content = content;
+                currentAssistant.content = (currentAssistant === firstAssistant ? prefix : '') + content;
               }
               if (reasoning) {
-                currentAssistant.reasoning = reasoning;
+                currentAssistant.reasoning = combinedReasoning(reasoning);
               }
             },
           });
@@ -636,17 +672,17 @@ export class GenerationRunner {
             outcome.content.trim().length > 0 || outcome.reasoning.trim().length > 0;
 
           if (controller.signal.aborted || outcome.aborted) {
-            restoreOriginalChain('重生成已停止，已保留原有回复。');
+            restoreOriginalChain(action + '已停止，已保留原有回复。');
             return;
           }
 
-          if (!hasNonEmptyOutput) {
-            restoreOriginalChain('重生成返回空响应，已保留原有回复。');
+          if (!hasNonEmptyOutput || (append && currentAssistant === firstAssistant && !outcome.content.trim())) {
+            restoreOriginalChain(action + '返回空响应，已保留原有回复。');
             return;
           }
 
-          currentAssistant.content = outcome.content;
-          currentAssistant.reasoning = outcome.reasoning;
+          currentAssistant.content = (currentAssistant === firstAssistant ? prefix : '') + outcome.content;
+          currentAssistant.reasoning = combinedReasoning(outcome.reasoning);
           currentAssistant.status = 'done';
           currentAssistant.errorMessage = undefined;
           currentAssistant.finishReason = outcome.finishReason;
@@ -664,6 +700,7 @@ export class GenerationRunner {
             currentAssistant,
             protocol,
             hopCount,
+            currentAssistant === firstAssistant ? prefix.length : 0,
           );
 
           if (!nextReadMessage) {
@@ -673,7 +710,7 @@ export class GenerationRunner {
           }
 
           if (controller.signal.aborted) {
-            restoreOriginalChain('重生成已停止，已保留原有回复。');
+            restoreOriginalChain(action + '已停止，已保留原有回复。');
             return;
           }
 
@@ -704,206 +741,17 @@ export class GenerationRunner {
         const reason = err instanceof Error ? err.message : String(err);
         restoreOriginalChain(
           controller.signal.aborted
-            ? '重生成已停止，已保留原有回复。'
-            : `重生成失败（${reason}），已保留原有回复。`,
+            ? action + '已停止，已保留原有回复。'
+            : `${action}失败（${reason}），已保留原有回复。`,
         );
       } finally {
         const hadSideSave = regenOverlay.sideSaveTriggered;
         if (this.activeRegenerate === regenOverlay) {
           this.activeRegenerate = null;
         }
-        if (replaced || hadSideSave) {
+        if (replaced || hadSideSave || append) {
           await this.persistBoundThreadAndIndex(target);
         }
-      }
-    })();
-
-    const record: ActiveRunRecord = {
-      controller,
-      boundThreadId: target.thread.id,
-      settlement: settlement.finally(() => {
-        if (this.activeRun === record) {
-          this.activeRun = null;
-          this.emitState();
-        }
-      }),
-    };
-
-    this.activeRun = record;
-    this.emitState();
-
-    return record.settlement;
-  }
-
-  /**
-   * Phase 5A (§3.1 item 1): Lossless one-click continuation for a length-truncated assistant message.
-   * Appends the newly generated suffix directly onto `assistantMessage.content` (healing split prose or
-   * truncated `<cw_patch>` / `<cw_read>` JSON blocks), restores the original message cleanly on error/empty,
-   * and re-parses protocol blocks without duplicating previously staged diff items from this message.
-   */
-  public startContinue(params: ContinueRunParams): Promise<void> {
-    if (this.activeRun) {
-      return Promise.reject(new Error('已有生成任务正在进行中'));
-    }
-
-    const { target, assistantMessage, orderedPrompts, protocol, maxTokensOverride } = params;
-    const targetIdx = target.thread.messages.findIndex((m) => m.id === assistantMessage.id);
-    if (targetIdx < 0) {
-      return Promise.reject(new Error('未在当前会话中找到待续写的消息'));
-    }
-
-    const controller = new AbortController();
-    const originalSnapshot: WorkbenchMessage = { ...assistantMessage };
-    const originalStagingDiff: StagingDiffItem[] | undefined = Array.isArray(target.thread.stagingDiff)
-      ? deepClone(target.thread.stagingDiff)
-      : undefined;
-
-    assistantMessage.status = 'streaming';
-    assistantMessage.errorMessage = undefined;
-
-    const restoreOriginal = (notice: string): void => {
-      assistantMessage.content = originalSnapshot.content;
-      assistantMessage.reasoning = originalSnapshot.reasoning;
-      assistantMessage.status =
-        originalSnapshot.status && originalSnapshot.status !== 'streaming'
-          ? originalSnapshot.status
-          : 'done';
-      assistantMessage.finishReason = originalSnapshot.finishReason;
-      assistantMessage.truncatedByLength = originalSnapshot.truncatedByLength;
-      assistantMessage.protocolNotice = originalSnapshot.protocolNotice;
-      assistantMessage.patchSummary = originalSnapshot.patchSummary;
-      assistantMessage.errorMessage = notice;
-      if (originalStagingDiff !== undefined) {
-        target.thread.stagingDiff = deepClone(originalStagingDiff);
-      }
-    };
-
-    const settlement = (async () => {
-      try {
-        const outcome = await this.channel.generate({
-          orderedPrompts,
-          signal: controller.signal,
-          maxTokensOverride,
-          onProgress: ({ content, reasoning }) => {
-            if (content) {
-              assistantMessage.content = `${originalSnapshot.content}${content}`;
-            }
-            if (reasoning) {
-              assistantMessage.reasoning = originalSnapshot.reasoning
-                ? `${originalSnapshot.reasoning}\n\n[续写思考]\n${reasoning}`
-                : reasoning;
-            }
-          },
-        });
-
-        if (controller.signal.aborted || outcome.aborted) {
-          assistantMessage.status = 'stopped';
-          assistantMessage.errorMessage = undefined;
-          return;
-        }
-
-        if (!outcome.content.trim() && !outcome.reasoning.trim()) {
-          restoreOriginal('续写返回空响应，已保留原截断内容。');
-          return;
-        }
-
-        assistantMessage.content = `${originalSnapshot.content}${outcome.content}`;
-        if (outcome.reasoning) {
-          assistantMessage.reasoning = originalSnapshot.reasoning
-            ? `${originalSnapshot.reasoning}\n\n[续写思考]\n${outcome.reasoning}`
-            : outcome.reasoning;
-        }
-        assistantMessage.status = 'done';
-        assistantMessage.errorMessage = undefined;
-        assistantMessage.finishReason = outcome.finishReason;
-        assistantMessage.truncatedByLength = outcome.truncatedByLength ? true : undefined;
-
-        if (!protocol) {
-          return;
-        }
-
-        // Replace any previously staged pending items from THIS truncated message before re-parsing
-        // the now-completed combined text, avoiding duplicates while healing previously truncated `<cw_patch>`.
-        if (Array.isArray(target.thread.stagingDiff)) {
-          target.thread.stagingDiff = target.thread.stagingDiff.filter(
-            (item) => !(item.sourceMessageId === assistantMessage.id && item.status !== 'applied'),
-          );
-        }
-        assistantMessage.protocolNotice = undefined;
-        assistantMessage.patchSummary = undefined;
-
-        let currentAssistant = assistantMessage;
-        let hopCount = 0;
-
-        while (true) {
-          const { nextReadMessage } = this.processSettledAssistantProtocol(
-            target,
-            currentAssistant,
-            protocol,
-            hopCount,
-          );
-          if (!nextReadMessage || controller.signal.aborted) {
-            break;
-          }
-
-          hopCount++;
-          const nextAssistant: WorkbenchMessage = {
-            id: generateSafeId('msg'),
-            role: 'assistant',
-            kind: 'chat',
-            content: '',
-            reasoning: '',
-            readTurnRootId: protocol.turnRootUserMessageId,
-            createdAt: Date.now(),
-            status: 'streaming',
-          };
-
-          const insertPos = target.thread.messages.findIndex((m) => m.id === currentAssistant.id) + 1;
-          target.thread.messages.splice(insertPos, 0, nextReadMessage, nextAssistant);
-          target.thread.updatedAt = Date.now();
-          await this.persistBoundThreadAndIndex(target);
-
-          if (controller.signal.aborted) {
-            nextAssistant.status = 'stopped';
-            break;
-          }
-
-          const historyBeforeNext = target.thread.messages.slice(0, insertPos + 1);
-          const hopPrompts = protocol.buildHopPrompts(
-            historyBeforeNext,
-            protocol.turnRootUserMessageId,
-          );
-          const hopOutcome = await this.channel.generate({
-            orderedPrompts: hopPrompts,
-            signal: controller.signal,
-            maxTokensOverride,
-            onProgress: ({ content, reasoning }) => {
-              if (content) nextAssistant.content = content;
-              if (reasoning) nextAssistant.reasoning = reasoning;
-            },
-          });
-
-          if (controller.signal.aborted || hopOutcome.aborted) {
-            nextAssistant.status = 'stopped';
-            break;
-          }
-          nextAssistant.content = hopOutcome.content;
-          nextAssistant.reasoning = hopOutcome.reasoning;
-          nextAssistant.status = 'done';
-          nextAssistant.finishReason = hopOutcome.finishReason;
-          nextAssistant.truncatedByLength = hopOutcome.truncatedByLength ? true : undefined;
-          currentAssistant = nextAssistant;
-        }
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        restoreOriginal(
-          controller.signal.aborted
-            ? '续写已停止，已保留原截断内容。'
-            : `续写失败（${reason}），已保留原截断内容。`,
-        );
-      } finally {
-        target.thread.updatedAt = Date.now();
-        await this.persistBoundThreadAndIndex(target);
       }
     })();
 

@@ -73,6 +73,8 @@ export interface WorkbenchMessage {
   finishReason?: string;
   /** True when response ended due to output length limit (`finish_reason === 'length' | 'max_tokens'`) */
   truncatedByLength?: boolean;
+  /** Immutable generation target used to validate an appended protocol fragment. */
+  continuationScope?: string;
   /** Local reference documents attached to a user turn */
   attachments?: ReferenceDocAttachment[];
 }

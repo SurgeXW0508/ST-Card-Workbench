@@ -1247,13 +1247,35 @@ describe('Phase 5A — UI Component Verification (Blueprints, Manuals, 4-State S
       onQuickApplyDiff: onQuickApply,
     });
     expect(msgView.text()).toContain('一键续写');
-    expect(msgView.text()).toContain('一键写入酒馆 (2项)');
-    expect(msgView.text()).toContain('含字数大幅缩水项');
+    expect(msgView.text()).toContain('直接写入 2 项（可回滚）');
+    expect(msgView.text()).toContain('含大幅缩水项');
     msgView.findButton('一键续写')!.click();
     expect(onContinue).toHaveBeenCalledWith('m_trunc');
-    msgView.findButton('一键写入酒馆')!.click();
-    expect(onQuickApply).toHaveBeenCalledWith('m_trunc');
+    // Phase 6 §3.4: Direct write is disabled when shrink warning is present
+    const blockedQuickBtn = msgView.findButton('直接写入 2 项（可回滚）')!;
+    expect(blockedQuickBtn.disabled).toBe(true);
     msgView.unmount();
+
+    // When no shrink warning or conflicts exist, direct write emits quick-apply-diff
+    const safeMsgView = mountComponent(MessageItem, {
+      message: truncMsg,
+      isBusy: false,
+      hasBoundCard: true,
+      linkedDiff: {
+        totalCount: 2,
+        pendingCount: 2,
+        appliedCount: 0,
+        conflictCount: 0,
+        hasShrinkWarning: false,
+      },
+      onContinue,
+      onQuickApplyDiff: onQuickApply,
+    });
+    const safeQuickBtn = safeMsgView.findButton('直接写入 2 项（可回滚）')!;
+    expect(safeQuickBtn.disabled).toBe(false);
+    safeQuickBtn.click();
+    expect(onQuickApply).toHaveBeenCalledWith('m_trunc');
+    safeMsgView.unmount();
 
     const onToggleRead = vi.fn();
     const readMsg: WorkbenchMessage = {
@@ -1271,7 +1293,7 @@ describe('Phase 5A — UI Component Verification (Blueprints, Manuals, 4-State S
       isReadFolded: false,
       onToggleReadCollapse: onToggleRead,
     });
-    expect(readView.text()).toContain('上下文: 完整保留');
+    expect(readView.text()).toContain('上下文：完整保留');
     readView.findButton('折叠出上下文')!.click();
     expect(onToggleRead).toHaveBeenCalledWith('m_read');
     readView.unmount();

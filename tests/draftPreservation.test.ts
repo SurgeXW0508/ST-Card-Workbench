@@ -160,8 +160,8 @@ describe('§2.7 Unsaved Asset Editor Draft Preservation across Tab Switches & La
     expect(store.hasUnsavedAssetDrafts.value).toBe(true);
     expect(store.assetEditorDraft.cardDraft.description).toBe('Unsaved Draft Text for Alice');
 
-    // 2. Switch right tab: Assets -> Diff -> Assets (dual-pane)
-    findButtonByText('Diff').click();
+    // 2. Switch right tab: Assets -> 提案 -> Assets (dual-pane)
+    findButtonByText('提案').click();
     await flushUi();
     findButtonByText('资产').click();
     await flushUi();
@@ -169,7 +169,9 @@ describe('§2.7 Unsaved Asset Editor Draft Preservation across Tab Switches & La
     expect((await waitForDescriptionTextarea()).value).toBe('Unsaved Draft Text for Alice');
     expect(store.hasUnsavedAssetDrafts.value).toBe(true);
 
-    // 3. Toggle desktop layout: Full Dual-Pane -> Side Docked Drawer -> open Assets tab -> back to Full Dual-Pane
+    // 3. Toggle desktop layout via layout dropdown: Full Dual-Pane -> Side Docked Drawer -> open Assets tab -> back to Full Dual-Pane
+    findButtonByText('布局').click();
+    await flushUi();
     findButtonByText('侧边停靠').click();
     await flushUi();
     expect(store.layoutMode.value).toBe('docked');
@@ -186,7 +188,9 @@ describe('§2.7 Unsaved Asset Editor Draft Preservation across Tab Switches & La
     await flushUi();
     expect((await waitForDescriptionTextarea()).value).toBe('Unsaved Draft Text for Alice');
 
-    // Toggle back to Full Dual-Pane
+    // Toggle back to Full Dual-Pane via layout dropdown
+    findButtonByText('停靠').click();
+    await flushUi();
     findButtonByText('全屏双栏').click();
     await flushUi();
     expect(store.layoutMode.value).toBe('full');
@@ -350,8 +354,8 @@ describe('§2.7 Unsaved Asset Editor Draft Preservation across Tab Switches & La
     await flushUi();
     expect(store.hasUnsavedAssetDrafts.value).toBe(true);
 
-    // 2. Switch to Diff tab and click Apply -> MUST be intercepted by unsaved guard banner with ZERO writes
-    findButton('Diff').click();
+    // 2. Switch to 提案 tab and click Apply -> MUST be intercepted by unsaved guard banner with ZERO writes
+    findButton('提案').click();
     await flushUi(10);
     findButton('应用选中项').click();
     await flushUi();
@@ -605,7 +609,9 @@ describe('§2.7 Unsaved Asset Editor Draft Preservation across Tab Switches & La
     store.assetEditorDraft.rxDraftForm.replaceString = 'Unsaved Regex Replacement';
     await flushUi();
 
-    findButton('角色卡').click();
+    Array.from(mountEl.querySelectorAll<HTMLButtonElement>('.st-cw-subtab'))
+      .find((b) => (b.textContent ?? '').includes('角色卡'))!
+      .click();
     await flushUi();
     findButton('放弃未保存修改').click();
     await flushUi();
@@ -963,7 +969,9 @@ describe('§2.7 Unsaved Asset Editor Draft Preservation across Tab Switches & La
     diskCards.get('Alice.png')!.data!.extensions!.world = 'WB_B';
 
     // Save a clean Card field (triggers same-card asset refresh to WB_B while keeping worldbook draft!)
-    findButton('角色卡').click();
+    Array.from(mountEl.querySelectorAll<HTMLButtonElement>('.st-cw-subtab'))
+      .find((b) => (b.textContent ?? '').includes('角色卡'))!
+      .click();
     await flushUi();
     store.assetEditorDraft.cardDraft.creator = 'Author1';
     await flushUi();
@@ -1017,7 +1025,9 @@ describe('§2.7 Unsaved Asset Editor Draft Preservation across Tab Switches & La
 
     // Externally rebind to WB_B (which also has uid=0) and trigger same-card refresh via Card save
     diskCards.get('Alice.png')!.data!.extensions!.world = 'WB_B';
-    findButton('角色卡').click();
+    Array.from(mountEl.querySelectorAll<HTMLButtonElement>('.st-cw-subtab'))
+      .find((b) => (b.textContent ?? '').includes('角色卡'))!
+      .click();
     await flushUi();
     store.assetEditorDraft.cardDraft.creator = 'Author2';
     await flushUi();
@@ -1044,7 +1054,9 @@ describe('§2.7 Unsaved Asset Editor Draft Preservation across Tab Switches & La
 
     // --- Scenario C: External unbind (world = '') must NOT silently drop the dirty draft; editor stays visible & save hits conflict ---
     diskCards.get('Alice.png')!.data!.extensions!.world = '';
-    findButton('角色卡').click();
+    Array.from(mountEl.querySelectorAll<HTMLButtonElement>('.st-cw-subtab'))
+      .find((b) => (b.textContent ?? '').includes('角色卡'))!
+      .click();
     await flushUi();
     store.assetEditorDraft.cardDraft.creator = 'Author3';
     await flushUi();

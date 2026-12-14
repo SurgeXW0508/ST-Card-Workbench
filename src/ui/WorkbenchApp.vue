@@ -3,17 +3,23 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import type {
   AssetSubTab,
   ConfigSubTab,
+  DockedWidthPreset,
   WorkbenchRightTab,
   WorkbenchTab,
 } from '@/types';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 import CardPickerModal from './components/CardPickerModal.vue';
 import ChatPane from './components/ChatPane.vue';
+import CompatAndBudgetPane from './components/CompatAndBudgetPane.vue';
 import PresetLensPane from './components/PresetLensPane.vue';
 import PromptPacksPane from './components/PromptPacksPane.vue';
 import ScratchpadPane from './components/ScratchpadPane.vue';
+import StorageAndBackupPane from './components/StorageAndBackupPane.vue';
+import ActionMenu, { type ActionMenuItem } from './components/shared/ActionMenu.vue';
+import NoticeStack, { type NoticeStackAction, type NoticeStackItem } from './components/shared/NoticeStack.vue';
+import SplitPane from './components/shared/SplitPane.vue';
 
-// Lazy-loaded heavy Phase 2, Phase 3 & Phase 4 panes (pay at point of use, deterministic [name].chunk.js)
+// Lazy-loaded heavy feature panes (pay at point of use, deterministic [name].chunk.js)
 const AssetsWorkspacePane = defineAsyncComponent(
   () => import('./components/AssetsWorkspacePane.vue'),
 );
@@ -44,8 +50,13 @@ const emit = defineEmits<{
 const isMobileViewport = ref(false);
 const activeSingleTab = ref<WorkbenchTab>('chat');
 const activeRightTab = ref<WorkbenchRightTab>('assets');
-const activeConfigSubTab = ref<ConfigSubTab>('packs');
+const activeConfigSubTab = ref<ConfigSubTab>('preset');
 const showCardPicker = ref(false);
+
+// Docked drawer custom drag resize (transient pixel override + preset snapping)
+const isDockDragging = ref(false);
+const customDockedWidthPx = ref<number | null>(null);
+
 interface GuardUnsavedOptions {
   checkDirty?: () => boolean;
   onDiscard?: () => void;
@@ -148,6 +159,50 @@ function handleKeydown(ev: KeyboardEvent): void {
   handleRequestClose();
 }
 
+// Docked-drawer left edge drag resize (§4.1 & §5.6: listeners active ONLY while dragging)
+function cleanupDockResizeListeners(): void {
+  if (typeof window === 'undefined') return;
+  window.removeEventListener('pointermove', onDockPointerMove);
+  window.removeEventListener('pointerup', onDockPointerUp);
+  window.removeEventListener('pointercancel', onDockPointerUp);
+}
+
+function onDockPointerMove(event: PointerEvent): void {
+  if (!isDockDragging.value || typeof window === 'undefined') return;
+  const maxW = Math.max(420, Math.floor(window.innerWidth * 0.72));
+  const nextW = Math.max(360, Math.min(maxW, Math.round(window.innerWidth - event.clientX)));
+  customDockedWidthPx.value = nextW;
+}
+
+function onDockPointerUp(): void {
+  if (!isDockDragging.value) return;
+  isDockDragging.value = false;
+  cleanupDockResizeListeners();
+  const w = customDockedWidthPx.value;
+  if (w !== null) {
+    const preset: DockedWidthPreset = w <= 460 ? 'compact' : w >= 660 ? 'wide' : 'standard';
+    props.store.setDockedWidthPreset(preset);
+  }
+}
+
+function handleDockEdgePointerDown(event: PointerEvent): void {
+  if (event.button !== 0 || isMobileViewport.value || props.store.layoutMode.value !== 'docked') {
+    return;
+  }
+  event.preventDefault();
+  isDockDragging.value = true;
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pointermove', onDockPointerMove);
+    window.addEventListener('pointerup', onDockPointerUp);
+    window.addEventListener('pointercancel', onDockPointerUp);
+  }
+}
+
+function handleDockEdgeDblClick(): void {
+  customDockedWidthPx.value = null;
+  props.store.setDockedWidthPreset('standard');
+}
+
 onMounted(() => {
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     mediaQueryList = window.matchMedia('(max-width: 1023px)');
@@ -158,6 +213,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  isDockDragging.value = false;
+  cleanupDockResizeListeners();
   if (mediaQueryList) {
     mediaQueryList.removeEventListener('change', handleViewportChange);
     mediaQueryList = null;
@@ -169,7 +226,7 @@ const isDualPane = computed(
   () => !isMobileViewport.value && props.store.layoutMode.value === 'full',
 );
 
-// Lazy activation + v-show keep-alive for Assets/Diff/Preview/Audition tabs (§2.4 & §2.7)
+// Lazy activation + v-show keep-alive for Assets/Diff/Preview/Audition tabs
 const hasOpenedAssetsPane = ref(false);
 const hasOpenedDiffPane = ref(false);
 const hasOpenedPreviewPane = ref(false);
@@ -210,6 +267,18 @@ watch(
     if (prev === 'full' && next === 'docked' && activeRightTab.value === 'audition') {
       activeSingleTab.value = 'audition';
     }
+    if (next === 'full') {
+      customDockedWidthPx.value = null;
+    }
+  },
+);
+
+watch(
+  () => props.store.dockedWidthPreset.value,
+  () => {
+    if (!isDockDragging.value) {
+      customDockedWidthPx.value = null;
+    }
   },
 );
 
@@ -222,6 +291,17 @@ const overlayModeClass = computed(() => {
     ];
   }
   return 'st-cw-overlay--full';
+});
+
+const dockedOverlayStyle = computed(() => {
+  if (
+    !isMobileViewport.value &&
+    props.store.layoutMode.value === 'docked' &&
+    customDockedWidthPx.value !== null
+  ) {
+    return { '--st-cw-dock-custom-w': `${customDockedWidthPx.value}px` };
+  }
+  return undefined;
 });
 
 const isMinimized = computed(() => props.store.isMinimizedPill.value);
@@ -242,13 +322,157 @@ const minimizedPillLabel = computed(() => {
   return `写卡工作台${floorSuffix}`;
 });
 
-function toggleDesktopLayout(): void {
-  const next = props.store.layoutMode.value === 'full' ? 'docked' : 'full';
-  if (next === 'full' && activeSingleTab.value !== 'chat') {
-    activeRightTab.value = activeSingleTab.value;
+// Layout dropdown menu items (Phase 6 §4.1: docked width presets folded into layout menu)
+const layoutMenuItems = computed<ActionMenuItem[]>(() => {
+  const isDocked = props.store.layoutMode.value === 'docked';
+  const preset = props.store.dockedWidthPreset.value;
+  return [
+    {
+      id: 'layout_full',
+      label: '◫ 全屏双栏',
+      checked: !isDocked,
+    },
+    {
+      id: 'layout_docked',
+      label: '◧ 侧边停靠',
+      checked: isDocked,
+    },
+    {
+      id: 'dock_compact',
+      label: '停靠宽度：紧凑',
+      checked: isDocked && preset === 'compact',
+      separatorBefore: true,
+    },
+    {
+      id: 'dock_standard',
+      label: '停靠宽度：标准',
+      checked: isDocked && preset === 'standard',
+    },
+    {
+      id: 'dock_wide',
+      label: '停靠宽度：宽展',
+      checked: isDocked && preset === 'wide',
+    },
+    {
+      id: 'dock_minimize',
+      label: '⇥ 收折浮标',
+      disabled: !isDocked,
+      separatorBefore: true,
+    },
+  ];
+});
+
+function handleLayoutMenuSelect(id: string): void {
+  switch (id) {
+    case 'layout_full':
+      if (props.store.layoutMode.value === 'docked') {
+        if (activeSingleTab.value !== 'chat') {
+          activeRightTab.value = activeSingleTab.value;
+        }
+        props.store.setLayoutMode('full');
+      }
+      break;
+    case 'layout_docked':
+      if (props.store.layoutMode.value !== 'docked') {
+        props.store.setLayoutMode('docked');
+      }
+      break;
+    case 'dock_compact':
+      props.store.setLayoutMode('docked');
+      props.store.setDockedWidthPreset('compact');
+      break;
+    case 'dock_standard':
+      props.store.setLayoutMode('docked');
+      props.store.setDockedWidthPreset('standard');
+      break;
+    case 'dock_wide':
+      props.store.setLayoutMode('docked');
+      props.store.setDockedWidthPreset('wide');
+      break;
+    case 'dock_minimize':
+      props.store.setMinimizedPill(true);
+      break;
   }
-  props.store.setLayoutMode(next);
 }
+
+function handleSplitCommit(payload: {
+  splitRatio: number;
+  collapsedPane: 'none' | 'left' | 'right';
+}): void {
+  props.store.updateUiPrefs(payload);
+}
+
+// Consolidated Global Notice Stack (§4.1)
+const globalNotices = computed<NoticeStackItem[]>(() => {
+  const list: NoticeStackItem[] = [];
+  if (pendingGuardedAction.value) {
+    list.push({
+      id: 'unsaved-draft-guard',
+      level: 'warn',
+      priority: 0,
+      message: pendingGuardedAction.value.message,
+      actions: [
+        {
+          label: '丢弃并继续',
+          variant: 'danger',
+          onClick: () => void confirmPendingGuardedAction(),
+        },
+        {
+          label: '返回编辑',
+          onClick: cancelPendingGuardedAction,
+        },
+      ],
+    });
+  }
+  if (
+    !props.store.isLoading.value &&
+    !props.store.isCoreReadOnly.value &&
+    props.store.saveStatus.value === 'error' &&
+    props.store.lastSaveError.value
+  ) {
+    list.push({
+      id: 'save-error',
+      level: 'danger',
+      priority: 1,
+      message: `自动保存失败（未落盘修改已保留，稍后将重试）：${props.store.lastSaveError.value}`,
+      actions: [
+        {
+          label: '立即重试保存',
+          onClick: () => void props.store.flushSaves(),
+        },
+      ],
+    });
+  }
+  if (
+    !props.store.isLoading.value &&
+    !props.store.isCoreReadOnly.value &&
+    props.store.activeCharScriptReloadNotice.value
+  ) {
+    const actions: NoticeStackAction[] = [];
+    if (props.store.isBoundCardInLiveAudition.value) {
+      actions.push({
+        label: '⚡ 重载脚本并刷新试演',
+        variant: 'primary',
+        disabled:
+          props.store.isWritingAsset.value || props.store.hostLiveChat.value.isHostGenerating,
+        onClick: handleReloadScriptsFromBanner,
+      });
+    }
+    actions.push({
+      label: '我知道了',
+      variant: 'ghost',
+      onClick: () => props.store.dismissActiveCharScriptReloadNotice(),
+    });
+    list.push({
+      id: 'script-reload',
+      level: 'warn',
+      priority: 2,
+      message: `⚠️ ${props.store.activeCharScriptReloadNotice.value}`,
+      actions,
+    });
+  }
+  return list;
+});
 
 function openTab(tab: WorkbenchTab, configSub?: ConfigSubTab): void {
   if (configSub) {
@@ -302,6 +526,16 @@ function handleReloadScriptsFromBanner(): void {
   });
 }
 
+function handleCardCreatedInModal(): void {
+  // Phase 6 §2: Creating a new card from current conversation stays on Chat page.
+  if (!isDualPane.value) {
+    activeSingleTab.value = 'chat';
+  }
+  setTimeout(() => {
+    chatPaneRef.value?.focusComposer();
+  }, 0);
+}
+
 function handleInsertToChat(text: string): void {
   const current = props.store.draftInput.value;
   props.store.draftInput.value = current.trim()
@@ -346,32 +580,9 @@ const saveStatusLabel = computed(() => {
 
 const boundCardLabel = computed(() => {
   const b = props.store.activeThread.value.boundCard;
-  if (!b?.avatar) return '未绑卡 · 自由脑暴';
+  if (!b?.avatar) return '选择角色卡';
   if (b.missing) return `⚠️ 卡缺失：${b.displayName}`;
   return `🃏 ${b.displayName}`;
-});
-
-const topBudgetLabel = computed(() => {
-  const tokens = props.store.assembledPreview.value.estimatedTokens;
-  const tokStr = tokens >= 1000 ? `~${(tokens / 1000).toFixed(1)}k` : `~${tokens}`;
-  const maxInfo = props.store.effectiveMaxTokensInfo.value;
-  const maxPart =
-    maxInfo.effectiveMaxTokens !== null
-      ? `max ${maxInfo.effectiveMaxTokens}${maxInfo.isOverridden ? '*' : ''}`
-      : 'max 宿主';
-  const unlimitedPart = props.store.contextBudget.value.unlimitedPassThrough ? ' · ∞' : '';
-  return `${tokStr} tok · ${maxPart}${unlimitedPart}`;
-});
-
-const topBudgetTooltip = computed(() => {
-  const maxInfo = props.store.effectiveMaxTokensInfo.value;
-  const maxDetail = maxInfo.isOverridden
-    ? `输出上限覆写为 ${maxInfo.effectiveMaxTokens}（宿主默认 ${maxInfo.hostMaxTokens ?? '未读取'}，仅作用于工作台请求）`
-    : `输出上限跟随宿主当前连接（${maxInfo.hostMaxTokens ?? '未读取'}）`;
-  const unlimitedDetail = props.store.contextBudget.value.unlimitedPassThrough
-    ? '；已开启无上限透传模式'
-    : '';
-  return `预计输入约 ${props.store.assembledPreview.value.estimatedTokens} tokens；${maxDetail}${unlimitedDetail}`;
 });
 </script>
 
@@ -401,12 +612,25 @@ const topBudgetTooltip = computed(() => {
     v-show="!isMinimized"
     class="st-cw-overlay"
     :class="overlayModeClass"
+    :style="dockedOverlayStyle"
     role="dialog"
     aria-modal="true"
     aria-label="写卡工作台"
   >
+    <!-- Docked Left-Edge Drag Resize Handle (§4.1) -->
+    <div
+      v-if="!isMobileViewport && store.layoutMode.value === 'docked'"
+      class="st-cw-dock-edge-handle"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="拖动调整侧边停靠抽屉宽度（双击恢复标准宽度）"
+      title="拖动调整抽屉宽度 · 双击恢复标准宽度"
+      @pointerdown="handleDockEdgePointerDown"
+      @dblclick="handleDockEdgeDblClick"
+    />
+
     <div class="st-cw-shell">
-      <!-- Top Bar -->
+      <!-- Streamlined Top Bar (§4.1: Card pill, save status, external mod | Refresh, Layout dropdown, Close) -->
       <header class="st-cw-header">
         <div class="st-cw-brand">
           <span class="st-cw-brand-icon" aria-hidden="true">
@@ -423,33 +647,11 @@ const topBudgetTooltip = computed(() => {
               'st-cw-btn--danger': Boolean(store.activeThread.value.boundCard?.missing),
             }"
             :disabled="store.isWritingAsset.value"
-            :title="store.activeThread.value.boundCard?.avatar || '点击绑定已有角色卡或新建角色卡'"
+            :title="store.activeThread.value.boundCard?.avatar || '选择角色卡或新建角色卡'"
             @click="handleOpenCardPicker"
           >
             {{ boundCardLabel }}
           </button>
-
-          <span
-            v-if="!store.isLoading.value && !store.isCoreReadOnly.value"
-            class="st-cw-badge st-cw-top-budget-badge"
-            :class="{
-              'st-cw-badge--warn': store.contextBudget.value.unlimitedPassThrough,
-              'st-cw-badge--accent':
-                !store.contextBudget.value.unlimitedPassThrough &&
-                store.effectiveMaxTokensInfo.value.isOverridden,
-            }"
-            :title="topBudgetTooltip"
-          >
-            {{ topBudgetLabel }}
-          </span>
-
-          <span
-            v-if="store.boundAsset.value?.externalModified"
-            class="st-cw-badge st-cw-badge--warn"
-            :title="store.boundAsset.value.externalModifiedReason"
-          >
-            外部已修改，建议刷新
-          </span>
 
           <span
             v-if="saveStatusLabel"
@@ -461,6 +663,14 @@ const topBudgetTooltip = computed(() => {
             :title="store.coreReadError.value || store.lastSaveError.value || undefined"
           >
             {{ saveStatusLabel }}
+          </span>
+
+          <span
+            v-if="store.boundAsset.value?.externalModified"
+            class="st-cw-badge st-cw-badge--warn"
+            :title="store.boundAsset.value.externalModifiedReason"
+          >
+            外部已修改，建议刷新
           </span>
         </div>
 
@@ -476,52 +686,6 @@ const topBudgetTooltip = computed(() => {
             🔄 刷新
           </button>
 
-          <!-- Desktop Docked Width Presets & Collapse-to-Edge-Pill (§1.2 item 2) -->
-          <div
-            v-if="!isMobileViewport && store.layoutMode.value === 'docked'"
-            class="st-cw-dock-widths"
-            role="group"
-            aria-label="侧边停靠宽度档位"
-          >
-            <button
-              type="button"
-              class="st-cw-dock-width-btn"
-              :class="{ 'st-cw-dock-width-btn--active': store.dockedWidthPreset.value === 'compact' }"
-              title="紧凑停靠宽度"
-              @click="store.setDockedWidthPreset('compact')"
-            >
-              紧凑
-            </button>
-            <button
-              type="button"
-              class="st-cw-dock-width-btn"
-              :class="{ 'st-cw-dock-width-btn--active': store.dockedWidthPreset.value === 'standard' }"
-              title="标准停靠宽度"
-              @click="store.setDockedWidthPreset('standard')"
-            >
-              标准
-            </button>
-            <button
-              type="button"
-              class="st-cw-dock-width-btn"
-              :class="{ 'st-cw-dock-width-btn--active': store.dockedWidthPreset.value === 'wide' }"
-              title="宽展停靠宽度"
-              @click="store.setDockedWidthPreset('wide')"
-            >
-              宽展
-            </button>
-          </div>
-
-          <button
-            v-if="!isMobileViewport && store.layoutMode.value === 'docked'"
-            type="button"
-            class="st-cw-btn st-cw-btn--sm"
-            title="收折为右侧贴边浮标，不遮挡左侧酒馆聊天区"
-            @click="store.setMinimizedPill(true)"
-          >
-            ⇥ 收折浮标
-          </button>
-
           <button
             v-if="isMobileViewport && store.isBoundCardInLiveAudition.value"
             type="button"
@@ -532,15 +696,15 @@ const topBudgetTooltip = computed(() => {
             ↩ 返回试演
           </button>
 
-          <button
+          <ActionMenu
             v-if="!isMobileViewport"
-            type="button"
-            class="st-cw-btn st-cw-btn--sm"
-            :title="store.layoutMode.value === 'full' ? '切换为右侧停靠抽屉' : '切换为全屏双栏 IDE'"
-            @click="toggleDesktopLayout"
-          >
-            {{ store.layoutMode.value === 'full' ? '◧ 侧边停靠' : '◫ 全屏双栏' }}
-          </button>
+            :items="layoutMenuItems"
+            :trigger-label="store.layoutMode.value === 'full' ? '◫ 布局 ▾' : '◧ 停靠 ▾'"
+            trigger-class="st-cw-btn st-cw-btn--sm"
+            trigger-title="切换全屏双栏 / 侧边停靠及停靠宽度"
+            aria-label="布局切换菜单"
+            @select="handleLayoutMenuSelect"
+          />
 
           <button
             type="button"
@@ -553,45 +717,27 @@ const topBudgetTooltip = computed(() => {
         </div>
       </header>
 
-      <!-- Unsaved Asset Drafts Guard Banner (§2.2 item 5 & Phase 4 §2.1) -->
-      <div v-if="pendingGuardedAction" style="padding: 8px 12px 0;">
-        <div class="st-cw-banner st-cw-banner--warn">
-          <span>{{ pendingGuardedAction.message }}</span>
-          <div class="st-cw-toolbar-row">
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
-              @click="confirmPendingGuardedAction"
-            >
-              丢弃并继续
-            </button>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm"
-              @click="cancelPendingGuardedAction"
-            >
-              返回编辑
-            </button>
-          </div>
-        </div>
+      <!-- Consolidated Global Notice Stack (§4.1) -->
+      <div v-if="globalNotices.length > 0" class="st-cw-global-notices">
+        <NoticeStack :items="globalNotices" :max-visible="3" />
       </div>
 
       <!-- Loading State -->
       <div v-if="store.isLoading.value" class="st-cw-empty-state">
         <h3>正在载入写卡工作台…</h3>
-        <p>正在读取提示词积木、预设滤镜配置、历史对话与绑定角色卡。</p>
+        <p>正在读取提示词积木、预设方案、历史对话与绑定角色卡。</p>
       </div>
 
-      <!-- Core Read Error State (Read-Only Protection: zero overwrite, zero auto-save) -->
+      <!-- Core Read Error State (Read-Only Protection) -->
       <div v-else-if="store.isCoreReadOnly.value" class="st-cw-empty-state">
         <h3>核心数据加载失败，已进入只读保护模式</h3>
-        <div class="st-cw-banner st-cw-banner--danger" style="margin: 12px 0; text-align: left;">
+        <div class="st-cw-banner st-cw-banner--danger st-cw-my-sm">
           <span>{{ store.coreReadError.value }}</span>
         </div>
-        <p style="margin-bottom: 14px;">
-          为避免覆盖已有积木、预设滤镜、草稿或对话索引，已禁止自动落盘与发送请求。请检查存储连接后重试。
+        <p>
+          为避免覆盖已有积木、预设方案、草稿或对话索引，已禁止自动落盘与发送请求。请检查存储连接后重试。
         </p>
-        <div class="st-cw-toolbar-row" style="justify-content: center;">
+        <div class="st-cw-toolbar-row st-cw-empty-actions">
           <button
             type="button"
             class="st-cw-btn st-cw-btn--primary"
@@ -610,47 +756,16 @@ const topBudgetTooltip = computed(() => {
       </div>
 
       <template v-else>
-        <div v-if="store.saveStatus.value === 'error' && store.lastSaveError.value" style="padding: 8px 12px 0;">
-          <div class="st-cw-banner st-cw-banner--danger">
-            <span>自动保存失败（未落盘修改已保留，稍后将重试）：{{ store.lastSaveError.value }}</span>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm"
-              @click="store.flushSaves()"
-            >
-              立即重试保存
-            </button>
-          </div>
-        </div>
-
-        <!-- Active Host Character tavern_helper Reload Warning (§2.1 item 3 + Phase 4 One-Click Hot Reload) -->
-        <div v-if="store.activeCharScriptReloadNotice.value" style="padding: 8px 12px 0;">
-          <div class="st-cw-banner st-cw-banner--warn">
-            <span>⚠️ {{ store.activeCharScriptReloadNotice.value }}</span>
-            <div class="st-cw-toolbar-row">
-              <button
-                v-if="store.isBoundCardInLiveAudition.value"
-                type="button"
-                class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-                :disabled="store.isWritingAsset.value || store.hostLiveChat.value.isHostGenerating"
-                @click="handleReloadScriptsFromBanner"
-              >
-                ⚡ 重载脚本并刷新试演
-              </button>
-              <button
-                type="button"
-                class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-                @click="store.dismissActiveCharScriptReloadNotice()"
-              >
-                我知道了
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Desktop Full Dual-Pane IDE (>= 1024px, layoutMode === 'full') -->
-        <main v-if="isDualPane" class="st-cw-body st-cw-body--dual">
-          <div class="st-cw-pane st-cw-pane--left">
+        <!-- Desktop Full Dual-Pane IDE (>= 1024px, layoutMode === 'full') with 6/4 SplitPane -->
+        <SplitPane
+          v-if="isDualPane"
+          :ratio="store.uiPrefs.splitRatio"
+          :collapsed-pane="store.uiPrefs.collapsedPane"
+          left-label="对话"
+          right-label="工作面板"
+          @commit="handleSplitCommit"
+        >
+          <template #left>
             <ChatPane
               ref="chatPaneRef"
               :store="store"
@@ -660,12 +775,14 @@ const topBudgetTooltip = computed(() => {
               @open-blueprints-tab="openTab('config', 'blueprints')"
               @open-manuals-tab="openTab('config', 'manuals')"
               @open-scratchpad-tab="openTab('config', 'scratchpad')"
+              @open-compat-tab="openTab('config', 'compat')"
               @open-diff-tab="openTab('diff')"
               @open-assets-tab="openTab('assets')"
+              @open-card-picker="handleOpenCardPicker"
             />
-          </div>
+          </template>
 
-          <div class="st-cw-pane st-cw-pane--right">
+          <template #right>
             <nav class="st-cw-tabs" aria-label="右侧工作面板导航">
               <button
                 type="button"
@@ -681,7 +798,7 @@ const topBudgetTooltip = computed(() => {
                 :class="{ 'st-cw-tab--active': activeRightTab === 'diff' }"
                 @click="activeRightTab = 'diff'"
               >
-                ⚖️ Diff
+                ⚖️ 提案
                 <span
                   v-if="store.pendingDiffCount.value > 0"
                   class="st-cw-badge st-cw-badge--success"
@@ -716,7 +833,7 @@ const topBudgetTooltip = computed(() => {
                 :class="{ 'st-cw-tab--active': activeRightTab === 'config' }"
                 @click="activeRightTab = 'config'"
               >
-                ⚙️ 配置
+                ⚙️ 设置
               </button>
             </nav>
 
@@ -726,10 +843,12 @@ const topBudgetTooltip = computed(() => {
                 v-show="activeRightTab === 'assets'"
                 ref="assetsPaneRef"
                 :store="store"
+                :is-dual-pane="isDualPane"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
                 @open-diff="openTab('diff')"
                 @open-preview="openTab('preview')"
+                @open-audition="openTab('audition')"
                 @insert-to-chat="handleInsertToChat"
                 @send-to-chat="handleSendToChat"
               />
@@ -737,17 +856,21 @@ const topBudgetTooltip = computed(() => {
                 v-if="hasOpenedDiffPane"
                 v-show="activeRightTab === 'diff'"
                 :store="store"
+                :is-dual-pane="isDualPane"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
                 @open-snapshots="openAssetsSubTab('snapshots')"
                 @open-preview="openTab('preview')"
+                @open-audition="openTab('audition')"
               />
               <SandboxPreviewPane
                 v-if="hasOpenedPreviewPane"
                 v-show="activeRightTab === 'preview'"
                 :store="store"
+                :is-dual-pane="isDualPane"
                 @open-card-picker="handleOpenCardPicker"
                 @open-diff="openTab('diff')"
+                @open-audition="openTab('audition')"
                 @open-mvu="openAssetsSubTab('mvu')"
                 @insert-to-chat="handleInsertToChat"
                 @send-to-chat="handleSendToChat"
@@ -758,14 +881,25 @@ const topBudgetTooltip = computed(() => {
                 :store="store"
                 :active="isAuditionPaneVisible"
                 :is-mobile-viewport="isMobileViewport"
+                :is-dual-pane="isDualPane"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
+                @open-diff="openTab('diff')"
+                @open-preview="openTab('preview')"
                 @open-worldbook-entry="openWorldbookEntryInAssets"
                 @insert-to-chat="handleInsertToChat"
                 @send-to-chat="handleSendToChat"
               />
               <div v-if="activeRightTab === 'config'" class="st-cw-panel">
-                <nav class="st-cw-subtabs" aria-label="配置子面板">
+                <nav class="st-cw-subtabs" aria-label="设置子面板">
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'preset' }"
+                    @click="activeConfigSubTab = 'preset'"
+                  >
+                    🎛️ 预设条目 ({{ store.retainedPresetEntryCount.value }})
+                  </button>
                   <button
                     type="button"
                     class="st-cw-subtab"
@@ -793,25 +927,35 @@ const topBudgetTooltip = computed(() => {
                   <button
                     type="button"
                     class="st-cw-subtab"
-                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'preset' }"
-                    @click="activeConfigSubTab = 'preset'"
-                  >
-                    🎛️ 预设滤镜 ({{ store.retainedPresetEntryCount.value }})
-                  </button>
-                  <button
-                    type="button"
-                    class="st-cw-subtab"
                     :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'scratchpad' }"
                     @click="activeConfigSubTab = 'scratchpad'"
                   >
                     📋 草稿 ({{ store.config.scratchpad.length }})
                   </button>
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'compat' }"
+                    @click="activeConfigSubTab = 'compat'"
+                  >
+                    🔌 兼容与预算
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'storage' }"
+                    @click="activeConfigSubTab = 'storage'"
+                  >
+                    💾 存储与备份
+                  </button>
                 </nav>
                 <div class="st-cw-pane st-cw-pane--single">
-                  <PromptPacksPane v-if="activeConfigSubTab === 'packs'" :store="store" />
+                  <PresetLensPane v-if="activeConfigSubTab === 'preset'" :store="store" />
+                  <PromptPacksPane v-else-if="activeConfigSubTab === 'packs'" :store="store" />
                   <BlueprintsPane v-else-if="activeConfigSubTab === 'blueprints'" :store="store" />
                   <ManualsPane v-else-if="activeConfigSubTab === 'manuals'" :store="store" />
-                  <PresetLensPane v-else-if="activeConfigSubTab === 'preset'" :store="store" />
+                  <CompatAndBudgetPane v-else-if="activeConfigSubTab === 'compat'" :store="store" />
+                  <StorageAndBackupPane v-else-if="activeConfigSubTab === 'storage'" :store="store" />
                   <ScratchpadPane
                     v-else
                     :store="store"
@@ -821,12 +965,12 @@ const topBudgetTooltip = computed(() => {
                 </div>
               </div>
             </div>
-          </div>
-        </main>
+          </template>
+        </SplitPane>
 
         <!-- Single-Column Tabbed Layout (Desktop Docked Drawer OR Mobile/Tablet < 1024px) -->
         <template v-else>
-          <nav class="st-cw-tabs" aria-label="工作台面板导航">
+          <nav class="st-cw-tabs st-cw-tabs--scroll" aria-label="工作台面板导航">
             <button
               type="button"
               class="st-cw-tab"
@@ -849,7 +993,7 @@ const topBudgetTooltip = computed(() => {
               :class="{ 'st-cw-tab--active': activeSingleTab === 'diff' }"
               @click="activeSingleTab = 'diff'"
             >
-              ⚖️ Diff
+              ⚖️ 提案
               <span
                 v-if="store.pendingDiffCount.value > 0"
                 class="st-cw-badge st-cw-badge--success"
@@ -884,7 +1028,7 @@ const topBudgetTooltip = computed(() => {
               :class="{ 'st-cw-tab--active': activeSingleTab === 'config' }"
               @click="activeSingleTab = 'config'"
             >
-              ⚙️ 配置
+              ⚙️ 设置
             </button>
           </nav>
 
@@ -900,18 +1044,22 @@ const topBudgetTooltip = computed(() => {
                 @open-blueprints-tab="openTab('config', 'blueprints')"
                 @open-manuals-tab="openTab('config', 'manuals')"
                 @open-scratchpad-tab="openTab('config', 'scratchpad')"
+                @open-compat-tab="openTab('config', 'compat')"
                 @open-diff-tab="openTab('diff')"
                 @open-assets-tab="openTab('assets')"
+                @open-card-picker="handleOpenCardPicker"
               />
               <AssetsWorkspacePane
                 v-if="hasOpenedAssetsPane"
                 v-show="activeSingleTab === 'assets'"
                 ref="assetsPaneRef"
                 :store="store"
+                :is-dual-pane="isDualPane"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
                 @open-diff="openTab('diff')"
                 @open-preview="openTab('preview')"
+                @open-audition="openTab('audition')"
                 @insert-to-chat="handleInsertToChat"
                 @send-to-chat="handleSendToChat"
               />
@@ -919,17 +1067,21 @@ const topBudgetTooltip = computed(() => {
                 v-if="hasOpenedDiffPane"
                 v-show="activeSingleTab === 'diff'"
                 :store="store"
+                :is-dual-pane="isDualPane"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
                 @open-snapshots="openAssetsSubTab('snapshots')"
                 @open-preview="openTab('preview')"
+                @open-audition="openTab('audition')"
               />
               <SandboxPreviewPane
                 v-if="hasOpenedPreviewPane"
                 v-show="activeSingleTab === 'preview'"
                 :store="store"
+                :is-dual-pane="isDualPane"
                 @open-card-picker="handleOpenCardPicker"
                 @open-diff="openTab('diff')"
+                @open-audition="openTab('audition')"
                 @open-mvu="openAssetsSubTab('mvu')"
                 @insert-to-chat="handleInsertToChat"
                 @send-to-chat="handleSendToChat"
@@ -940,14 +1092,25 @@ const topBudgetTooltip = computed(() => {
                 :store="store"
                 :active="isAuditionPaneVisible"
                 :is-mobile-viewport="isMobileViewport"
+                :is-dual-pane="isDualPane"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
+                @open-diff="openTab('diff')"
+                @open-preview="openTab('preview')"
                 @open-worldbook-entry="openWorldbookEntryInAssets"
                 @insert-to-chat="handleInsertToChat"
                 @send-to-chat="handleSendToChat"
               />
               <div v-if="activeSingleTab === 'config'" class="st-cw-panel">
-                <nav class="st-cw-subtabs" aria-label="配置子面板">
+                <nav class="st-cw-subtabs" aria-label="设置子面板">
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'preset' }"
+                    @click="activeConfigSubTab = 'preset'"
+                  >
+                    🎛️ 预设条目
+                  </button>
                   <button
                     type="button"
                     class="st-cw-subtab"
@@ -975,25 +1138,35 @@ const topBudgetTooltip = computed(() => {
                   <button
                     type="button"
                     class="st-cw-subtab"
-                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'preset' }"
-                    @click="activeConfigSubTab = 'preset'"
-                  >
-                    🎛️ 预设滤镜
-                  </button>
-                  <button
-                    type="button"
-                    class="st-cw-subtab"
                     :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'scratchpad' }"
                     @click="activeConfigSubTab = 'scratchpad'"
                   >
                     📋 草稿
                   </button>
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'compat' }"
+                    @click="activeConfigSubTab = 'compat'"
+                  >
+                    🔌 兼容与预算
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'storage' }"
+                    @click="activeConfigSubTab = 'storage'"
+                  >
+                    💾 存储与备份
+                  </button>
                 </nav>
                 <div class="st-cw-pane st-cw-pane--single">
-                  <PromptPacksPane v-if="activeConfigSubTab === 'packs'" :store="store" />
+                  <PresetLensPane v-if="activeConfigSubTab === 'preset'" :store="store" />
+                  <PromptPacksPane v-else-if="activeConfigSubTab === 'packs'" :store="store" />
                   <BlueprintsPane v-else-if="activeConfigSubTab === 'blueprints'" :store="store" />
                   <ManualsPane v-else-if="activeConfigSubTab === 'manuals'" :store="store" />
-                  <PresetLensPane v-else-if="activeConfigSubTab === 'preset'" :store="store" />
+                  <CompatAndBudgetPane v-else-if="activeConfigSubTab === 'compat'" :store="store" />
+                  <StorageAndBackupPane v-else-if="activeConfigSubTab === 'storage'" :store="store" />
                   <ScratchpadPane
                     v-else
                     :store="store"
@@ -1007,12 +1180,13 @@ const topBudgetTooltip = computed(() => {
         </template>
       </template>
 
-      <!-- Card Binding / Switch / Create Modal -->
+      <!-- Unified Card Selection / Create Modal -->
       <CardPickerModal
         v-if="showCardPicker"
         :store="store"
         @close="showCardPicker = false"
         @bound="openTab('assets')"
+        @created="handleCardCreatedInModal"
       />
     </div>
   </div>

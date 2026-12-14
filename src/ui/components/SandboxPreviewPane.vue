@@ -35,11 +35,13 @@ import MockVarNodeEditor from './MockVarNodeEditor.vue';
 
 const props = defineProps<{
   store: WorkbenchStore;
+  isDualPane?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'open-card-picker'): void;
   (e: 'open-diff'): void;
+  (e: 'open-audition'): void;
   (e: 'open-mvu'): void;
   (e: 'insert-to-chat', text: string): void;
   (e: 'send-to-chat', text: string): void;

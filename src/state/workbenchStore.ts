@@ -99,8 +99,11 @@ import {
 } from '@/domain/packTransfer';
 import {
   classifyPresetPrompts,
-  getEnabledNonPlaceholderPromptIds,
 } from '@/domain/presetLens';
+import {
+  groupPresetChecklistEntries,
+  type GroupedPresetResult,
+} from '@/domain/uiPrimitives';
 import {
   DEFAULT_RETAIN_RECENT_READ_TURNS,
   estimateTokens,
@@ -712,8 +715,22 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     () => new Set(activeLensProfile.value?.selectedPromptIds ?? []),
   );
 
+  const groupedPreset = computed<GroupedPresetResult>(() =>
+    groupPresetChecklistEntries(classifiedPreset.value.checklistEntries),
+  );
+
+  const selectablePresetEntryIdSet = computed<Set<string>>(() => {
+    const out = new Set<string>();
+    for (const g of groupedPreset.value.groups) {
+      for (const id of g.selectableIds) out.add(id);
+    }
+    return out;
+  });
+
+  const selectablePresetEntryCount = computed<number>(() => groupedPreset.value.selectableCount);
+
   const retainedPresetEntryCount = computed<number>(() => {
-    const validIds = new Set(classifiedPreset.value.checklistEntries.map((e) => e.id));
+    const validIds = selectablePresetEntryIdSet.value;
     let count = 0;
     for (const id of selectedPresetPromptIds.value) {
       if (validIds.has(id)) count += 1;
@@ -2687,6 +2704,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   function togglePresetPrompt(promptId: string): void {
     if (!canMutate()) return;
+    if (!selectablePresetEntryIdSet.value.has(promptId)) return;
     const profile = ensureActiveLensProfile();
     if (!profile) return;
 
@@ -2702,11 +2720,24 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     void enqueueConfigSave();
   }
 
+  function setSelectedPresetPrompts(promptIds: readonly string[]): void {
+    if (!canMutate()) return;
+    const profile = ensureActiveLensProfile();
+    if (!profile) return;
+    const validIds = selectablePresetEntryIdSet.value;
+    profile.selectedPromptIds = Array.from(new Set(promptIds.filter((id) => validIds.has(id))));
+    profile.updatedAt = Date.now();
+    void enqueueConfigSave();
+  }
+
   function selectEnabledPresetPrompts(): void {
     if (!canMutate()) return;
     const profile = ensureActiveLensProfile();
     if (!profile) return;
-    profile.selectedPromptIds = getEnabledNonPlaceholderPromptIds(presetSnapshot.value);
+    const validIds = selectablePresetEntryIdSet.value;
+    profile.selectedPromptIds = classifiedPreset.value.checklistEntries
+      .filter((e) => e.originalEnabled && validIds.has(e.id))
+      .map((e) => e.id);
     profile.updatedAt = Date.now();
     void enqueueConfigSave();
   }
@@ -5060,6 +5091,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     // Computed
     resolvedPresetName,
     classifiedPreset,
+    groupedPreset,
+    selectablePresetEntryCount,
     activeLensProfile,
     selectedPresetPromptIds,
     retainedPresetEntryCount,
@@ -5100,6 +5133,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     setPresetSourceMode,
     setSelectedNamedPreset,
     togglePresetPrompt,
+    setSelectedPresetPrompts,
     selectEnabledPresetPrompts,
     clearSelectedPresetPrompts,
     togglePackEnabled,

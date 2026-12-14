@@ -628,8 +628,15 @@ describe('Phase 4 [Workbench_Test] Live Audition Lifecycle, Script Hot-Reload, E
     expect(overlay.classList.contains('st-cw-overlay--docked')).toBe(true);
     expect(overlay.classList.contains('st-cw-overlay--dock-standard')).toBe(true);
 
-    // Switch width preset to 'wide' -> persists to localStorage and updates CSS class
-    const wideBtn = Array.from(mountEl.querySelectorAll('.st-cw-dock-width-btn')).find((b) =>
+    // Open layout dropdown and switch width preset to 'wide' -> persists to localStorage and updates CSS class
+    const layoutMenuBtn = Array.from(mountEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('停靠 ▾'),
+    ) as HTMLButtonElement;
+    expect(layoutMenuBtn).toBeTruthy();
+    layoutMenuBtn.click();
+    await flushUi();
+
+    const wideBtn = Array.from(mountEl.querySelectorAll('.st-cw-menu-item')).find((b) =>
       b.textContent?.includes('宽展'),
     ) as HTMLButtonElement;
     expect(wideBtn).toBeTruthy();
@@ -639,8 +646,10 @@ describe('Phase 4 [Workbench_Test] Live Audition Lifecycle, Script Hot-Reload, E
     expect(localStorage.getItem('st_cw_docked_width_v1')).toBe('wide');
     expect(overlay.classList.contains('st-cw-overlay--dock-wide')).toBe(true);
 
-    // Click collapse-to-edge-pill -> overlay hidden, edge pill visible with floor info
-    const collapseBtn = Array.from(mountEl.querySelectorAll('button')).find((b) =>
+    // Open layout dropdown and click collapse-to-edge-pill -> overlay hidden, edge pill visible with floor info
+    layoutMenuBtn.click();
+    await flushUi();
+    const collapseBtn = Array.from(mountEl.querySelectorAll('.st-cw-menu-item')).find((b) =>
       b.textContent?.includes('收折浮标'),
     ) as HTMLButtonElement;
     expect(collapseBtn).toBeTruthy();

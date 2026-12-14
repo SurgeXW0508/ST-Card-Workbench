@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue';
 import type { CharacterListItem } from '@/types';
 import type { WorkbenchStore } from '@/state/workbenchStore';
+import TwoStepConfirm from './shared/TwoStepConfirm.vue';
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -10,6 +11,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'bound'): void;
+  (e: 'created'): void;
 }>();
 
 const activeMode = ref<'existing' | 'create'>('existing');
@@ -101,7 +103,8 @@ async function handleCreateNewCard(): Promise<void> {
       errorMsg.value = res.error;
       return;
     }
-    emit('bound');
+    // Phase 6 §2: Creating a new card from current conversation stays on the Chat page.
+    emit('created');
     emit('close');
   } finally {
     isSubmitting.value = false;
@@ -122,22 +125,22 @@ async function handleUnbind(): Promise<void> {
 
 <template>
   <div class="st-cw-modal-backdrop" @click.self="emit('close')">
-    <div class="st-cw-modal" role="dialog" aria-modal="true" aria-label="绑定或切换角色卡">
+    <div class="st-cw-modal" role="dialog" aria-modal="true" aria-label="选择角色卡">
       <header class="st-cw-modal-head">
-        <strong>绑定 / 切换目标角色卡</strong>
+        <strong>选择角色卡</strong>
         <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost" @click="emit('close')">
           ✕
         </button>
       </header>
 
-      <div class="st-cw-tabs" style="padding: 6px 12px;">
+      <div class="st-cw-tabs st-cw-modal-tabs">
         <button
           type="button"
           class="st-cw-tab"
           :class="{ 'st-cw-tab--active': activeMode === 'existing' }"
           @click="activeMode = 'existing'"
         >
-          📚 选择已有角色卡 ({{ characters.length }})
+          📚 已有角色卡 ({{ characters.length }})
         </button>
         <button
           type="button"
@@ -145,7 +148,7 @@ async function handleUnbind(): Promise<void> {
           :class="{ 'st-cw-tab--active': activeMode === 'create' }"
           @click="activeMode = 'create'"
         >
-          ✨ 从当前会话新建角色卡
+          ✨ 新建角色卡
         </button>
       </div>
 
@@ -154,7 +157,7 @@ async function handleUnbind(): Promise<void> {
           <span>{{ errorMsg }}</span>
         </div>
 
-        <!-- Quick-bind currently active host character (hidden in group chats or home view) -->
+        <!-- Quick-bind currently active host character -->
         <div
           v-if="activeMode === 'existing' && store.activeHostCharacter.value"
           class="st-cw-banner st-cw-banner--info"
@@ -165,13 +168,12 @@ async function handleUnbind(): Promise<void> {
           </div>
           <div class="st-cw-toolbar-row">
             <button
-              v-if="!currentBoundAvatar"
               type="button"
               class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-              :disabled="isSubmitting"
+              :disabled="isSubmitting || store.activeHostCharacter.value.avatar === currentBoundAvatar"
               @click="handleBindCurrentThread(store.activeHostCharacter.value!)"
             >
-              绑定到此会话
+              在当前对话绑定
             </button>
             <button
               type="button"
@@ -179,7 +181,7 @@ async function handleUnbind(): Promise<void> {
               :disabled="isSubmitting"
               @click="handleSwitchCardThread(store.activeHostCharacter.value!)"
             >
-              切入该卡会话
+              打开该卡的写卡对话
             </button>
           </div>
         </div>
@@ -189,10 +191,10 @@ async function handleUnbind(): Promise<void> {
             v-model="searchQuery"
             class="st-cw-input"
             type="search"
-            placeholder="按角色名称、avatar 文件名、标签或作者检索（零全量拉取）…"
+            placeholder="按角色名称、文件名、标签或作者检索…"
           />
 
-          <div v-if="filteredCharacters.length === 0" class="st-cw-empty-state" style="padding: 18px;">
+          <div v-if="filteredCharacters.length === 0" class="st-cw-empty-state st-cw-empty-state--compact">
             <p>未找到匹配的角色卡。</p>
           </div>
 
@@ -207,22 +209,22 @@ async function handleUnbind(): Promise<void> {
                 <div class="st-cw-card-title">{{ ch.name }}</div>
                 <div class="st-cw-card-desc">
                   <span class="st-cw-mono-hint">{{ ch.avatar }}</span>
-                  <span v-if="ch.creator"> · 作者: {{ ch.creator }}</span>
+                  <span v-if="ch.creator"> · 作者：{{ ch.creator }}</span>
                 </div>
-                <div v-if="ch.tags.length > 0" class="st-cw-card-badges" style="margin-top: 3px;">
+                <div v-if="ch.tags.length > 0" class="st-cw-card-badges st-cw-mt-xs">
                   <span v-for="tag in ch.tags.slice(0, 5)" :key="tag" class="st-cw-badge">{{ tag }}</span>
                 </div>
               </div>
 
-              <div class="st-cw-toolbar-row" style="flex-shrink: 0;">
+              <!-- Strictly 2 actions per Phase 6 §2 -->
+              <div class="st-cw-toolbar-row st-cw-shrink-0">
                 <button
-                  v-if="!currentBoundAvatar || store.activeThread.value.boundCard?.missing"
                   type="button"
                   class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-                  :disabled="isSubmitting"
+                  :disabled="isSubmitting || ch.avatar === currentBoundAvatar"
                   @click="handleBindCurrentThread(ch)"
                 >
-                  绑定当前会话
+                  {{ ch.avatar === currentBoundAvatar ? '当前已绑定' : '在当前对话绑定' }}
                 </button>
                 <button
                   type="button"
@@ -230,7 +232,7 @@ async function handleUnbind(): Promise<void> {
                   :disabled="isSubmitting"
                   @click="handleSwitchCardThread(ch)"
                 >
-                  {{ ch.avatar === currentBoundAvatar ? '当前已绑定' : '切入该卡' }}
+                  打开该卡的写卡对话
                 </button>
               </div>
             </div>
@@ -239,27 +241,27 @@ async function handleUnbind(): Promise<void> {
 
         <template v-else>
           <p class="st-cw-card-desc">
-            使用酒馆原生默认头像创建新角色卡，并自动将当前会话绑定至该卡。头像后续可在酒馆原生界面随时更换。
+            使用酒馆原生默认头像创建新角色卡，并自动绑定至当前对话（创建后留在对话页，可直接开始讨论或写卡）。
           </p>
 
           <div class="st-cw-form-grid">
             <div class="st-cw-field st-cw-field--full">
-              <label>角色名称 *</label>
-              <input v-model="newName" class="st-cw-input" type="text" placeholder="例如：Alice" />
+              <label for="st_cw_new_card_name">角色名称 *</label>
+              <input id="st_cw_new_card_name" v-model="newName" class="st-cw-input" type="text" placeholder="例如：Alice" />
             </div>
 
             <div class="st-cw-field">
-              <label>创作者</label>
-              <input v-model="newCreator" class="st-cw-input" type="text" placeholder="选填" />
+              <label for="st_cw_new_card_creator">创作者</label>
+              <input id="st_cw_new_card_creator" v-model="newCreator" class="st-cw-input" type="text" placeholder="选填" />
             </div>
 
             <div class="st-cw-field">
-              <label>版本号</label>
-              <input v-model="newVersion" class="st-cw-input" type="text" placeholder="1.0" />
+              <label for="st_cw_new_card_ver">版本号</label>
+              <input id="st_cw_new_card_ver" v-model="newVersion" class="st-cw-input" type="text" placeholder="1.0" />
             </div>
 
             <div class="st-cw-field st-cw-field--full">
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+              <label class="st-cw-inline-check">
                 <input v-model="createWorldbook" type="checkbox" class="st-cw-checkbox" />
                 <span>同时新建并绑定专属主世界书（推荐，单张 PNG 导出自包含）</span>
               </label>
@@ -273,39 +275,38 @@ async function handleUnbind(): Promise<void> {
             </div>
 
             <div class="st-cw-field st-cw-field--full">
-              <label>初始角色描述（选填）</label>
-              <textarea v-model="newDescription" class="st-cw-textarea" rows="3" placeholder="可先留空，绑定后与 AI 协作补全" />
+              <label for="st_cw_new_card_desc">初始角色描述（选填）</label>
+              <textarea id="st_cw_new_card_desc" v-model="newDescription" class="st-cw-textarea" rows="3" placeholder="可先留空，绑定后与 AI 协作补全" />
             </div>
 
             <div class="st-cw-field st-cw-field--full">
-              <label>初始主开场白（选填）</label>
-              <textarea v-model="newFirstMes" class="st-cw-textarea" rows="3" placeholder="可先留空" />
+              <label for="st_cw_new_card_greet">初始主开场白（选填）</label>
+              <textarea id="st_cw_new_card_greet" v-model="newFirstMes" class="st-cw-textarea" rows="3" placeholder="可先留空" />
             </div>
           </div>
 
-          <div class="st-cw-toolbar-row" style="justify-content: flex-end;">
+          <div class="st-cw-toolbar-row st-cw-justify-end">
             <button
               type="button"
               class="st-cw-btn st-cw-btn--primary"
               :disabled="isSubmitting || !newName.trim()"
               @click="handleCreateNewCard"
             >
-              {{ isSubmitting ? '正在创建…' : '创建并绑定当前会话' }}
+              {{ isSubmitting ? '正在创建…' : '创建并留在当前对话' }}
             </button>
           </div>
         </template>
       </div>
 
       <footer v-if="currentBoundAvatar" class="st-cw-modal-foot">
-        <span class="st-cw-card-desc">当前会话已绑定：{{ currentBoundAvatar }}</span>
-        <button
-          type="button"
-          class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+        <span class="st-cw-card-desc">当前对话已绑定：{{ currentBoundAvatar }}</span>
+        <TwoStepConfirm
+          label="解除当前对话绑定"
+          confirm-label="确认解绑"
+          variant="danger"
           :disabled="isSubmitting"
-          @click="handleUnbind"
-        >
-          解除当前会话绑定
-        </button>
+          @confirm="handleUnbind"
+        />
       </footer>
     </div>
   </div>

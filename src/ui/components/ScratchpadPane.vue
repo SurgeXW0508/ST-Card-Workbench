@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import type { ScratchpadItem, ScratchpadStatus, StorageMode } from '@/types';
+import { computed, onBeforeUnmount, ref } from 'vue';
+import type { ScratchpadItem, ScratchpadStatus } from '@/types';
 import type { WorkbenchStore } from '@/state/workbenchStore';
-import { copyTextToClipboard, downloadJsonFile, readFileAsUtf8Text } from '../utils/browserIo';
+import { copyTextToClipboard } from '../utils/browserIo';
+import ActionMenu, { type ActionMenuItem } from './shared/ActionMenu.vue';
+import PanelToolbar from './shared/PanelToolbar.vue';
+import TwoStepConfirm from './shared/TwoStepConfirm.vue';
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -16,15 +19,6 @@ const emit = defineEmits<{
 const searchQuery = ref('');
 const statusFilter = ref<'all' | ScratchpadStatus>('all');
 const copiedId = ref<string | null>(null);
-const showStoragePanel = ref(false);
-// Default unchecked per Phase 1 v2 invariant.
-const migrateOnSwitch = ref(false);
-// Default checked per Phase 2 §2.5 item 3.
-const includeSnapshotsInBackup = ref(true);
-const snapshotBackupStats = ref<{ totalBytes: number; snapshotCount: number; cardCount: number } | null>(null);
-const isSwitchingStorage = ref(false);
-const backupFeedback = ref<{ type: 'info' | 'danger'; text: string } | null>(null);
-const backupInputEl = ref<HTMLInputElement | null>(null);
 
 const activeTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -41,16 +35,6 @@ onBeforeUnmount(() => {
     clearTimeout(timer);
   }
   activeTimers.clear();
-});
-
-watch(showStoragePanel, async (open) => {
-  if (open) {
-    try {
-      snapshotBackupStats.value = await props.store.estimateSnapshotBackupStats();
-    } catch {
-      snapshotBackupStats.value = null;
-    }
-  }
 });
 
 function resolveItemStatus(item: ScratchpadItem): ScratchpadStatus {
@@ -96,21 +80,6 @@ function handleStatusChange(itemId: string, event: Event): void {
   props.store.updateScratchpadItem(itemId, { status: val });
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function setBackupFeedback(type: 'info' | 'danger', text: string): void {
-  backupFeedback.value = { type, text };
-  scheduleTimer(() => {
-    if (backupFeedback.value?.text === text) {
-      backupFeedback.value = null;
-    }
-  }, 5000);
-}
-
 async function copyNote(id: string, content: string): Promise<void> {
   const ok = await copyTextToClipboard(content);
   if (ok) {
@@ -130,70 +99,39 @@ function quickFillFromNote(
   emit('open-assets-tab');
 }
 
-async function handleExportBackup(): Promise<void> {
-  try {
-    const json = await props.store.exportFullBackupJson(includeSnapshotsInBackup.value);
-    const stamp = new Date().toISOString().slice(0, 10);
-    downloadJsonFile(`st_cw_backup_${stamp}.json`, json);
-    setBackupFeedback(
-      'info',
-      `已导出完整工作台备份（含积木、滤镜方案、草稿、全部对话${includeSnapshotsInBackup.value ? '与角色卡快照' : '，未含快照'}）。`,
+function getNoteMoreItems(item: ScratchpadItem): ActionMenuItem[] {
+  const items: ActionMenuItem[] = [
+    {
+      id: 'copy',
+      label: copiedId.value === item.id ? '已复制 ✓' : '📋 复制正文',
+      disabled: !item.content,
+    },
+  ];
+  if (props.store.boundAsset.value && item.content) {
+    items.push(
+      { id: 'fill_desc', label: '📥 填入角色描述', separatorBefore: true },
+      { id: 'fill_greeting', label: '📥 填入新开场白' },
+      { id: 'fill_wb', label: '📥 填入新世界书条目' },
     );
-  } catch (err) {
-    setBackupFeedback('danger', `导出失败：${err instanceof Error ? err.message : String(err)}`);
   }
+  return items;
 }
 
-function triggerImportBackup(): void {
-  backupInputEl.value?.click();
-}
-
-async function handleImportBackupFile(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  input.value = '';
-  if (!file) return;
-
-  try {
-    const text = await readFileAsUtf8Text(file);
-    const res = await props.store.importFullBackupJson(text);
-    if (res.ok) {
-      const snapPart = res.snapshotCount > 0 ? `，合并后共 ${res.snapshotCount} 份快照` : '';
-      setBackupFeedback(
-        'info',
-        `合并恢复成功（合并后共 ${res.threadCount} 条对话线程${snapPart}，已有记录已保留）。`,
-      );
-      snapshotBackupStats.value = await props.store.estimateSnapshotBackupStats().catch(() => null);
-    } else {
-      setBackupFeedback('danger', `合并恢复失败：${res.errors.join('；')}`);
-    }
-  } catch (err) {
-    setBackupFeedback('danger', `读取备份文件失败：${err instanceof Error ? err.message : String(err)}`);
-  }
-}
-
-async function handleStorageChange(nextMode: StorageMode): Promise<void> {
-  if (nextMode === props.store.storageMode.value || isSwitchingStorage.value) return;
-  isSwitchingStorage.value = true;
-  try {
-    await props.store.switchStorageMode(nextMode, migrateOnSwitch.value);
-    setBackupFeedback(
-      'info',
-      `已切换存储适配器至 ${nextMode === 'server_files' ? 'SillyTavern 服务端文件' : '浏览器 IndexedDB'}${migrateOnSwitch.value ? '（已完成含快照的非破坏性合并迁移）' : ''}。`,
-    );
-    snapshotBackupStats.value = await props.store.estimateSnapshotBackupStats().catch(() => null);
-  } catch (err) {
-    setBackupFeedback('danger', `切换存储失败（原存储与当前状态未受影响）：${err instanceof Error ? err.message : String(err)}`);
-  } finally {
-    isSwitchingStorage.value = false;
-  }
+function handleNoteMenuSelect(item: ScratchpadItem, actionId: string): void {
+  if (actionId === 'copy') void copyNote(item.id, item.content);
+  else if (actionId === 'fill_desc') quickFillFromNote('description', item.title, item.content);
+  else if (actionId === 'fill_greeting') quickFillFromNote('greeting_new', item.title, item.content);
+  else if (actionId === 'fill_wb') quickFillFromNote('worldbook_new', item.title, item.content);
 }
 </script>
 
 <template>
   <section class="st-cw-panel">
-    <div class="st-cw-panel-toolbar">
-      <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+    <PanelToolbar
+      title="草稿本"
+      description="沉淀构思片段与已拍板共识；标记为「已拍板」的条目可按需注入稳定上下文。"
+    >
+      <template #actions>
         <button
           type="button"
           class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
@@ -201,95 +139,7 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
         >
           + 新建草稿
         </button>
-
-        <button
-          type="button"
-          class="st-cw-btn st-cw-btn--sm"
-          @click="showStoragePanel = !showStoragePanel"
-        >
-          {{ showStoragePanel ? '收起存储与备份 ▲' : '💾 存储与备份 ▼' }}
-        </button>
-      </div>
-
-      <div v-if="showStoragePanel" class="st-cw-card">
-        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
-          <strong>持久化存储与整库备份</strong>
-          <span class="st-cw-badge st-cw-badge--accent">
-            {{ store.storageMode.value === 'server_files' ? 'ServerFiles (/api/files)' : 'IndexedDB (本地)' }}
-          </span>
-        </div>
-
-        <p class="st-cw-card-desc">
-          存储模式开关保存在当前浏览器 localStorage，不影响其他设备。
-        </p>
-
-        <div class="st-cw-toolbar-row">
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm"
-            :class="{ 'st-cw-btn--primary': store.storageMode.value === 'server_files' }"
-            :disabled="isSwitchingStorage || store.isWritingAsset.value"
-            @click="handleStorageChange('server_files')"
-          >
-            服务端文件 (默认)
-          </button>
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm"
-            :class="{ 'st-cw-btn--primary': store.storageMode.value === 'indexeddb' }"
-            :disabled="isSwitchingStorage || store.isWritingAsset.value"
-            @click="handleStorageChange('indexeddb')"
-          >
-            浏览器 IndexedDB
-          </button>
-        </div>
-
-        <label style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--st-cw-text-secondary); cursor: pointer;">
-          <input v-model="migrateOnSwitch" type="checkbox" class="st-cw-checkbox" />
-          <span>切换存储时将当前数据（含全部快照）非破坏性合并迁移至目标存储（默认不勾选）</span>
-        </label>
-
-        <hr class="st-cw-divider" />
-
-        <label style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--st-cw-text-secondary); cursor: pointer;">
-          <input v-model="includeSnapshotsInBackup" type="checkbox" class="st-cw-checkbox" />
-          <span>
-            导出备份时包含角色卡快照
-            <template v-if="snapshotBackupStats">
-              （{{ snapshotBackupStats.cardCount }} 张卡 · {{ snapshotBackupStats.snapshotCount }} 份 · 约 {{ formatBytes(snapshotBackupStats.totalBytes) }}）
-            </template>
-          </span>
-        </label>
-
-        <div class="st-cw-toolbar-row">
-          <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleExportBackup">
-            导出整库 JSON 备份
-          </button>
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm"
-            :disabled="store.isWritingAsset.value || store.isGenerating.value"
-            @click="triggerImportBackup"
-          >
-            从 JSON 合并恢复
-          </button>
-          <input
-            ref="backupInputEl"
-            type="file"
-            accept=".json,application/json"
-            class="st-cw-sr-only"
-            @change="handleImportBackupFile"
-          />
-        </div>
-
-        <p class="st-cw-card-desc">
-          说明：恢复为“合并恢复”（按 ID/键取并集，同卡保留较早基线，删除不传播），兼容 Phase 1 无快照旧备份，不更改当前存储模式。
-        </p>
-
-        <div v-if="backupFeedback" class="st-cw-banner" :class="`st-cw-banner--${backupFeedback.type}`">
-          <span>{{ backupFeedback.text }}</span>
-        </div>
-      </div>
+      </template>
 
       <label class="st-cw-inline-check st-cw-scratchpad-mount-bar">
         <input
@@ -299,7 +149,7 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
           @change="store.setMountConfirmedScratchpad(($event.target as HTMLInputElement).checked)"
         />
         <span>
-          📌 将「已拍板 (Confirmed)」分区挂载至 Slot 4 稳定上下文（当前 {{ statusCounts.confirmed }} 条）
+          📌 将「已拍板」草稿注入稳定上下文（当前 {{ statusCounts.confirmed }} 条）
         </span>
       </label>
 
@@ -352,12 +202,12 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
         type="search"
         placeholder="搜索草稿标题或内容…"
       />
-    </div>
+    </PanelToolbar>
 
     <div class="st-cw-panel-scroll">
       <div v-if="filteredItems.length === 0" class="st-cw-empty-state">
         <h3>草稿本还是空的</h3>
-        <p>在对话消息中点击“📌 草稿”即可将满意的设定片段沉淀到这里，也可点击上方“+ 新建草稿”随手记录。</p>
+        <p>在对话消息的「⋯」菜单中点击「固定到草稿」即可沉淀片段，或点击上方「+ 新建草稿」。</p>
       </div>
 
       <article
@@ -366,10 +216,9 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
         class="st-cw-card st-cw-scratchpad-card"
         :class="`st-cw-scratchpad-card--${resolveItemStatus(item)}`"
       >
-        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+        <div class="st-cw-toolbar-row st-cw-justify-between">
           <input
-            class="st-cw-input"
-            style="flex: 1 1 140px; font-weight: 600;"
+            class="st-cw-input st-cw-flex-1 st-cw-font-semibold"
             type="text"
             :value="item.title"
             aria-label="草稿标题"
@@ -381,10 +230,10 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
             aria-label="草稿状态分区"
             @change="handleStatusChange(item.id, $event)"
           >
-            <option value="confirmed">✅ 已拍板 (Confirmed)</option>
-            <option value="proposed">💡 待确认 (Proposed)</option>
-            <option value="open">❓ 待定 (Open)</option>
-            <option value="rejected">🚫 已否决 (Rejected)</option>
+            <option value="confirmed">✅ 已拍板</option>
+            <option value="proposed">💡 待确认</option>
+            <option value="open">❓ 待定</option>
+            <option value="rejected">🚫 已否决</option>
           </select>
         </div>
 
@@ -397,17 +246,9 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
           @input="store.updateScratchpadItem(item.id, { content: ($event.target as HTMLTextAreaElement).value })"
         />
 
-        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+        <div class="st-cw-toolbar-row st-cw-justify-between">
           <span class="st-cw-badge">{{ item.content.length }} 字</span>
           <div class="st-cw-toolbar-row">
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-              :disabled="!item.content"
-              @click="copyNote(item.id, item.content)"
-            >
-              {{ copiedId === item.id ? '已复制 ✓' : '复制' }}
-            </button>
             <button
               type="button"
               class="st-cw-btn st-cw-btn--sm"
@@ -416,39 +257,17 @@ async function handleStorageChange(nextMode: StorageMode): Promise<void> {
             >
               填入对话
             </button>
-            <template v-if="store.boundAsset.value && item.content">
-              <button
-                type="button"
-                class="st-cw-btn st-cw-btn--sm"
-                title="填入角色描述"
-                @click="quickFillFromNote('description', item.title, item.content)"
-              >
-                →描述
-              </button>
-              <button
-                type="button"
-                class="st-cw-btn st-cw-btn--sm"
-                title="追加为新额外开场白"
-                @click="quickFillFromNote('greeting_new', item.title, item.content)"
-              >
-                →开场白
-              </button>
-              <button
-                type="button"
-                class="st-cw-btn st-cw-btn--sm"
-                title="填入新世界书条目"
-                @click="quickFillFromNote('worldbook_new', item.title, item.content)"
-              >
-                →世界书
-              </button>
-            </template>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
-              @click="store.deleteScratchpadItem(item.id)"
-            >
-              删除
-            </button>
+            <ActionMenu
+              :items="getNoteMoreItems(item)"
+              aria-label="更多草稿操作"
+              @select="(id) => handleNoteMenuSelect(item, id)"
+            />
+            <TwoStepConfirm
+              label="删除"
+              confirm-label="确认删除"
+              variant="danger"
+              @confirm="store.deleteScratchpadItem(item.id)"
+            />
           </div>
         </div>
       </article>

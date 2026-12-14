@@ -56,6 +56,7 @@ interface GuardUnsavedOptions {
 
 const props = defineProps<{
   store: WorkbenchStore;
+  isDualPane?: boolean;
   guardUnsaved?: (action: () => void | Promise<void>, options?: GuardUnsavedOptions) => void;
 }>();
 
@@ -63,6 +64,7 @@ const emit = defineEmits<{
   (e: 'open-card-picker'): void;
   (e: 'open-diff'): void;
   (e: 'open-preview'): void;
+  (e: 'open-audition'): void;
   (e: 'insert-to-chat', text: string): void;
   (e: 'send-to-chat', text: string): void;
 }>();

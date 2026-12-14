@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, ref } from 'vue';
 import type { WorkbenchMessage } from '@/types';
 import { parseMessageSegments } from '@/domain/messageParser';
 import { copyTextToClipboard } from '../utils/browserIo';
+import ActionMenu, { type ActionMenuItem } from './shared/ActionMenu.vue';
+import TwoStepConfirm from './shared/TwoStepConfirm.vue';
 
 const props = defineProps<{
   message: WorkbenchMessage;
@@ -38,7 +40,7 @@ const editDraft = ref('');
 const copiedMessage = ref(false);
 const copiedCodeIndex = ref<number | null>(null);
 const pinnedFeedback = ref(false);
-const showQuickFillMenu = ref(false);
+const confirmingDelete = ref(false);
 
 const activeTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -67,6 +69,107 @@ const roleLabel = computed(() => {
   if (props.message.role === 'assistant') return '写卡助手';
   return '系统';
 });
+
+const isQuickApplyBlocked = computed(() => {
+  const diff = props.linkedDiff;
+  if (!diff) return true;
+  return (
+    props.isBusy ||
+    !props.hasBoundCard ||
+    diff.hasShrinkWarning ||
+    diff.conflictCount > 0
+  );
+});
+
+const quickApplyTooltip = computed(() => {
+  const diff = props.linkedDiff;
+  if (!diff) return '';
+  if (diff.conflictCount > 0) {
+    return '存在基线冲突，请先在「提案」页逐项审阅并处理冲突后再写入';
+  }
+  if (diff.hasShrinkWarning) {
+    return '包含字数大幅缩水项（跌破原长 65%），已禁用快捷直写，请先前往「提案」页审阅';
+  }
+  return '先自动留存写前滚动快照再安全写入，随时可一键回滚';
+});
+
+const overflowMenuItems = computed<ActionMenuItem[]>(() => {
+  const items: ActionMenuItem[] = [
+    {
+      id: 'pin',
+      label: pinnedFeedback.value ? '已固定到草稿 ✓' : '📌 固定到草稿',
+      disabled: !props.message.content,
+    },
+    {
+      id: 'edit',
+      label: '✏️ 编辑消息',
+      disabled: props.isBusy,
+    },
+  ];
+
+  if (props.hasBoundCard && props.message.content) {
+    if (props.message.role === 'assistant') {
+      items.push({
+        id: 'organize',
+        label: '🛠️ 整理为提案',
+        title: '切换至改卡模式并请模型将此内容整理为结构化提案',
+        disabled: props.isBusy,
+        separatorBefore: true,
+      });
+    }
+    items.push(
+      {
+        id: 'fill_description',
+        label: '📥 填入角色描述',
+        separatorBefore: props.message.role !== 'assistant',
+      },
+      {
+        id: 'fill_greeting',
+        label: '📥 填入新开场白',
+      },
+      {
+        id: 'fill_worldbook',
+        label: '📥 填入新世界书条目',
+      },
+    );
+  }
+
+  items.push({
+    id: 'delete',
+    label: '🗑️ 删除消息',
+    danger: true,
+    disabled: props.isBusy,
+    separatorBefore: true,
+  });
+
+  return items;
+});
+
+function handleMenuSelect(id: string): void {
+  switch (id) {
+    case 'pin':
+      handlePin();
+      break;
+    case 'edit':
+      startEdit();
+      break;
+    case 'organize':
+      emit('organize-patch', props.message.content);
+      break;
+    case 'fill_description':
+      emit('quick-fill', 'description', props.message.content);
+      break;
+    case 'fill_greeting':
+      emit('quick-fill', 'greeting_new', props.message.content);
+      break;
+    case 'fill_worldbook':
+      emit('quick-fill', 'worldbook_new', props.message.content);
+      break;
+    case 'delete':
+      confirmingDelete.value = true;
+      break;
+  }
+}
 
 function startEdit(): void {
   editDraft.value = props.message.content;
@@ -112,14 +215,14 @@ function handlePin(): void {
   });
 }
 
-function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new'): void {
-  showQuickFillMenu.value = false;
-  emit('quick-fill', target, props.message.content);
+function confirmDeleteMessage(): void {
+  confirmingDelete.value = false;
+  emit('delete', props.message.id);
 }
 </script>
 
 <template>
-  <!-- Collapsed Read-Result Record (§2.3 item 4 & Phase 5A context collapse toggle) -->
+  <!-- Collapsed Read-Result Record -->
   <article v-if="isReadResult" class="st-cw-msg st-cw-msg--read-result">
     <details class="st-cw-read-accordion">
       <summary class="st-cw-read-summary">
@@ -133,27 +236,26 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
               : '当前完整保留在后续请求的上下文中；点击右侧按钮可手动折叠省 Token'
           "
         >
-          {{ isReadFolded ? '上下文: 已折叠' : '上下文: 完整保留' }}
+          {{ isReadFolded ? '上下文：已折叠' : '上下文：完整保留' }}
         </span>
-        <span style="flex: 1 1 auto;">{{ message.readSummary || '已回填只读角色卡数据' }}</span>
+        <span class="st-cw-flex-1">{{ message.readSummary || '已回填只读角色卡数据' }}</span>
         <button
           type="button"
           class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
           :disabled="isBusy"
           @click.stop.prevent="emit('toggle-read-collapse', message.id)"
         >
-          {{ isReadFolded ? '📖 展开进上下文' : '📥 折叠出上下文' }}
+          {{ isReadFolded ? '展开进上下文' : '折叠出上下文' }}
         </button>
-        <button
-          type="button"
-          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+        <TwoStepConfirm
+          label="删除"
+          confirm-label="确认删除"
+          variant="ghost"
           :disabled="isBusy"
-          @click.stop.prevent="emit('delete', message.id)"
-        >
-          删除
-        </button>
+          @confirm="emit('delete', message.id)"
+        />
       </summary>
-      <pre class="st-cw-preview-item-body" style="max-height: 260px;">{{ message.content }}</pre>
+      <pre class="st-cw-preview-item-body st-cw-max-h-read">{{ message.content }}</pre>
     </details>
   </article>
 
@@ -181,15 +283,15 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
         <button
           v-if="message.patchSummary"
           type="button"
-          class="st-cw-badge st-cw-badge--success"
-          style="cursor: pointer;"
-          title="点击打开 Diff 审批队列"
+          class="st-cw-badge st-cw-badge--success st-cw-clickable"
+          title="点击打开提案审批队列"
           @click="emit('open-diff-tab')"
         >
           ⚖️ {{ message.patchSummary }} →
         </button>
       </div>
 
+      <!-- Phase 6 §2 & §4.2: Always-visible actions limited to Copy + Regenerate; all others inside '⋯' -->
       <div v-if="!isEditing" class="st-cw-msg-actions">
         <button
           type="button"
@@ -200,40 +302,6 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
           {{ copiedMessage ? '已复制 ✓' : '复制' }}
         </button>
         <button
-          type="button"
-          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-          :disabled="!message.content"
-          @click="handlePin"
-        >
-          {{ pinnedFeedback ? '已固定 ✓' : '📌 草稿' }}
-        </button>
-        <button
-          v-if="hasBoundCard && message.content"
-          type="button"
-          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-          @click="showQuickFillMenu = !showQuickFillMenu"
-        >
-          📥 填入资产
-        </button>
-        <button
-          v-if="hasBoundCard && message.role === 'assistant' && message.content"
-          type="button"
-          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-          :disabled="isBusy"
-          title="切换至改卡模式并请模型将此内容整理为结构化 <cw_patch> 提案"
-          @click="emit('organize-patch', message.content)"
-        >
-          🛠️ 整理为提案
-        </button>
-        <button
-          type="button"
-          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-          :disabled="isBusy"
-          @click="startEdit"
-        >
-          编辑
-        </button>
-        <button
           v-if="message.role === 'assistant'"
           type="button"
           class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
@@ -242,31 +310,34 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
         >
           重生成
         </button>
-        <button
-          type="button"
-          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-          :disabled="isBusy"
-          @click="emit('delete', message.id)"
-        >
-          删除
-        </button>
+        <ActionMenu
+          :items="overflowMenuItems"
+          aria-label="更多消息操作"
+          @select="handleMenuSelect"
+        />
       </div>
     </header>
 
-    <!-- One-click Quick Fill Bar -->
-    <div v-if="showQuickFillMenu && hasBoundCard" class="st-cw-toolbar-row" style="justify-content: flex-end;">
-      <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleQuickFill('description')">
-        填入角色描述
-      </button>
-      <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleQuickFill('greeting_new')">
-        填入新开场白
-      </button>
-      <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleQuickFill('worldbook_new')">
-        填入新世界书条目
-      </button>
-      <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost" @click="showQuickFillMenu = false">
-        取消
-      </button>
+    <!-- Two-step delete confirmation strip when triggered from '⋯' -->
+    <div v-if="confirmingDelete" class="st-cw-banner st-cw-banner--danger">
+      <span>确认从当前对话中删除这条消息？</span>
+      <div class="st-cw-toolbar-row">
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+          :disabled="isBusy"
+          @click="confirmDeleteMessage"
+        >
+          确认删除
+        </button>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm"
+          @click="confirmingDelete = false"
+        >
+          取消
+        </button>
+      </div>
     </div>
 
     <details v-if="message.reasoning" class="st-cw-reasoning">
@@ -280,7 +351,7 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
         class="st-cw-textarea"
         rows="6"
       />
-      <div class="st-cw-toolbar-row" style="justify-content: flex-end;">
+      <div class="st-cw-toolbar-row st-cw-justify-end">
         <button type="button" class="st-cw-btn st-cw-btn--sm" @click="cancelEdit">取消</button>
         <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--primary" @click="saveEdit">
           保存修改
@@ -297,10 +368,10 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
         <span>{{ message.errorMessage }}</span>
       </div>
 
-      <!-- Protocol parse errors / mode notices (§2.3 item 2 & 7) -->
-      <div v-if="message.protocolNotice" class="st-cw-banner st-cw-banner--warn" style="flex-direction: column; align-items: stretch;">
-        <span style="white-space: pre-wrap;">{{ message.protocolNotice }}</span>
-        <div class="st-cw-toolbar-row" style="justify-content: flex-end;">
+      <!-- Protocol parse errors / mode notices -->
+      <div v-if="message.protocolNotice" class="st-cw-banner st-cw-banner--warn st-cw-banner--col">
+        <span class="st-cw-pre-wrap">{{ message.protocolNotice }}</span>
+        <div class="st-cw-toolbar-row st-cw-justify-end">
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm"
@@ -320,7 +391,7 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
         </div>
       </div>
 
-      <!-- Reference Document Attachments (Phase 5A §3.1 item 5) -->
+      <!-- Reference Document Attachments -->
       <div v-if="message.attachments && message.attachments.length > 0" class="st-cw-attachments-list">
         <details
           v-for="att in message.attachments"
@@ -347,7 +418,7 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
               {{ att.collapsed ? '展开进上下文' : '折叠出上下文' }}
             </button>
           </summary>
-          <pre class="st-cw-preview-item-body" style="max-height: 240px;">{{ att.content }}</pre>
+          <pre class="st-cw-preview-item-body st-cw-max-h-att">{{ att.content }}</pre>
         </details>
       </div>
 
@@ -372,19 +443,18 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
 
       <p
         v-else-if="message.status === 'streaming'"
-        class="st-cw-text-block"
-        style="color: var(--st-cw-text-muted);"
+        class="st-cw-text-block st-cw-text-muted"
       >
         正在等待模型响应…
       </p>
 
-      <!-- Length Truncation Guard & One-Click Continue (Phase 5A §3.1 item 1) -->
+      <!-- Always-visible Length Truncation Guard & One-Click Continue -->
       <div
         v-if="message.role === 'assistant' && message.truncatedByLength"
         class="st-cw-banner st-cw-banner--warn st-cw-truncation-banner"
       >
         <span>
-          ⚠️ 本条回复达到单次最大输出上限（<code>{{ message.finishReason || 'length' }}</code>）已被截断。建议在上方摘要抽屉提高「输出 max_tokens 覆写」，或直接续写剩余内容：
+          ⚠️ 本条回复达到单次最大输出上限（<code>{{ message.finishReason || 'length' }}</code>）已被截断。可在「设置 → 兼容与预算」提高输出上限，或点击续写剩余内容：
         </span>
         <button
           type="button"
@@ -407,7 +477,7 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
         继续写
       </button>
 
-      <!-- Bubble One-Click Write to SillyTavern Bar (Phase 5A §3.1 item 4) -->
+      <!-- Always-visible Proposal Status & Safe Direct-Write Bar (Phase 6 §3.4) -->
       <div
         v-if="message.role === 'assistant' && linkedDiff && linkedDiff.totalCount > 0"
         class="st-cw-bubble-apply-wrap"
@@ -418,30 +488,30 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
               v-if="linkedDiff.pendingCount > 0"
               type="button"
               class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-              :disabled="isBusy || !hasBoundCard"
-              title="复用双向互斥锁、新鲜读冲突校验与写前滚动快照，安全写入宿主酒馆（可随时一键回滚）"
+              :disabled="isQuickApplyBlocked"
+              :title="quickApplyTooltip"
               @click="emit('quick-apply-diff', message.id)"
             >
-              ⚡ 一键写入酒馆 ({{ linkedDiff.pendingCount }}项)
+              直接写入 {{ linkedDiff.pendingCount }} 项（可回滚）
             </button>
             <span
               v-else-if="linkedDiff.appliedCount > 0"
               class="st-cw-badge st-cw-badge--success"
             >
-              ✅ 已写入酒馆 ({{ linkedDiff.appliedCount }}项)
+              ✅ 已写入 ({{ linkedDiff.appliedCount }} 项)
             </span>
             <span
               v-if="linkedDiff.pendingCount > 0 && linkedDiff.hasShrinkWarning"
               class="st-cw-badge st-cw-badge--danger"
-              title="本批提案含字数大幅缩水（跌破原长 65%）条目，建议先审阅 Diff"
+              title="含字数大幅缩水（跌破原长 65%）项，已禁用快捷写入，请先前往「提案」页审阅"
             >
-              ⚠️ 含字数大幅缩水项
+              ⚠️ 含大幅缩水项（需先审阅）
             </span>
             <span
               v-if="linkedDiff.conflictCount > 0"
               class="st-cw-badge st-cw-badge--warn"
             >
-              ⚠️ {{ linkedDiff.conflictCount }} 项基线冲突
+              ⚠️ {{ linkedDiff.conflictCount }} 项冲突（需先审阅）
             </span>
           </div>
 
@@ -450,7 +520,7 @@ function handleQuickFill(target: 'description' | 'greeting_new' | 'worldbook_new
             class="st-cw-btn st-cw-btn--sm"
             @click="emit('open-diff-tab')"
           >
-            🔍 审阅 Diff
+            🔍 审阅提案
           </button>
         </div>
 

@@ -28,6 +28,7 @@ import type { WorkbenchStore } from '@/state/workbenchStore';
 
 const props = defineProps<{
   store: WorkbenchStore;
+  isDualPane?: boolean;
   guardUnsaved?: (action: () => void | Promise<void>) => void;
 }>();
 
@@ -35,6 +36,7 @@ const emit = defineEmits<{
   (e: 'open-card-picker'): void;
   (e: 'open-snapshots'): void;
   (e: 'open-preview'): void;
+  (e: 'open-audition'): void;
 }>();
 
 function runGuarded(action: () => void | Promise<void>): void {

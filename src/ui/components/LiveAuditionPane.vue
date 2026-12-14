@@ -22,15 +22,19 @@ const props = withDefaults(
     store: WorkbenchStore;
     active?: boolean;
     isMobileViewport?: boolean;
+    isDualPane?: boolean;
     guardUnsaved?: (action: () => void | Promise<void>) => void;
   }>(),
   {
     active: true,
+    isDualPane: true,
   },
 );
 
 const emit = defineEmits<{
   (e: 'open-card-picker'): void;
+  (e: 'open-diff'): void;
+  (e: 'open-preview'): void;
   (e: 'open-worldbook-entry', uid: number): void;
   (e: 'insert-to-chat', text: string): void;
   (e: 'send-to-chat', text: string): void;

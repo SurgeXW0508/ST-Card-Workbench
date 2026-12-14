@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue';
-import type { StagingDiffItem, WorkbenchMessage } from '@/types';
+import type { CompatLevel, StagingDiffItem, WorkbenchMessage } from '@/types';
 import { applyTextEdit, computeDiffShrinkWarning } from '@/domain/diffEngine';
 import { isReadResultFoldedInContext } from '@/domain/promptAssembler';
 import type { ActiveQuickPromptChip, WorkbenchStore } from '@/state/workbenchStore';
 import ContextOverflowPanel from './ContextOverflowPanel.vue';
 import MessageItem from './MessageItem.vue';
 import PromptPreviewDrawer from './PromptPreviewDrawer.vue';
+import NoticeStack, { type NoticeStackItem } from './shared/NoticeStack.vue';
+import TwoStepConfirm from './shared/TwoStepConfirm.vue';
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -19,8 +21,10 @@ const emit = defineEmits<{
   (e: 'open-blueprints-tab'): void;
   (e: 'open-manuals-tab'): void;
   (e: 'open-scratchpad-tab'): void;
+  (e: 'open-compat-tab'): void;
   (e: 'open-diff-tab'): void;
   (e: 'open-assets-tab'): void;
+  (e: 'open-card-picker'): void;
 }>();
 
 const messagesEl = ref<HTMLElement | null>(null);
@@ -29,7 +33,6 @@ const docFileInputEl = ref<HTMLInputElement | null>(null);
 
 const isRenamingThread = ref(false);
 const renameDraft = ref('');
-const confirmDeleteThread = ref(false);
 
 const isDragOver = ref(false);
 let dragDepth = 0;
@@ -37,6 +40,74 @@ const { isParsingAttachment, attachmentError } = props.store;
 const bubbleApplyFeedback = reactive<
   Record<string, { type: 'info' | 'warn' | 'danger'; text: string }>
 >({});
+
+const COMPAT_LABELS: Record<CompatLevel, string> = {
+  isolated: '隔离',
+  standard: '标准',
+  full: '完整',
+};
+
+const chatNotices = computed<NoticeStackItem[]>(() => {
+  const list: NoticeStackItem[] = [];
+  if (props.store.threadActionError.value) {
+    list.push({
+      id: 'thread-action-error',
+      level: 'danger',
+      priority: 0,
+      message: props.store.threadActionError.value,
+      dismissible: true,
+      onDismiss: () => {
+        props.store.threadActionError.value = null;
+      },
+    });
+  }
+  if (!props.store.generationAvailable.value) {
+    list.push({
+      id: 'gen-unavailable',
+      level: 'warn',
+      priority: 1,
+      message: `当前连接不可用于写卡生成：${props.store.generationUnavailableReason.value ?? ''}`,
+      actions: [
+        {
+          label: '重新检测',
+          onClick: () => props.store.refreshHostPresets(),
+        },
+      ],
+    });
+  }
+  if (props.store.missingNamedPreset.value) {
+    list.push({
+      id: 'missing-preset',
+      level: 'warn',
+      priority: 2,
+      message: `指定的预设「${props.store.missingNamedPreset.value}」不存在（已清除旧快照，发送前请切换有效预设）。`,
+      actions: [
+        {
+          label: '管理预设',
+          onClick: () => emit('open-preset-tab'),
+        },
+      ],
+    });
+  }
+  if (props.store.boundAssetBlockReason.value && props.store.threadReadError.value === null) {
+    list.push({
+      id: 'bound-asset-gate',
+      level: props.store.assetLoading.value ? 'info' : 'warn',
+      priority: 3,
+      message: props.store.boundAssetBlockReason.value,
+      actions:
+        !props.store.assetLoading.value && !props.store.isWritingAsset.value
+          ? [
+              {
+                label: '重试加载',
+                onClick: () => void props.store.loadBoundAssetForActiveThread({ ensureBaseline: true }),
+              },
+            ]
+          : undefined,
+    });
+  }
+  return list;
+});
 
 function itemHasShrinkWarning(item: StagingDiffItem): boolean {
   const op = item.op;
@@ -138,23 +209,25 @@ function handleBubbleQuickApply(messageId: string): void {
     if (outcome.status === 'ok') {
       bubbleApplyFeedback[messageId] = {
         type: 'info',
-        text: `已安全写入 ${outcome.appliedIds.length} 项提案至酒馆，并已自动留存写前滚动快照（随时可回滚）。`,
+        text: `已安全写入 ${outcome.appliedIds.length} 项提案，并已自动留存写前滚动快照（随时可回滚）。`,
       };
     } else if (outcome.status === 'conflict') {
-      const binding = outcome.conflicts.find(c => c.pendingBinding);
+      const binding = outcome.conflicts.find((c) => c.pendingBinding);
       bubbleApplyFeedback[messageId] = {
         type: 'warn',
-        text: binding?.reason ?? `检测到 ${outcome.conflicts.length} 项基线冲突，已暂停整批写入。请点击右侧「🔍 审阅 Diff」处理冲突或强写。`,
+        text:
+          binding?.reason ??
+          `检测到 ${outcome.conflicts.length} 项基线冲突，已暂停写入。请点击「审阅提案」处理冲突。`,
       };
     } else if (outcome.status === 'snapshot_failed') {
       bubbleApplyFeedback[messageId] = {
         type: 'danger',
-        text: `写前快照失败，已中止写入：${outcome.error}（可前往 Diff 队列确认是否跳过快照写入）`,
+        text: `写前快照失败，已中止写入：${outcome.error}（可前往「提案」页确认是否跳过快照写入）`,
       };
     } else if (outcome.status === 'partial_failure') {
       bubbleApplyFeedback[messageId] = {
         type: 'danger',
-        text: `${outcome.error}（请前往 Diff 队列或快照列表一键回滚）`,
+        text: `${outcome.error}（请前往「提案」或「资产 → 快照」一键回滚）`,
       };
     } else {
       bubbleApplyFeedback[messageId] = {
@@ -270,9 +343,7 @@ function submitRenameThread(): void {
 function handleSelectThread(event: Event): void {
   const target = event.target as HTMLSelectElement;
   const nextThreadId = target.value;
-  confirmDeleteThread.value = false;
   if (props.store.hasUnsavedAssetDrafts.value) {
-    // Revert select DOM value until user confirms
     target.value = props.store.threadsIndex.activeThreadId ?? props.store.activeThread.value.id;
   }
   runGuarded(async () => {
@@ -283,7 +354,6 @@ function handleSelectThread(event: Event): void {
 }
 
 function handleCreateThread(): void {
-  confirmDeleteThread.value = false;
   runGuarded(async () => {
     await props.store.createThread();
     composerEl.value?.focus();
@@ -291,11 +361,6 @@ function handleCreateThread(): void {
 }
 
 async function handleDeleteThread(): Promise<void> {
-  if (!confirmDeleteThread.value) {
-    confirmDeleteThread.value = true;
-    return;
-  }
-  confirmDeleteThread.value = false;
   const targetId = props.store.threadsIndex.activeThreadId ?? props.store.activeThread.value.id;
   await props.store.deleteThread(targetId);
 }
@@ -391,8 +456,9 @@ defineExpose({
     @drop="handleDrop"
   >
     <div v-if="isDragOver" class="st-cw-drop-overlay" aria-live="polite">
-      <span>📄 松开以将本地参考文档（.txt / .md / .csv / .docx）作为折叠附件加入本轮对话</span>
+      <span>📄 松开以将本地参考文档（.txt / .md / .csv / .docx）加入本轮对话</span>
     </div>
+
     <!-- Thread Switcher Bar -->
     <div class="st-cw-thread-bar">
       <template v-if="isRenamingThread">
@@ -447,107 +513,40 @@ defineExpose({
         >
           重命名
         </button>
-        <button
-          type="button"
-          class="st-cw-btn st-cw-btn--sm"
-          :class="confirmDeleteThread ? 'st-cw-btn--danger' : 'st-cw-btn--ghost'"
-          :title="confirmDeleteThread ? '再次点击确认删除当前对话' : '删除当前对话'"
+        <TwoStepConfirm
+          label="删除"
+          confirm-label="确认删除"
+          variant="ghost"
+          title="删除当前对话"
           :disabled="store.isWritingAsset.value"
-          @click="handleDeleteThread"
-          @blur="confirmDeleteThread = false"
-        >
-          {{ confirmDeleteThread ? '确认删除？' : '删除' }}
-        </button>
+          @confirm="handleDeleteThread"
+        />
       </template>
     </div>
 
-    <!-- Collapsed-by-default Preset Lens & Assembled Prompt Summary -->
+    <!-- Collapsed-by-default Prompt Summary & 3-Section Drawer -->
     <PromptPreviewDrawer
       :store="store"
       @open-preset-tab="emit('open-preset-tab')"
       @open-packs-tab="emit('open-packs-tab')"
-      @open-blueprints-tab="emit('open-blueprints-tab')"
-      @open-manuals-tab="emit('open-manuals-tab')"
+      @open-compat-tab="emit('open-compat-tab')"
     />
 
-    <!-- Chat Completion Capability Notice (independent from TavernHelper) -->
-    <div v-if="!store.generationAvailable.value" style="padding: 8px 12px 0;">
-      <div class="st-cw-banner st-cw-banner--warn">
-        <div>
-          <strong>当前连接不可用于写卡生成</strong><br />
-          {{ store.generationUnavailableReason.value }}
-        </div>
-        <button
-          type="button"
-          class="st-cw-btn st-cw-btn--sm"
-          @click="store.refreshHostPresets()"
-        >
-          重新检测
-        </button>
-      </div>
+    <!-- Consolidated Chat Status Notices -->
+    <div v-if="chatNotices.length > 0" class="st-cw-chat-notices">
+      <NoticeStack :items="chatNotices" :max-visible="2" compact />
     </div>
 
-    <!-- Missing Named Preset Warning -->
-    <div v-if="store.missingNamedPreset.value" style="padding: 8px 12px 0;">
-      <div class="st-cw-banner st-cw-banner--warn">
-        <span>
-          指定的预设「{{ store.missingNamedPreset.value }}」不存在（已清除旧快照，发送前请切换有效预设）。
-        </span>
-        <button
-          type="button"
-          class="st-cw-btn st-cw-btn--sm"
-          @click="emit('open-preset-tab')"
-        >
-          前往滤镜
-        </button>
-      </div>
-    </div>
-
-    <!-- P1-2: Bound-Card Asset Readiness Gate Banner -->
-    <div
-      v-if="store.boundAssetBlockReason.value && store.threadReadError.value === null"
-      style="padding: 8px 12px 0;"
-    >
-      <div
-        class="st-cw-banner"
-        :class="store.assetLoading.value ? 'st-cw-banner--info' : 'st-cw-banner--warn'"
-      >
-        <span>{{ store.boundAssetBlockReason.value }}</span>
-        <button
-          v-if="!store.assetLoading.value && !store.isWritingAsset.value"
-          type="button"
-          class="st-cw-btn st-cw-btn--sm"
-          @click="store.loadBoundAssetForActiveThread({ ensureBaseline: true })"
-        >
-          重试加载
-        </button>
-      </div>
-    </div>
-
-    <!-- Transient Action / Switch Error Banner -->
-    <div v-if="store.threadActionError.value" style="padding: 8px 12px 0;">
-      <div class="st-cw-banner st-cw-banner--danger">
-        <span>{{ store.threadActionError.value }}</span>
-        <button
-          type="button"
-          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-          @click="store.threadActionError.value = null"
-        >
-          ✕
-        </button>
-      </div>
-    </div>
-
-    <!-- Single-Thread Read Error Isolation (preserves config & index; does not overwrite file) -->
+    <!-- Single-Thread Read Error Isolation -->
     <div v-if="store.threadReadError.value" class="st-cw-empty-state">
       <h3>当前对话读取失败</h3>
-      <div class="st-cw-banner st-cw-banner--danger" style="margin: 10px 0; text-align: left;">
+      <div class="st-cw-banner st-cw-banner--danger st-cw-my-sm">
         <span>{{ store.threadReadError.value }}</span>
       </div>
-      <p style="margin-bottom: 14px;">
-        提示词积木、预设滤镜、草稿本与其他对话索引均完整保留，当前受损对话文件未被改写。
+      <p>
+        提示词积木、预设方案、草稿本与其他对话索引均完整保留，当前受损对话文件未被改写。
       </p>
-      <div class="st-cw-toolbar-row" style="justify-content: center;">
+      <div class="st-cw-toolbar-row st-cw-empty-actions">
         <button
           type="button"
           class="st-cw-btn st-cw-btn--primary"
@@ -566,19 +565,93 @@ defineExpose({
       </div>
     </div>
 
-    <!-- Messages Stream -->
+    <!-- Messages Stream / 3-Step Onboarding Card (§2) -->
     <div v-else ref="messagesEl" class="st-cw-messages">
       <div
         v-if="store.activeThread.value.messages.length === 0"
-        class="st-cw-empty-state"
+        class="st-cw-onboarding"
       >
-        <h3>{{ store.boundAsset.value ? `已绑定：${store.activeThread.value.boundCard?.displayName}` : '欢迎使用写卡工作台' }}</h3>
-        <p v-if="store.boundAsset.value">
-          常驻角色卡目录已自动注入。默认处于「讨论模式」（仅按需查阅，不输出补丁）；切换为「改卡模式」后，模型生成的 <code>&lt;cw_patch&gt;</code> 会进入右侧 Diff 审批队列。
-        </p>
-        <p v-else>
-          写卡请求经由酒馆 Chat Completion 服务静默发送，零世界书与普通 RP 副作用。可先自由脑暴，或点击顶栏随时绑定已有角色卡 / 新建角色卡。
-        </p>
+        <h3 class="st-cw-onboarding-title">
+          {{
+            store.boundAsset.value
+              ? `开始协作：${store.activeThread.value.boundCard?.displayName}`
+              : '写卡工作台 · 三步快速上手'
+          }}
+        </h3>
+
+        <ol class="st-cw-onboarding-steps">
+          <li class="st-cw-onboarding-step">
+            <div class="st-cw-onboarding-step-head">
+              <strong>① 选择角色卡（或先自由脑暴）</strong>
+              <span
+                class="st-cw-badge"
+                :class="store.boundAsset.value ? 'st-cw-badge--success' : ''"
+              >
+                {{ store.boundAsset.value ? `已绑定：${store.activeThread.value.boundCard?.displayName}` : '未绑卡 · 自由脑暴' }}
+              </span>
+            </div>
+            <p class="st-cw-text-xs st-cw-text-secondary">
+              绑定已有卡或新建卡后，工作台会自动注入常驻角色卡目录并开启提案审阅与快照保护；也可跳过直接构思。
+            </p>
+            <div class="st-cw-toolbar-row">
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                :disabled="store.isWritingAsset.value"
+                @click="emit('open-card-picker')"
+              >
+                选择角色卡
+              </button>
+              <button
+                v-if="!store.boundAsset.value"
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+                @click="focusComposer"
+              >
+                跳过，先自由脑暴
+              </button>
+            </div>
+          </li>
+
+          <li class="st-cw-onboarding-step">
+            <div class="st-cw-onboarding-step-head">
+              <strong>② 确认当前提示词来源</strong>
+            </div>
+            <div class="st-cw-onboarding-sources">
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                @click="emit('open-preset-tab')"
+              >
+                预设：已选 {{ store.retainedPresetEntryCount.value }} 条 →
+              </button>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                @click="emit('open-packs-tab')"
+              >
+                积木：启用 {{ store.enabledPacks.value.length }} 个 →
+              </button>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                @click="emit('open-compat-tab')"
+              >
+                兼容级别：{{ COMPAT_LABELS[store.activeCompatLevel.value] }} →
+              </button>
+            </div>
+          </li>
+
+          <li class="st-cw-onboarding-step">
+            <div class="st-cw-onboarding-step-head">
+              <strong>③ 在下方输入需求</strong>
+            </div>
+            <p class="st-cw-text-xs st-cw-text-secondary">
+              <strong>讨论模式</strong>：仅脑暴与按需查阅，不会改动角色卡；
+              <strong>改卡模式</strong>：模型输出结构化改动进入「提案」队列，逐项审阅后再写入，写入前自动创建可回滚快照。
+            </p>
+          </li>
+        </ol>
       </div>
 
       <MessageItem
@@ -608,94 +681,85 @@ defineExpose({
       />
     </div>
 
-    <!-- Quick-Prompt Capsules, Mode Switch & Input Composer -->
+    <!-- Composer Area: strictly <= 3 layers per Phase 6 §4.2 -->
     <div class="st-cw-composer-wrap">
-      <!-- Dual-Mode Bar (only visible when bound to a loaded card) -->
-      <div v-if="store.boundAsset.value" class="st-cw-mode-bar">
-        <div class="st-cw-mode-toggle" role="group" aria-label="写卡协作模式">
+      <!-- Layer 1: Unified Mode + Blueprint + Attachment Toolbar -->
+      <div class="st-cw-composer-tools">
+        <div
+          v-if="store.boundAsset.value"
+          class="st-cw-mode-toggle"
+          role="group"
+          aria-label="写卡协作模式"
+        >
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm"
             :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'brainstorm' }"
             :disabled="store.isGenerating.value"
-            title="讨论模式：允许模型按需 <cw_read> 查阅，不接收 <cw_patch> 补丁"
+            title="讨论模式：仅按需查阅，不生成改卡提案"
             @click="store.setAuthoringMode('brainstorm')"
           >
-            💭 讨论模式
+            💭 讨论
           </button>
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm"
             :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'patch' }"
             :disabled="store.isGenerating.value"
-            title="改卡模式：允许模型输出结构化 <cw_patch> 提案进入右侧 Diff 审批队列"
+            title="改卡模式：生成结构化改卡提案进入「提案」审阅队列"
             @click="store.setAuthoringMode('patch')"
           >
-            🛠️ 改卡模式
+            🛠️ 改卡
           </button>
         </div>
 
-        <button
-          v-if="store.pendingDiffCount.value > 0"
-          type="button"
-          class="st-cw-badge st-cw-badge--success"
-          style="cursor: pointer;"
-          @click="emit('open-diff-tab')"
-        >
-          ⚖️ 待审 Diff ({{ store.pendingDiffCount.value }}) →
-        </button>
-      </div>
-
-      <!-- Authoring Blueprint Mount + Reference Document Attachment Bar (Phase 5A) -->
-      <div class="st-cw-composer-tools">
         <div class="st-cw-blueprint-picker">
-          <label class="st-cw-blueprint-label" for="st_cw_thread_blueprint">📐 配方</label>
+          <label class="st-cw-sr-only" for="st_cw_thread_blueprint">挂载经验配方</label>
           <select
             id="st_cw_thread_blueprint"
             class="st-cw-select st-cw-blueprint-select"
             :value="store.activeThread.value.activeBlueprintId ?? ''"
             :disabled="store.threadReadError.value !== null || store.isGenerating.value"
-            aria-label="当前会话挂载的制卡经验配方"
+            aria-label="当前对话挂载的制卡经验配方"
             @change="handleBlueprintSelectChange"
           >
-            <option value="">不挂载经验配方</option>
+            <option value="">配方：无</option>
             <option
               v-for="bp in store.config.authoringBlueprints ?? []"
               :key="bp.id"
               :value="bp.id"
             >
-              {{ bp.name }}
+              📐 {{ bp.name }}
             </option>
           </select>
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-            title="打开制卡经验配方库（新建、编辑或从当前绑定卡提炼）"
-            @click="emit('open-blueprints-tab')"
-          >
-            管理
-          </button>
         </div>
 
-        <div class="st-cw-toolbar-row">
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm"
-            :disabled="isParsingAttachment || store.threadReadError.value !== null"
-            title="选择或拖入本地参考文档（.txt / .md / .csv / .docx，支持 UTF-8 / GB18030 自动防乱码）"
-            @click="triggerDocFilePicker"
-          >
-            {{ isParsingAttachment ? '解析文档中…' : '📎 附加参考文档' }}
-          </button>
-          <input
-            ref="docFileInputEl"
-            type="file"
-            multiple
-            accept=".txt,.md,.markdown,.csv,.docx,text/plain,text/markdown,text/csv,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            class="st-cw-sr-only"
-            @change="handleDocFileChange"
-          />
-        </div>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm"
+          :disabled="isParsingAttachment || store.threadReadError.value !== null"
+          title="选择或拖入本地参考文档（.txt / .md / .csv / .docx）"
+          @click="triggerDocFilePicker"
+        >
+          {{ isParsingAttachment ? '解析中…' : '📎 附件' }}
+        </button>
+        <input
+          ref="docFileInputEl"
+          type="file"
+          multiple
+          accept=".txt,.md,.markdown,.csv,.docx,text/plain,text/markdown,text/csv,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          class="st-cw-sr-only"
+          @change="handleDocFileChange"
+        />
+
+        <button
+          v-if="store.boundAsset.value && store.pendingDiffCount.value > 0"
+          type="button"
+          class="st-cw-badge st-cw-badge--success st-cw-clickable st-cw-ml-auto"
+          @click="emit('open-diff-tab')"
+        >
+          ⚖️ 待审提案 ({{ store.pendingDiffCount.value }}) →
+        </button>
       </div>
 
       <div v-if="attachmentError" class="st-cw-banner st-cw-banner--danger">
@@ -729,7 +793,11 @@ defineExpose({
         </span>
       </div>
 
-      <div v-if="store.activeQuickPrompts.value.length > 0" class="st-cw-capsules">
+      <!-- Layer 2: Single-Row Horizontally Scrollable Quick Capsules -->
+      <div
+        v-if="store.activeQuickPrompts.value.length > 0"
+        class="st-cw-capsules st-cw-capsules--scroll"
+      >
         <button
           v-for="chip in store.activeQuickPrompts.value"
           :key="`${chip.packId}-${chip.id}`"
@@ -751,6 +819,7 @@ defineExpose({
         </button>
       </div>
 
+      <!-- Layer 3: Textarea + Send / Stop -->
       <div class="st-cw-composer-row">
         <textarea
           ref="composerEl"
@@ -760,7 +829,7 @@ defineExpose({
           :disabled="store.threadReadError.value !== null"
           :placeholder="
             store.boundAsset.value && store.authoringMode.value === 'patch'
-              ? '输入改卡需求，模型将输出结构化 Diff 提案供勾选落盘…（Ctrl/Cmd + Enter 发送）'
+              ? '输入改卡需求，模型将生成结构化提案供审阅写入…（Ctrl/Cmd + Enter 发送）'
               : '输入角色灵感、世界观拆解要求或润色需求…（Ctrl/Cmd + Enter 发送）'
           "
           @keydown="handleComposerKeydown"
@@ -795,7 +864,7 @@ defineExpose({
       </div>
     </div>
 
-    <!-- Phase 6A (§3.3): Context Limit Overflow Intercept Dialog -->
+    <!-- Context Limit Overflow Intercept Dialog -->
     <ContextOverflowPanel
       :state="store.pendingContextOverflow.value"
       :busy="store.isGenerating.value"

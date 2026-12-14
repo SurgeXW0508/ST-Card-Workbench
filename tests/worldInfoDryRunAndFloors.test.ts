@@ -661,7 +661,7 @@ describe('Phase 4 World Info Dry-Run Inspector & Live Floor MVU Variable Diagnos
     activeFlag.value = true;
     await flushUi();
     expect(mountEl.querySelector('.st-cw-wi-summary-strip')).not.toBeNull();
-    expect(mountEl.textContent).toContain('实机楼层本地干跑');
+    expect(mountEl.textContent).toContain('实机楼层本地模拟');
     expect(context.getWorldInfoPrompt).not.toHaveBeenCalled();
 
     app.unmount();

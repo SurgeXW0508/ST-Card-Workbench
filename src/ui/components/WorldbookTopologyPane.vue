@@ -41,7 +41,7 @@ function reorder() {
   const pending = props.store.stagingDiffItems.value.some(i =>
     i.status !== 'applied' && i.targetAvatar === props.asset.avatar && i.op.kind === 'worldbook_update' &&
     i.op.worldbookName === props.asset.primaryWorldbookName && i.op.fields.order !== undefined);
-  if (pending) { note.value = '已有排序提案，请先审阅 Diff。'; return; }
+  if (pending) { note.value = '已有排序提案，请先审阅提案。'; return; }
   if (props.store.stageDiffItems(ops)) emit('diff');
 }
 async function run(neutral: boolean) {
@@ -72,7 +72,7 @@ async function run(neutral: boolean) {
     <div class="st-cw-toolbar-row">
       <button class="st-cw-btn st-cw-btn--sm" :disabled="busy" @click="run(false)">全开场冷启动</button>
       <button class="st-cw-btn st-cw-btn--sm" :disabled="busy" @click="run(true)">中性句误触扫描</button>
-      <button class="st-cw-btn st-cw-btn--sm" :disabled="store.isGenerating.value || store.isWritingAsset.value" @click="reorder">按槽位整十重排 → Diff</button>
+      <button class="st-cw-btn st-cw-btn--sm" :disabled="store.isGenerating.value || store.isWritingAsset.value" @click="reorder">按位置整十重排 → 提案</button>
     </div>
     <p class="st-cw-card-desc">按已保存内容模拟一次递归。估算包含全部互斥候选，比例按权重计算，不执行动态模板、计时、随机抽取或预算裁剪。</p>
     <p v-if="note || busy">{{ busy ? '正在逐条模拟…' : note }}</p>

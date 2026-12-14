@@ -829,7 +829,7 @@ describe('Phase 3 MVU (Zod) Scaffold, Arbitrary-Depth Tree, Legacy Migration, Pa
     expect(emitted).toContain(`重复可选: ${dupOptionalExpr},`);
   });
 
-  it('blocks MvuStudioPane scaffold staging and direct apply while Schema editor has unsaved dirty drafts and re-enables them after revert or save', async () => {
+  it('removes direct-write scaffold button (§3.4) and blocks MvuStudioPane proposal staging while Schema editor has unsaved dirty drafts', async () => {
     const initialSchemaCode = [
       "import { registerMvuSchema } from 'https://testingcf.jsdelivr.net/gh/StageDog/tavern_resource/dist/util/mvu_zod.js';",
       'export const Schema = z.object({',
@@ -979,10 +979,10 @@ describe('Phase 3 MVU (Zod) Scaffold, Arbitrary-Depth Tree, Legacy Migration, Pa
         b.textContent?.includes(label),
       ) as HTMLButtonElement | undefined;
 
-    const stageBtn = findBtn('生成脚手架并推入暂存 Diff')!;
-    const directBtn = findBtn('一键直写脚手架')!;
+    const stageBtn = findBtn('生成脚手架并推入提案')!;
+    expect(stageBtn).toBeDefined();
+    expect(findBtn('一键直写')).toBeUndefined();
     expect(stageBtn.disabled).toBe(false);
-    expect(directBtn.disabled).toBe(false);
 
     // 1. Modify variable default from 0 -> 65 in the Zod tree editor (unsaved dirty draft)
     const defaultInput = mountEl.querySelector('.st-cw-zod-node-controls input[type="number"]') as HTMLInputElement;
@@ -993,7 +993,6 @@ describe('Phase 3 MVU (Zod) Scaffold, Arbitrary-Depth Tree, Legacy Migration, Pa
 
     expect(store.assetEditorDraft.mvuSchemaDraft.draftCode).toContain('.default(65)');
     expect(stageBtn.disabled).toBe(true);
-    expect(directBtn.disabled).toBe(true);
     expect(mountEl.textContent).toContain('下方 Schema 编辑器有未保存修改');
 
     // Switch CDN mirror while dirty, and attempt direct invocation bypassing disabled attribute
@@ -1001,8 +1000,6 @@ describe('Phase 3 MVU (Zod) Scaffold, Arbitrary-Depth Tree, Legacy Migration, Pa
     await flush();
     stageBtn.disabled = false;
     stageBtn.click();
-    directBtn.disabled = false;
-    directBtn.click();
     await flush();
 
     // Entry guard must prevent clobbering the 65 draft, staging diffs, or writing disk!
@@ -1010,21 +1007,19 @@ describe('Phase 3 MVU (Zod) Scaffold, Arbitrary-Depth Tree, Legacy Migration, Pa
     expect(store.stagingDiffItems.value).toHaveLength(0);
     expect(store.assetEditorDraft.mvuSchemaDraft.draftCode).toContain('.default(65)');
 
-    // 2. Click 「还原草稿」 -> draft resets to 0 and scaffold buttons re-enable
+    // 2. Click 「还原草稿」 -> draft resets to 0 and scaffold button re-enables
     const revertBtn = findBtn('还原草稿')!;
     revertBtn.click();
     await flush();
     expect(store.assetEditorDraft.mvuSchemaDraft.draftCode).toContain('.default(0)');
     expect(stageBtn.disabled).toBe(false);
-    expect(directBtn.disabled).toBe(false);
 
-    // 3. Edit default again to 65 -> buttons disable -> click 「保存 Schema 修改」 -> saves 65 & re-enables scaffold buttons
+    // 3. Edit default again to 65 -> button disables -> click 「保存 Schema 修改」 -> saves 65 & re-enables scaffold button
     const defaultInput2 = mountEl.querySelector('.st-cw-zod-node-controls input[type="number"]') as HTMLInputElement;
     defaultInput2.value = '65';
     defaultInput2.dispatchEvent(new Event('input'));
     await flush();
     expect(stageBtn.disabled).toBe(true);
-    expect(directBtn.disabled).toBe(true);
 
     const saveBtn = findBtn('保存 Schema 修改')!;
     expect(saveBtn.disabled).toBe(false);
@@ -1035,7 +1030,6 @@ describe('Phase 3 MVU (Zod) Scaffold, Arbitrary-Depth Tree, Legacy Migration, Pa
     expect(store.assetEditorDraft.mvuSchemaDraft.draftCode).toContain('.default(65)');
     expect(store.assetEditorDraft.mvuSchemaDraft.initialCode).toContain('.default(65)');
     expect(stageBtn.disabled).toBe(false);
-    expect(directBtn.disabled).toBe(false);
 
     app.unmount();
     mountEl.remove();

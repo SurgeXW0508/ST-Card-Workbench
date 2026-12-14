@@ -108,7 +108,7 @@ const rawJsonText = computed(() => {
     <div class="st-cw-mock-field-head">
       <span>
         <strong>{{ pathLabel || node.key }}</strong>
-        <span v-if="node.description" class="st-cw-card-desc" style="margin-left: 6px;">
+        <span v-if="node.description" class="st-cw-card-desc st-cw-ml-xs">
           {{ node.description }}
         </span>
       </span>
@@ -121,8 +121,7 @@ const rawJsonText = computed(() => {
         <input
           v-if="hasSliderRange"
           type="range"
-          class="st-cw-range"
-          style="flex: 1 1 auto;"
+          class="st-cw-range st-cw-flex-1"
           :min="node.min"
           :max="node.max"
           :step="node.isInt ? 1 : 'any'"
@@ -143,7 +142,7 @@ const rawJsonText = computed(() => {
 
     <!-- Boolean -->
     <template v-else-if="node.kind === 'boolean'">
-      <label style="display: flex; align-items: center; gap: 6px; font-size: 12.5px;">
+      <label class="st-cw-inline-check">
         <input
           type="checkbox"
           class="st-cw-checkbox"
@@ -193,10 +192,9 @@ const rawJsonText = computed(() => {
       <div
         v-for="(val, key) in objectValue"
         :key="String(key)"
-        class="st-cw-zod-node"
-        style="padding: 6px;"
+        class="st-cw-zod-node st-cw-pad-sm"
       >
-        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+        <div class="st-cw-toolbar-row st-cw-justify-between">
           <span class="st-cw-badge st-cw-badge--accent">{{ key }}</span>
           <button
             type="button"
@@ -218,8 +216,7 @@ const rawJsonText = computed(() => {
         <input
           v-model="newRecordKey"
           type="text"
-          class="st-cw-input"
-          style="flex: 1 1 auto;"
+          class="st-cw-input st-cw-flex-1"
           placeholder="新增动态键名（如：角色B）"
           @keyup.enter="addRecordEntry"
         />
@@ -239,10 +236,9 @@ const rawJsonText = computed(() => {
       <div
         v-for="(item, idx) in arrayValue"
         :key="idx"
-        class="st-cw-toolbar-row"
-        style="align-items: flex-start;"
+        class="st-cw-toolbar-row st-cw-align-start"
       >
-        <div style="flex: 1 1 auto;">
+        <div class="st-cw-flex-1">
           <MockVarNodeEditor
             v-if="node.itemNode"
             :node="node.itemNode"

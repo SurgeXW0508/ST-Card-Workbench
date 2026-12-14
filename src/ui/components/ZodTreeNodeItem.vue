@@ -233,8 +233,7 @@ function ensureArrayItemNode(): void {
         </template>
 
         <select
-          class="st-cw-select"
-          style="width: auto; min-width: 120px; padding: 4px 8px; font-size: 12px;"
+          class="st-cw-select st-cw-select--compact"
           :value="node.kind"
           :disabled="readonly"
           @change="handleKindChange(($event.target as HTMLSelectElement).value as ZodNodeKind)"
@@ -338,17 +337,17 @@ function ensureArrayItemNode(): void {
           <div class="st-cw-field">
             <label>数值选项</label>
             <div class="st-cw-toolbar-row">
-              <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+              <label class="st-cw-inline-check">
                 <input v-model="node.coerce" type="checkbox" class="st-cw-checkbox" :disabled="readonly" @change="emit('change')" />
-                coerce
+                <span>coerce</span>
               </label>
-              <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+              <label class="st-cw-inline-check">
                 <input v-model="node.isInt" type="checkbox" class="st-cw-checkbox" :disabled="readonly" @change="emit('change')" />
-                int
+                <span>int</span>
               </label>
-              <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+              <label class="st-cw-inline-check">
                 <input v-model="node.clamp" type="checkbox" class="st-cw-checkbox" :disabled="readonly" @change="emit('change')" />
-                clamp
+                <span>clamp</span>
               </label>
             </div>
           </div>
@@ -373,7 +372,7 @@ function ensureArrayItemNode(): void {
           <div class="st-cw-field">
             <label>默认值与选项</label>
             <div class="st-cw-toolbar-row">
-              <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+              <label class="st-cw-inline-check">
                 <input
                   type="checkbox"
                   class="st-cw-checkbox"
@@ -381,11 +380,11 @@ function ensureArrayItemNode(): void {
                   :disabled="readonly"
                   @change="node.defaultValue = ($event.target as HTMLInputElement).checked; emit('change')"
                 />
-                默认 true
+                <span>默认 true</span>
               </label>
-              <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+              <label class="st-cw-inline-check">
                 <input v-model="node.coerce" type="checkbox" class="st-cw-checkbox" :disabled="readonly" @change="emit('change')" />
-                coerce
+                <span>coerce</span>
               </label>
             </div>
           </div>
@@ -422,9 +421,9 @@ function ensureArrayItemNode(): void {
         <template v-else-if="node.kind === 'object'">
           <div class="st-cw-field">
             <label>对象模式</label>
-            <label style="display: flex; align-items: center; gap: 5px; font-size: 12px;">
+            <label class="st-cw-inline-check">
               <input v-model="node.loose" type="checkbox" class="st-cw-checkbox" :disabled="readonly" @change="emit('change')" />
-              z.looseObject（允许未知扩展键）
+              <span>z.looseObject（允许未知扩展键）</span>
             </label>
           </div>
         </template>
@@ -444,9 +443,9 @@ function ensureArrayItemNode(): void {
           </div>
           <div class="st-cw-field">
             <label>Record 变体</label>
-            <label style="display: flex; align-items: center; gap: 5px; font-size: 12px;">
+            <label class="st-cw-inline-check">
               <input v-model="node.recordPartial" type="checkbox" class="st-cw-checkbox" :disabled="readonly" @change="emit('change')" />
-              z.partialRecord
+              <span>z.partialRecord</span>
             </label>
           </div>
         </template>
@@ -456,8 +455,7 @@ function ensureArrayItemNode(): void {
           <label>默认值模式</label>
           <div class="st-cw-toolbar-row">
             <select
-              class="st-cw-select"
-              style="flex: 1 1 auto; padding: 4px 6px; font-size: 12px;"
+              class="st-cw-select st-cw-flex-1 st-cw-select--sm"
               :value="node.defaultMode ?? 'default'"
               :disabled="readonly"
               @change="handleDefaultModeChange"
@@ -466,9 +464,9 @@ function ensureArrayItemNode(): void {
               <option value="prefault">.prefault()</option>
               <option value="none">无默认值</option>
             </select>
-            <label style="display: flex; align-items: center; gap: 4px; font-size: 12px;">
+            <label class="st-cw-inline-check">
               <input v-model="node.optional" type="checkbox" class="st-cw-checkbox" :disabled="readonly" @change="emit('change')" />
-              optional
+              <span>optional</span>
             </label>
           </div>
         </div>

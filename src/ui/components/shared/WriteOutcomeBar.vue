@@ -1,10 +1,15 @@
 <script setup lang="ts">
 import type { AssetWriteOutcome } from '@/types';
 
-defineProps<{
-  outcome: AssetWriteOutcome | null;
-  showNextSteps?: boolean;
-}>();
+withDefaults(
+  defineProps<{
+    outcome: AssetWriteOutcome | null;
+    showNextSteps?: boolean;
+  }>(),
+  {
+    showNextSteps: true,
+  },
+);
 
 const emit = defineEmits<{
   (e: 'dismiss'): void;

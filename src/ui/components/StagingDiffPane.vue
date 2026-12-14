@@ -25,6 +25,11 @@ import {
   WORLDBOOK_ROLE_LABELS,
 } from '@/domain/worldbookDefaults';
 import type { WorkbenchStore } from '@/state/workbenchStore';
+import ActionMenu, { type ActionMenuItem } from './shared/ActionMenu.vue';
+import EmptyState from './shared/EmptyState.vue';
+import SaveAsCopyForm from './shared/SaveAsCopyForm.vue';
+import TwoStepConfirm from './shared/TwoStepConfirm.vue';
+import WriteOutcomeBar from './shared/WriteOutcomeBar.vue';
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -58,9 +63,57 @@ const editScriptNameDraft = ref('');
 const editError = ref<string | null>(null);
 
 const showSaveCopyPrompt = ref(false);
-const saveCopyName = ref('');
-const saveCopySwitchThread = ref(true);
+const confirmClearAll = ref(false);
 const actionNotice = ref<{ type: 'info' | 'warn' | 'danger'; text: string } | null>(null);
+
+const cardDisplayName = computed(() =>
+  props.store.boundAsset.value
+    ? getCardTextField(props.store.boundAsset.value.card, 'name') ||
+      props.store.boundAsset.value.avatar
+    : '新副本',
+);
+
+const toolbarMenuItems = computed<ActionMenuItem[]>(() => {
+  const empty = items.value.length === 0;
+  const busy = props.store.isGenerating.value;
+  return [
+    { id: 'select_all', label: '全选待审项', disabled: empty || busy },
+    { id: 'select_none', label: '取消全选', disabled: empty || busy },
+    { id: 'clear_applied', label: '清理已写入项', disabled: empty || busy },
+    {
+      id: 'save_copy',
+      label: '📄 另存为新角色卡副本',
+      disabled: !props.store.boundAsset.value || props.store.isWritingAsset.value || busy,
+      separatorBefore: true,
+    },
+    {
+      id: 'clear_all',
+      label: '🗑️ 清空全部提案',
+      danger: true,
+      disabled: empty || busy,
+      separatorBefore: true,
+    },
+  ];
+});
+
+function handleToolbarMenuSelect(id: string): void {
+  if (id === 'select_all') {
+    props.store.setAllDiffItemsSelected(true);
+  } else if (id === 'select_none') {
+    props.store.setAllDiffItemsSelected(false);
+  } else if (id === 'clear_applied') {
+    props.store.clearStagingDiff(true);
+  } else if (id === 'save_copy') {
+    showSaveCopyPrompt.value = true;
+  } else if (id === 'clear_all') {
+    confirmClearAll.value = true;
+  }
+}
+
+function handleConfirmClearAll(): void {
+  confirmClearAll.value = false;
+  props.store.clearStagingDiff(false);
+}
 
 const items = computed(() => props.store.stagingDiffItems.value);
 const selectedPendingCount = computed(
@@ -236,6 +289,63 @@ function getShrinkWarning(item: StagingDiffItem): DiffShrinkWarningInfo | null {
   return null;
 }
 
+const META_FIELD_LABELS: Record<string, string> = {
+  comment: '条目标题',
+  key: '主关键词',
+  keysecondary: '副关键词',
+  selective: '启用副关键词',
+  selectiveLogic: '副关键词逻辑',
+  constant: '触发方式',
+  disable: '禁用状态',
+  disabled: '禁用状态',
+  position: '注入位置',
+  depth: '注入深度',
+  order: '优先级',
+  role: '消息角色',
+  scanDepth: '扫描深度',
+  excludeRecursion: '不可被递归触发',
+  preventRecursion: '阻止继续递归',
+  delayUntilRecursion: '延迟递归',
+  scriptName: '正则名称',
+  findRegex: '查找正则',
+  replaceString: '替换内容',
+  trimStrings: '裁剪词',
+  placement: '作用范围',
+  markdownOnly: '仅影响显示',
+  promptOnly: '仅影响提示词',
+  runOnEdit: '编辑时运行',
+  substituteRegex: '宏替换模式',
+  minDepth: '最小深度',
+  maxDepth: '最大深度',
+  name: '脚本名称',
+  enabled: '启用状态',
+  info: '备注说明',
+  script: '脚本',
+  'depth_prompt.depth': '深度提示词·深度',
+  'depth_prompt.role': '深度提示词·角色',
+};
+
+const CARD_FIELD_LABELS: Record<string, string> = {
+  description: '角色描述',
+  personality: '性格设定',
+  scenario: '场景设定',
+  mes_example: '对话示例',
+  creator_notes: '创作者注释',
+  system_prompt: '系统提示词',
+  post_history_instructions: '历史后指令',
+  creator: '创作者',
+  character_version: '版本号',
+  tags: '标签',
+  depth_prompt: '深度提示词',
+};
+
+function getMetaFieldLabel(rawKey: string): string {
+  if (rawKey.startsWith('var:')) {
+    return `变量：${rawKey.slice(4)}`;
+  }
+  return META_FIELD_LABELS[rawKey] ?? rawKey;
+}
+
 function formatMetaValue(field: string, value: unknown): string {
   if (value === undefined) return '（未设置）';
   if (value === null) return '默认(null)';
@@ -372,7 +482,7 @@ function getMetadataChanges(item: StagingDiffItem): Array<{ field: string; befor
       rows.push({
         field: `var:${k}`,
         before: formatMetaValue(k, op.expectedBefore[k]),
-        after: '（UNSET 删除）',
+        after: '（移除键）',
       });
     }
   }
@@ -570,13 +680,7 @@ function handleApplySelected(options?: {
 }): void {
   runGuarded(async () => {
     actionNotice.value = null;
-    const outcome = await props.store.applySelectedStagingDiff(options);
-    if (outcome.status === 'ok') {
-      actionNotice.value = {
-        type: 'info',
-        text: `已成功应用 ${outcome.appliedIds.length} 项修改至宿主资产，并已留存写前快照。`,
-      };
-    }
+    await props.store.applySelectedStagingDiff(options);
   });
 }
 
@@ -610,46 +714,19 @@ function handleRollbackPartialFailure(snapshotId: string): void {
   });
 }
 
-function openSaveCopyForm(): void {
-  const baseName = props.store.boundAsset.value
-    ? getCardTextField(props.store.boundAsset.value.card, 'name') ||
-      props.store.boundAsset.value.avatar
-    : '新副本';
-  saveCopyName.value = `${baseName}_副本`;
-  showSaveCopyPrompt.value = true;
-}
-
-function submitSaveAsCopy(): void {
-  const trimmedName = saveCopyName.value.trim();
-  if (!trimmedName) return;
-  const shouldSwitch = saveCopySwitchThread.value;
-  const execute = async () => {
-    const res = await props.store.saveAsNewCardCopy({
-      newName: trimmedName,
-      switchThreadToCopy: shouldSwitch,
-    });
-    if (res.ok) {
-      showSaveCopyPrompt.value = false;
-      props.store.clearLastWriteOutcome();
-      actionNotice.value = {
-        type: 'info',
-        text: `已另存为新角色卡副本「${res.newAvatar}」${res.newWorldbookName ? `（独立主世界书：${res.newWorldbookName}）` : ''}。`,
-      };
-    } else {
-      actionNotice.value = { type: 'danger', text: `另存副本失败：${res.error}` };
-    }
+function handleCopySaved(payload: { newAvatar: string; newWorldbookName?: string }): void {
+  showSaveCopyPrompt.value = false;
+  props.store.clearLastWriteOutcome();
+  actionNotice.value = {
+    type: 'info',
+    text: `已另存为新角色卡副本「${payload.newAvatar}」${payload.newWorldbookName ? `（独立主世界书：${payload.newWorldbookName}）` : ''}。`,
   };
-  if (shouldSwitch) {
-    runGuarded(execute);
-  } else {
-    void execute();
-  }
 }
 
 function getKindLabel(op: PatchOperation): string {
   switch (op.kind) {
     case 'card_field_update':
-      return `字段:${op.field}`;
+      return CARD_FIELD_LABELS[op.field] ?? `字段:${op.field}`;
     case 'greeting_set_main':
       return '主开场白';
     case 'greeting_add':
@@ -661,9 +738,9 @@ function getKindLabel(op: PatchOperation): string {
     case 'worldbook_add':
       return '新增条目';
     case 'worldbook_update':
-      return `世界书 uid=${op.uid}`;
+      return `世界书 #${op.uid}`;
     case 'worldbook_delete':
-      return `删除 uid=${op.uid}`;
+      return `删除条目 #${op.uid}`;
     case 'regex_add':
       return '新增正则';
     case 'regex_update':
@@ -687,7 +764,7 @@ function getKindLabel(op: PatchOperation): string {
 <template>
   <section class="st-cw-panel">
     <div class="st-cw-panel-toolbar">
-      <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+      <div class="st-cw-toolbar-row st-cw-justify-between">
         <div class="st-cw-toolbar-row">
           <button
             type="button"
@@ -700,67 +777,75 @@ function getKindLabel(op: PatchOperation): string {
             "
             @click="handleApplySelected()"
           >
-            {{ store.isWritingAsset.value ? '正在落盘…' : `✓ 应用选中项 (${selectedPendingCount})` }}
+            {{ store.isWritingAsset.value ? '正在写入…' : `✓ 写入选中项 (${selectedPendingCount})` }}
           </button>
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm"
-            :disabled="items.length === 0 || store.isGenerating.value"
-            @click="store.setAllDiffItemsSelected(true)"
-          >
-            全选
-          </button>
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-            :disabled="items.length === 0 || store.isGenerating.value"
-            @click="store.setAllDiffItemsSelected(false)"
-          >
-            取消全选
-          </button>
-        </div>
-
-        <div class="st-cw-toolbar-row">
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm"
             :disabled="!store.boundAsset.value"
-            title="在隔离沙盒中叠加当前已勾选提案即时预览，无需先落盘"
+            title="在隔离沙盒中叠加当前已勾选提案即时预览，无需先写入"
             @click="emit('open-preview')"
           >
-            👁️ 叠加待审提案预览
+            👁️ 叠加预览
           </button>
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-            :disabled="items.length === 0 || store.isGenerating.value"
-            @click="store.clearStagingDiff(true)"
-          >
-            清理已应用
-          </button>
+        </div>
+
+        <div class="st-cw-toolbar-row">
+          <span v-if="items.length > 0" class="st-cw-badge">共 {{ items.length }} 项</span>
+          <ActionMenu
+            :items="toolbarMenuItems"
+            aria-label="提案队列更多操作"
+            @select="handleToolbarMenuSelect"
+          />
+        </div>
+      </div>
+
+      <!-- Two-Step Clear Queue Confirmation -->
+      <div v-if="confirmClearAll" class="st-cw-banner st-cw-banner--danger">
+        <span>确认清空全部 {{ items.length }} 项提案？此操作仅清除暂存队列，不会改动已写入资产。</span>
+        <div class="st-cw-toolbar-row">
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
-            :disabled="items.length === 0 || store.isGenerating.value"
-            @click="store.clearStagingDiff(false)"
+            @click="handleConfirmClearAll"
           >
-            清空队列
+            确认清空
+          </button>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            @click="confirmClearAll = false"
+          >
+            取消
           </button>
         </div>
       </div>
 
       <div v-if="actionNotice" class="st-cw-banner" :class="`st-cw-banner--${actionNotice.type}`">
         <span>{{ actionNotice.text }}</span>
-        <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost" @click="actionNotice = null">
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+          @click="actionNotice = null"
+        >
           ✕
         </button>
       </div>
 
-      <!-- Conflict Banner with 3 Required Exits (§2.2 item 3 + P1-2 unconfirmed read-back) -->
+      <!-- Post-Write Success Next Steps (§4.4) -->
+      <WriteOutcomeBar
+        v-if="store.lastWriteOutcome.value?.status === 'ok'"
+        :outcome="store.lastWriteOutcome.value"
+        @dismiss="store.clearLastWriteOutcome()"
+        @open-preview="emit('open-preview')"
+        @open-audition="emit('open-audition')"
+        @open-snapshots="emit('open-snapshots')"
+      />
+
+      <!-- Conflict Banner with 3 Required Exits + TwoStepConfirm Force Overwrite -->
       <div
-        v-if="store.lastWriteOutcome.value?.status === 'conflict'"
-        class="st-cw-banner st-cw-banner--warn"
-        style="flex-direction: column; align-items: stretch;"
+        v-else-if="store.lastWriteOutcome.value?.status === 'conflict'"
+        class="st-cw-banner st-cw-banner--warn st-cw-banner--col"
       >
         <div>
           <strong>以下修改需要核对，确认前请勿重复写入。</strong>
@@ -783,38 +868,33 @@ function getKindLabel(op: PatchOperation): string {
             type="button"
             class="st-cw-btn st-cw-btn--sm"
             :disabled="store.isWritingAsset.value || store.isGenerating.value"
-            @click="openSaveCopyForm"
+            @click="showSaveCopyPrompt = true"
           >
             2. 另存为新角色卡副本
           </button>
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+          <TwoStepConfirm
+            v-if="!store.lastWriteOutcome.value.conflicts.some((c) => c.pendingBinding)"
+            label="3. 仅对冲突项强制覆盖"
+            confirm-label="确认强制覆盖"
             :disabled="store.isWritingAsset.value || store.isGenerating.value"
-            v-if="!store.lastWriteOutcome.value.conflicts.some(c => c.pendingBinding)"
-            @click="handleForceOverwriteConflicts"
-          >
-            3. 仅对冲突项确认强制覆盖
-          </button>
+            @confirm="handleForceOverwriteConflicts"
+          />
         </div>
       </div>
 
-      <!-- Snapshot Failure Banner with explicit override (§2.4 item 2) -->
+      <!-- Snapshot Failure Banner with TwoStepConfirm explicit override -->
       <div
         v-else-if="store.lastWriteOutcome.value?.status === 'snapshot_failed'"
-        class="st-cw-banner st-cw-banner--danger"
-        style="flex-direction: column; align-items: stretch;"
+        class="st-cw-banner st-cw-banner--danger st-cw-banner--col"
       >
         <span>写前快照保存失败，已中止写入：{{ store.lastWriteOutcome.value.error }}</span>
         <div class="st-cw-toolbar-row">
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
+          <TwoStepConfirm
+            label="不留快照继续写入"
+            confirm-label="确认跳过快照"
             :disabled="store.isWritingAsset.value || store.isGenerating.value"
-            @click="handleSkipSnapshotAndApply"
-          >
-            不留快照继续写入
-          </button>
+            @confirm="handleSkipSnapshotAndApply"
+          />
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm"
@@ -825,11 +905,10 @@ function getKindLabel(op: PatchOperation): string {
         </div>
       </div>
 
-      <!-- Partial Failure Banner (§2.2 item 4) -->
+      <!-- Partial Failure Banner -->
       <div
         v-else-if="store.lastWriteOutcome.value?.status === 'partial_failure'"
-        class="st-cw-banner st-cw-banner--danger"
-        style="flex-direction: column; align-items: stretch;"
+        class="st-cw-banner st-cw-banner--danger st-cw-banner--col"
       >
         <span>{{ store.lastWriteOutcome.value.error }}</span>
         <div class="st-cw-toolbar-row">
@@ -870,52 +949,44 @@ function getKindLabel(op: PatchOperation): string {
         </button>
       </div>
 
-      <!-- Inline Save-as-Copy Form -->
-      <div v-if="showSaveCopyPrompt" class="st-cw-card">
-        <strong>另存为新角色卡副本（独立世界书隔离）</strong>
-        <input
-          v-model="saveCopyName"
-          class="st-cw-input"
-          type="text"
-          placeholder="输入新副本角色名称…"
-        />
-        <label style="display: flex; align-items: center; gap: 6px; font-size: 12px;">
-          <input v-model="saveCopySwitchThread" type="checkbox" class="st-cw-checkbox" />
-          <span>创建后将当前会话切绑至新副本</span>
-        </label>
-        <div class="st-cw-toolbar-row">
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-            :disabled="!saveCopyName.trim() || store.isWritingAsset.value || store.isGenerating.value"
-            @click="submitSaveAsCopy"
-          >
-            确认另存副本
-          </button>
-          <button type="button" class="st-cw-btn st-cw-btn--sm" @click="showSaveCopyPrompt = false">
-            取消
-          </button>
-        </div>
-      </div>
+      <!-- Shared Save-as-Copy Form -->
+      <SaveAsCopyForm
+        v-if="showSaveCopyPrompt"
+        :store="store"
+        :default-name="cardDisplayName"
+        :default-switch-thread="true"
+        :show-cancel="true"
+        heading="另存为新角色卡副本（独立世界书隔离）"
+        :guard-unsaved="runGuarded"
+        @saved="handleCopySaved"
+        @cancel="showSaveCopyPrompt = false"
+      />
     </div>
 
     <div class="st-cw-panel-scroll">
-      <div v-if="!store.activeThread.value.boundCard" class="st-cw-empty-state">
-        <h3>尚未绑定目标角色卡</h3>
-        <p style="margin-bottom: 12px;">
-          绑定角色卡并切换至「改卡模式」后，AI 输出的 <code>&lt;cw_patch&gt;</code> 提案会集中进入此队列供逐条审阅与勾选落盘。
-        </p>
-        <button type="button" class="st-cw-btn st-cw-btn--primary" @click="emit('open-card-picker')">
-          绑定 / 新建角色卡
-        </button>
-      </div>
+      <EmptyState
+        v-if="!store.activeThread.value.boundCard"
+        title="尚未绑定目标角色卡"
+        description="选择角色卡并在{chat}切换为「改卡模式」后，AI 生成的结构化修改提案会集中进入这里供逐条审阅与写入。"
+        :is-dual-pane="isDualPane"
+      >
+        <template #actions>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--primary"
+            @click="emit('open-card-picker')"
+          >
+            选择角色卡
+          </button>
+        </template>
+      </EmptyState>
 
-      <div v-else-if="items.length === 0" class="st-cw-empty-state">
-        <h3>暂无待审改卡提案</h3>
-        <p>
-          在左侧输入栏切换为「改卡模式」或点击某条助手消息旁的「整理为改卡提案」，模型生成的结构化修改会先暂存在这里，未经你勾选确认绝不会改动酒馆资产。
-        </p>
-      </div>
+      <EmptyState
+        v-else-if="items.length === 0"
+        title="暂无待审提案"
+        description="在{chat}切换为「改卡模式」，或点击助手消息旁的「整理为改卡提案」，模型生成的结构化修改会先暂存在这里，未经你勾选确认绝不会改动酒馆资产。"
+        :is-dual-pane="isDualPane"
+      />
 
       <template v-else>
         <div v-for="group in groupedItems" :key="group.key" class="st-cw-diff-group">
@@ -935,7 +1006,7 @@ function getKindLabel(op: PatchOperation): string {
             }"
           >
             <div class="st-cw-card-head">
-              <label class="st-cw-card-title-row" style="cursor: pointer;">
+              <label class="st-cw-card-title-row st-cw-clickable">
                 <input
                   type="checkbox"
                   class="st-cw-checkbox"
@@ -953,10 +1024,12 @@ function getKindLabel(op: PatchOperation): string {
                   class="st-cw-badge st-cw-badge--danger"
                   :title="`更新后正文长度从 ${getShrinkWarning(item)!.beforeChars} 字骤降至 ${getShrinkWarning(item)!.afterChars} 字（占原长 ${getShrinkWarning(item)!.ratioPercent}%），请警惕模型偷懒缩写或丢失细节！`"
                 >
-                  ⚠️ 字数大幅缩水 ({{ getShrinkWarning(item)!.beforeChars }}→{{ getShrinkWarning(item)!.afterChars }}字, {{ getShrinkWarning(item)!.ratioPercent }}%)
+                  ⚠️ 字数大幅缩水 ({{ getShrinkWarning(item)!.beforeChars }}→{{
+                    getShrinkWarning(item)!.afterChars
+                  }}字, {{ getShrinkWarning(item)!.ratioPercent }}%)
                 </span>
                 <span v-if="item.status === 'applied'" class="st-cw-badge st-cw-badge--success">
-                  已应用
+                  已写入
                 </span>
                 <span v-else-if="item.status === 'conflict'" class="st-cw-badge st-cw-badge--warn">
                   基线已变化
@@ -965,13 +1038,16 @@ function getKindLabel(op: PatchOperation): string {
               </div>
             </div>
 
-            <div v-if="item.status === 'conflict' && item.conflictReason" class="st-cw-banner st-cw-banner--warn">
+            <div
+              v-if="item.status === 'conflict' && item.conflictReason"
+              class="st-cw-banner st-cw-banner--warn"
+            >
               <span>{{ item.conflictReason }}</span>
               <button
+                v-if="item.op.kind !== 'worldbook_add' || !item.op.pendingBinding"
                 type="button"
                 class="st-cw-btn st-cw-btn--sm"
                 :disabled="store.isGenerating.value"
-                v-if="item.op.kind !== 'worldbook_add' || !item.op.pendingBinding"
                 @click="store.rebaselineDiffItem(item.id)"
               >
                 按当前基线重新核对
@@ -979,34 +1055,42 @@ function getKindLabel(op: PatchOperation): string {
             </div>
 
             <!-- Inline Manual Tweak Form -->
-            <div v-if="editingDiffId === item.id" class="st-cw-field" style="gap: 8px;">
+            <div v-if="editingDiffId === item.id" class="st-cw-field st-cw-gap-sm">
               <div v-if="editError" class="st-cw-banner st-cw-banner--danger">
                 <span>{{ editError }}</span>
               </div>
 
-              <template v-if="item.op.kind === 'worldbook_add' || item.op.kind === 'worldbook_update'">
-                <label>条目标题 (comment)</label>
+              <template
+                v-if="item.op.kind === 'worldbook_add' || item.op.kind === 'worldbook_update'"
+              >
+                <label title="原始字段名：comment">条目标题</label>
                 <input v-model="editCommentDraft" class="st-cw-input" type="text" />
-                <label>主关键词（逗号分隔）</label>
+                <label title="原始字段名：key">主关键词（逗号分隔）</label>
                 <input v-model="editKeysDraft" class="st-cw-input" type="text" />
-                <label>条目正文 (content)</label>
+                <label title="原始字段名：content">条目正文</label>
                 <textarea v-model="editTextDraft" class="st-cw-textarea" rows="6" />
               </template>
 
               <template v-else-if="item.op.kind === 'regex_add' || item.op.kind === 'regex_update'">
-                <label>正则名称</label>
+                <label title="原始字段名：scriptName">正则名称</label>
                 <input v-model="editRegexNameDraft" class="st-cw-input" type="text" />
-                <label>查找正则 (findRegex)</label>
+                <label title="原始字段名：findRegex">查找正则</label>
                 <input v-model="editRegexFindDraft" class="st-cw-input" type="text" />
-                <label>替换内容 (replaceString)</label>
+                <label title="原始字段名：replaceString">替换内容</label>
                 <textarea v-model="editRegexReplaceDraft" class="st-cw-textarea" rows="3" />
               </template>
 
-              <template v-else-if="item.op.kind === 'card_script_add' || item.op.kind === 'card_script_update'">
-                <label>脚本名称 (name)</label>
+              <template
+                v-else-if="item.op.kind === 'card_script_add' || item.op.kind === 'card_script_update'"
+              >
+                <label title="原始字段名：name">脚本名称</label>
                 <input v-model="editScriptNameDraft" class="st-cw-input" type="text" />
-                <label>脚本正文 (content)</label>
-                <textarea v-model="editTextDraft" class="st-cw-textarea st-cw-code-textarea" rows="8" />
+                <label title="原始字段名：content">脚本正文</label>
+                <textarea
+                  v-model="editTextDraft"
+                  class="st-cw-textarea st-cw-code-textarea"
+                  rows="8"
+                />
               </template>
 
               <template v-else>
@@ -1014,7 +1098,7 @@ function getKindLabel(op: PatchOperation): string {
                 <textarea v-model="editTextDraft" class="st-cw-textarea" rows="6" />
               </template>
 
-              <div class="st-cw-toolbar-row" style="justify-content: flex-end;">
+              <div class="st-cw-toolbar-row st-cw-justify-end">
                 <button type="button" class="st-cw-btn st-cw-btn--sm" @click="editingDiffId = null">
                   取消
                 </button>
@@ -1041,7 +1125,7 @@ function getKindLabel(op: PatchOperation): string {
                 </thead>
                 <tbody>
                   <tr v-for="row in getMetadataChanges(item)" :key="row.field">
-                    <td class="st-cw-mono-hint">{{ row.field }}</td>
+                    <td :title="`原始字段名：${row.field}`">{{ getMetaFieldLabel(row.field) }}</td>
                     <td class="st-cw-diff-cell-before">{{ row.before }}</td>
                     <td class="st-cw-diff-cell-after">{{ row.after }}</td>
                   </tr>
@@ -1066,8 +1150,12 @@ function getKindLabel(op: PatchOperation): string {
                       <span class="st-cw-diff-gutter">~</span>
                       <span class="st-cw-diff-text">
                         <template v-for="(seg, sIdx) in line.segments" :key="sIdx">
-                          <del v-if="seg.type === 'del'" class="st-cw-diff-del">{{ seg.text }}</del>
-                          <ins v-else-if="seg.type === 'ins'" class="st-cw-diff-ins">{{ seg.text }}</ins>
+                          <del v-if="seg.type === 'del'" class="st-cw-diff-del">{{
+                            seg.text
+                          }}</del>
+                          <ins v-else-if="seg.type === 'ins'" class="st-cw-diff-ins">{{
+                            seg.text
+                          }}</ins>
                           <span v-else>{{ seg.text }}</span>
                         </template>
                       </span>
@@ -1088,7 +1176,7 @@ function getKindLabel(op: PatchOperation): string {
                 </div>
               </template>
 
-              <div class="st-cw-toolbar-row" style="justify-content: flex-end;">
+              <div class="st-cw-toolbar-row st-cw-justify-end">
                 <button
                   v-if="item.status !== 'applied' && canInlineTweak(item.op)"
                   type="button"

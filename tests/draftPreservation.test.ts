@@ -357,7 +357,7 @@ describe('§2.7 Unsaved Asset Editor Draft Preservation across Tab Switches & La
     // 2. Switch to 提案 tab and click Apply -> MUST be intercepted by unsaved guard banner with ZERO writes
     findButton('提案').click();
     await flushUi(10);
-    findButton('应用选中项').click();
+    findButton('写入选中项').click();
     await flushUi();
 
     expect(mountEl.textContent).toContain('资产编辑器存在未保存修改');
@@ -372,7 +372,7 @@ describe('§2.7 Unsaved Asset Editor Draft Preservation across Tab Switches & La
     expect(store.assetEditorDraft.cardDraft.description).toBe('Unsaved Handcrafted Story');
 
     // Click Apply again -> confirm "丢弃并继续" -> MUST reset draft + dirty flag cleanly AND apply Diff
-    findButton('应用选中项').click();
+    findButton('写入选中项').click();
     await flushUi();
     findButton('丢弃并继续').click();
     await flushUi(10);
@@ -770,8 +770,11 @@ describe('§2.7 Unsaved Asset Editor Draft Preservation across Tab Switches & La
     expect(store.assetEditorDraft.cardBaseline.description).toBe('V0');
     expect(store.assetEditorDraft.cardBaseline.alternate_greetings).toEqual(['Alt0']);
 
-    // 5. Explicit click on "3. 强制覆盖冲突项" -> writes V1 / Alt1 and aligns baseline cleanly
+    // 5. Explicit two-step click on "3. 强制覆盖冲突项" -> "确认强制覆盖" -> writes V1 / Alt1 and aligns baseline cleanly
     findButton('3. 强制覆盖冲突项').click();
+    await flushUi();
+    expect(mergeCallCount).toBe(0);
+    findButton('确认强制覆盖').click();
     await flushUi(10);
 
     expect(store.lastWriteOutcome.value?.status).toBe('ok');

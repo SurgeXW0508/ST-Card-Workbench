@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from 'vue';
 import type { WorkbenchStore } from '@/state/workbenchStore';
+import PanelToolbar from './shared/PanelToolbar.vue';
+import TwoStepConfirm from './shared/TwoStepConfirm.vue';
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -67,15 +69,14 @@ function handleResetManual(manualId: string): void {
 
 <template>
   <section class="st-cw-panel">
-    <div class="st-cw-panel-toolbar">
-      <div class="st-cw-toolbar-row" style="justify-content: space-between;">
-        <strong>📖 &lt;cw_read&gt; 按需深度手册（平时 0 Token）</strong>
+    <PanelToolbar
+      title="📖 按需深度手册"
+      description="平时不占上下文，仅当模型按需查阅时回填对应正文；可随时查看官方原版或按个人习惯覆写。"
+    >
+      <template #actions>
         <span class="st-cw-badge">共 {{ store.effectiveManuals.value.length }} 份</span>
-      </div>
-      <p class="st-cw-card-desc">
-        仅当模型在协作中发出 <code>&lt;cw_read&gt;</code>（<code>target: "manual"</code>）时才会按需回填对应正文。你可以直接查看官方原版，或按个人制卡习惯覆写任意手册。
-      </p>
-    </div>
+      </template>
+    </PanelToolbar>
 
     <div class="st-cw-panel-scroll">
       <div
@@ -111,7 +112,7 @@ function handleResetManual(manualId: string): void {
         <p class="st-cw-card-desc">{{ manual.summary }}</p>
 
         <!-- Inline Editor -->
-        <div v-if="editingManualId === manual.id" class="st-cw-field" style="gap: 8px;">
+        <div v-if="editingManualId === manual.id" class="st-cw-field st-cw-gap-sm">
           <textarea
             v-model="editContentDraft"
             class="st-cw-textarea"
@@ -122,20 +123,15 @@ function handleResetManual(manualId: string): void {
             <summary>查看官方封版原文对比 ({{ manual.officialContent.length }} 字)</summary>
             <pre class="st-cw-preview-item-body">{{ manual.officialContent }}</pre>
           </details>
-          <div class="st-cw-toolbar-row" style="justify-content: flex-end;">
-            <button
+          <div class="st-cw-toolbar-row st-cw-justify-end">
+            <TwoStepConfirm
               v-if="manual.isOverridden"
-              type="button"
-              class="st-cw-btn st-cw-btn--sm"
-              @click="handleResetManual(manual.id)"
-            >
-              🔄 恢复官方原版
-            </button>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm"
-              @click="cancelManualEditor"
-            >
+              label="🔄 恢复官方原版"
+              confirm-label="确认恢复"
+              variant="warn"
+              @confirm="handleResetManual(manual.id)"
+            />
+            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="cancelManualEditor">
               取消
             </button>
             <button
@@ -155,15 +151,14 @@ function handleResetManual(manualId: string): void {
             <pre class="st-cw-preview-item-body">{{ manual.content }}</pre>
           </details>
 
-          <div class="st-cw-toolbar-row" style="justify-content: flex-end;">
-            <button
+          <div class="st-cw-toolbar-row st-cw-justify-end">
+            <TwoStepConfirm
               v-if="manual.isOverridden"
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-              @click="handleResetManual(manual.id)"
-            >
-              🔄 恢复官方原版
-            </button>
+              label="🔄 恢复官方原版"
+              confirm-label="确认恢复"
+              variant="warn"
+              @confirm="handleResetManual(manual.id)"
+            />
             <button
               type="button"
               class="st-cw-btn st-cw-btn--sm"

@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, reactive, ref, watch } from 'vue';
+import type { RawWorldbookEntry, StagingDiffItem } from '@/types';
+import { getSortedWorldbookEntries } from '@/domain/cardCatalogBuilder';
+import {
+  buildIncrementalWorldbookUpdateOp,
+  createWorldbookEntryFormState,
+  deepClone,
+  type WorldbookEntryFormState,
+} from '@/domain/diffEngine';
+import { generateSafeId } from '@/domain/fingerprint';
 import {
   analyzeLiveFloor,
   extractHostFloorSnapshots,
@@ -16,6 +25,9 @@ import {
 } from '@/domain/worldInfoDryRun';
 import { WORKBENCH_TEST_CHAT_FILE, WORKBENCH_TEST_CHAT_NAME } from '@/services/hostAuditionBridge';
 import type { WorkbenchStore } from '@/state/workbenchStore';
+import WorldbookEntryEditor from './assets/WorldbookEntryEditor.vue';
+import ActionMenu, { type ActionMenuItem } from './shared/ActionMenu.vue';
+import EmptyState from './shared/EmptyState.vue';
 
 const props = withDefaults(
   defineProps<{
@@ -63,6 +75,116 @@ const selectedFloorIndex = ref<number>(-1);
 const showRawFloorStatJson = ref(false);
 const showUpdateBlockFull = ref(false);
 const diagnosticNote = ref('');
+
+// --- Phase 6D §4.4: In-place Worldbook Entry Editing & Save-and-Rerun ---
+const inlineEditUid = ref<number | null>(null);
+const inlineEditBaseline = ref<RawWorldbookEntry | null>(null);
+const inlineEditInitialForm = ref<WorldbookEntryFormState | null>(null);
+const inlineEditForm = reactive<WorldbookEntryFormState>(createWorldbookEntryFormState(null));
+const inlineEditFeedback = ref<{ type: 'info' | 'warn' | 'danger'; text: string } | null>(null);
+
+const auditionMoreMenuItems = computed<ActionMenuItem[]>(() => {
+  const busy =
+    props.store.isWritingAsset.value ||
+    props.store.isGenerating.value ||
+    liveChat.value.isHostGenerating;
+  return [
+    { id: 'reset', label: '🔄 重置测试档', disabled: busy },
+    { id: 'delete', label: '🗑️ 删除测试档', danger: true, disabled: busy, separatorBefore: true },
+  ];
+});
+
+function handleAuditionMenuSelect(id: string): void {
+  if (id === 'reset') {
+    pendingConfirmAction.value = pendingConfirmAction.value === 'reset' ? null : 'reset';
+  } else if (id === 'delete') {
+    pendingConfirmAction.value = pendingConfirmAction.value === 'delete' ? null : 'delete';
+  }
+}
+
+function openInlineEditWorldbookEntry(uid: number): void {
+  inlineEditFeedback.value = null;
+  if (inlineEditUid.value === uid) {
+    inlineEditUid.value = null;
+    inlineEditBaseline.value = null;
+    inlineEditInitialForm.value = null;
+    return;
+  }
+  const asset = boundAsset.value;
+  if (!asset) return;
+  const entry = getSortedWorldbookEntries(asset).find((e) => e.uid === uid);
+  if (!entry) return;
+  const form = createWorldbookEntryFormState(entry);
+  inlineEditUid.value = uid;
+  inlineEditBaseline.value = deepClone(entry);
+  inlineEditInitialForm.value = deepClone(form);
+  Object.assign(inlineEditForm, form);
+}
+
+function cancelInlineEditWorldbookEntry(): void {
+  inlineEditUid.value = null;
+  inlineEditBaseline.value = null;
+  inlineEditInitialForm.value = null;
+  inlineEditFeedback.value = null;
+}
+
+async function saveAndRerunInlineWorldbookEntry(): Promise<void> {
+  const asset = boundAsset.value;
+  const baseline = inlineEditBaseline.value;
+  const initialForm = inlineEditInitialForm.value;
+  if (!asset || !baseline || !initialForm || inlineEditUid.value === null) return;
+
+  inlineEditFeedback.value = null;
+  const worldbookName = asset.primaryWorldbookName ?? '';
+  const op = buildIncrementalWorldbookUpdateOp(
+    baseline,
+    initialForm,
+    inlineEditForm,
+    worldbookName,
+  );
+  if (!op) {
+    inlineEditFeedback.value = { type: 'info', text: '未检测到字段修改，已重新执行本地模拟。' };
+    cancelInlineEditWorldbookEntry();
+    await executeDryRun();
+    return;
+  }
+
+  const now = Date.now();
+  const uid = inlineEditUid.value;
+  const item: StagingDiffItem = {
+    id: generateSafeId('man'),
+    targetAvatar: asset.avatar,
+    op,
+    summary: `试演就地修改世界书条目 #${uid}「${inlineEditForm.comment || baseline.comment || '未命名'}」`,
+    selected: true,
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const outcome = await props.store.applyManualAssetOps([item], {
+    snapshotLabel: `试演就地修改世界书条目 #${uid} 前`,
+  });
+
+  if (outcome.status === 'ok') {
+    cancelInlineEditWorldbookEntry();
+    inlineEditFeedback.value = {
+      type: 'info',
+      text: `已保存条目 #${uid}（已留存写前快照）并重新执行本地模拟。`,
+    };
+    await executeDryRun();
+  } else if (outcome.status === 'conflict') {
+    inlineEditFeedback.value = {
+      type: 'warn',
+      text: `保存冲突：${outcome.conflicts.map((c) => c.reason).join('；')}`,
+    };
+  } else {
+    inlineEditFeedback.value = {
+      type: 'danger',
+      text: `保存失败：${outcome.error}`,
+    };
+  }
+}
 
 const isPaneActive = computed(() => props.active !== false);
 const boundAsset = computed(() => props.store.boundAsset.value);
@@ -343,6 +465,7 @@ watch(
       externalDrawerOpen.value = false;
       pendingConfirmAction.value = null;
       pendingDryRunRefresh.value = false;
+      cancelInlineEditWorldbookEntry();
     }
 
     if (activeInHost) {
@@ -389,20 +512,27 @@ watch(
 <template>
   <section class="st-cw-panel">
     <!-- Unbound State -->
-    <div v-if="!boundAsset" class="st-cw-empty-state">
-      <h3>尚未绑定目标角色卡</h3>
-      <p style="margin-bottom: 14px;">
-        请先绑定一张角色卡，即可一键进入隔离的 <code>{{ WORKBENCH_TEST_CHAT_NAME }}</code> 试演聊天、运行世界书干跑透视并检视真实楼层 MVU 变量变化。
-      </p>
-      <button type="button" class="st-cw-btn st-cw-btn--primary" @click="emit('open-card-picker')">
-        绑定 / 新建角色卡
-      </button>
-    </div>
+    <EmptyState
+      v-if="!boundAsset"
+      title="尚未绑定目标角色卡"
+      :description="`请先选择一张角色卡，即可一键进入隔离的 ${WORKBENCH_TEST_CHAT_NAME} 试演聊天、运行世界书激活模拟并检视真实楼层 MVU 变量变化。`"
+      :is-dual-pane="isDualPane"
+    >
+      <template #actions>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--primary"
+          @click="emit('open-card-picker')"
+        >
+          选择角色卡
+        </button>
+      </template>
+    </EmptyState>
 
     <div v-else class="st-cw-audition-wrap">
       <!-- 1. Live Audition Lifecycle Strip -->
       <div class="st-cw-card st-cw-audition-bar">
-        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+        <div class="st-cw-toolbar-row st-cw-justify-between">
           <div class="st-cw-audition-status">
             <span
               class="st-cw-status-dot"
@@ -416,14 +546,24 @@ watch(
           </div>
 
           <div class="st-cw-toolbar-row">
+            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="emit('open-diff')">
+              ⚖️ 提案 ({{ store.pendingDiffCount.value }})
+            </button>
+            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="emit('open-preview')">
+              👁️ 预览
+            </button>
             <button
               v-if="isInAudition || isMobileViewport"
               type="button"
               class="st-cw-btn st-cw-btn--sm"
-              :title="isMobileViewport ? '收起工作台为角落悬浮胶囊，返回试演聊天' : '收折为右侧贴边浮标，不遮挡酒馆聊天区'"
+              :title="
+                isMobileViewport
+                  ? '收起工作台为角落悬浮胶囊，返回试演聊天'
+                  : '收折为右侧贴边浮标，不遮挡酒馆聊天区'
+              "
               @click="handleCollapseToPill"
             >
-              {{ isMobileViewport ? '↩ 返回试演聊天' : '⇥ 贴边收折' }}
+              {{ isMobileViewport ? '↩ 返回试演' : '⇥ 贴边收折' }}
             </button>
           </div>
         </div>
@@ -454,50 +594,45 @@ watch(
               type="button"
               class="st-cw-btn st-cw-btn--sm"
               :class="{ 'st-cw-btn--primary': Boolean(store.activeCharScriptReloadNotice.value) }"
-              :disabled="store.isWritingAsset.value || store.isGenerating.value || liveChat.isHostGenerating"
+              :disabled="
+                store.isWritingAsset.value || store.isGenerating.value || liveChat.isHostGenerating
+              "
               title="安全卸载并重进试演，使酒馆助手立即加载最新卡内脚本与 Schema"
               @click="handleReloadScripts"
             >
-              ⚡ 重载脚本并刷新试演
+              ⚡ 重载脚本并刷新
             </button>
             <button
               type="button"
               class="st-cw-btn st-cw-btn--sm"
-              :disabled="store.isWritingAsset.value || store.isGenerating.value || liveChat.isHostGenerating"
+              :disabled="
+                store.isWritingAsset.value || store.isGenerating.value || liveChat.isHostGenerating
+              "
               title="默认保留测试档进度，恢复原卡聊天指针并切回进入试演前的聊天"
               @click="handleExitAudition(false)"
             >
               ↩ 退出试演返回原聊天
             </button>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-              :disabled="store.isWritingAsset.value || store.isGenerating.value || liveChat.isHostGenerating"
-              @click="pendingConfirmAction = pendingConfirmAction === 'reset' ? null : 'reset'"
-            >
-              🔄 重置测试档
-            </button>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-              style="color: var(--st-cw-danger);"
-              :disabled="store.isWritingAsset.value || store.isGenerating.value || liveChat.isHostGenerating"
-              @click="pendingConfirmAction = pendingConfirmAction === 'delete' ? null : 'delete'"
-            >
-              🗑️ 删除测试档
-            </button>
+            <ActionMenu
+              :items="auditionMoreMenuItems"
+              aria-label="测试档管理"
+              @select="handleAuditionMenuSelect"
+            />
           </template>
         </div>
 
-        <!-- Foreign Active Audition Mutex Warning & In-Place One-Click Exit (§2.2 item 3) -->
+        <!-- Foreign Active Audition Mutex Warning & In-Place One-Click Exit -->
         <div v-if="foreignAudition" class="st-cw-banner st-cw-banner--warn">
           <span>
-            ⚠️ 角色「{{ foreignAudition.name }}」仍处于 <code>{{ WORKBENCH_TEST_CHAT_NAME }}</code> 试演中尚未退出。为防止覆盖原聊天返回书签，请先退出前卡试演。
+            ⚠️ 角色「{{ foreignAudition.name }}」仍处于 <code>{{ WORKBENCH_TEST_CHAT_NAME }}</code>
+            试演中尚未退出。为防止覆盖原聊天返回书签，请先退出前卡试演。
           </span>
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-            :disabled="store.isWritingAsset.value || store.isGenerating.value || liveChat.isHostGenerating"
+            :disabled="
+              store.isWritingAsset.value || store.isGenerating.value || liveChat.isHostGenerating
+            "
             @click="handleExitForeignAudition"
           >
             ↩ 先退出「{{ foreignAudition.name }}」试演并返回原聊天
@@ -554,21 +689,26 @@ watch(
         </div>
       </div>
 
-      <!-- 2. Layered World Info Dry-Run Inspector -->
+      <!-- 2. Layered World Info Local Simulation Inspector -->
       <div class="st-cw-card st-cw-wi-panel">
-        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+        <div class="st-cw-toolbar-row st-cw-justify-between">
           <div class="st-cw-toolbar-row">
             <strong>🌍 世界书激活透视</strong>
-            <span class="st-cw-badge">Dry-Run 零污染</span>
+            <span class="st-cw-badge" title="纯只读本地模拟 (Dry-Run)，不污染酒馆状态">
+              本地模拟 · 零污染
+            </span>
           </div>
 
           <div class="st-cw-toolbar-row">
-            <div class="st-cw-seg" role="group" aria-label="干跑输入源">
+            <div class="st-cw-seg" role="group" aria-label="模拟输入源">
               <button
                 type="button"
                 class="st-cw-seg-btn"
                 :class="{ 'st-cw-seg-btn--active': wiSourceMode === 'live_chat' }"
-                @click="wiSourceMode = 'live_chat'; executeDryRun()"
+                @click="
+                  wiSourceMode = 'live_chat';
+                  executeDryRun();
+                "
               >
                 实机上下文
               </button>
@@ -587,7 +727,7 @@ watch(
               :disabled="wiRunning"
               @click="executeDryRun"
             >
-              {{ wiRunning ? '扫描中…' : '▶ 运行干跑' }}
+              {{ wiRunning ? '扫描中…' : '▶ 运行模拟' }}
             </button>
           </div>
         </div>
@@ -603,7 +743,22 @@ watch(
         </div>
 
         <div v-if="wiError" class="st-cw-banner st-cw-banner--danger">
-          <span>干跑失败：{{ wiError }}</span>
+          <span>模拟失败：{{ wiError }}</span>
+        </div>
+
+        <div
+          v-if="inlineEditFeedback"
+          class="st-cw-banner"
+          :class="`st-cw-banner--${inlineEditFeedback.type}`"
+        >
+          <span>{{ inlineEditFeedback.text }}</span>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+            @click="inlineEditFeedback = null"
+          >
+            ✕
+          </button>
         </div>
 
         <template v-if="wiReport">
@@ -627,9 +782,9 @@ watch(
               >
                 {{
                   wiReport.sourceMode === 'custom_text'
-                    ? '模拟文本干跑'
+                    ? '模拟文本扫描'
                     : wiReport.isLiveHostCardMatched
-                      ? '实机楼层本地干跑'
+                      ? '实机楼层本地模拟'
                       : '纯只读主书模拟'
                 }}
               </span>
@@ -673,7 +828,8 @@ watch(
               <span class="st-cw-wi-book-title">
                 📖 主世界书：<strong>{{ wiReport.primaryWorldbookName || '未绑定主世界书' }}</strong>
                 <small v-if="wiReport.primaryWorldbookName">
-                  （命中 {{ wiReport.primaryActivatedCount }} / {{ primaryCounts.all }} 条 · {{ wiReport.primaryTotalChars.toLocaleString() }} 字）
+                  （命中 {{ wiReport.primaryActivatedCount }} / {{ primaryCounts.all }} 条 ·
+                  {{ wiReport.primaryTotalChars.toLocaleString() }} 字）
                 </small>
               </span>
 
@@ -744,6 +900,15 @@ watch(
                     <span class="st-cw-wi-chars">{{ item.charCount }} 字</span>
                     <button
                       type="button"
+                      class="st-cw-btn st-cw-btn--sm"
+                      :class="{ 'st-cw-btn--primary': inlineEditUid === item.uid }"
+                      title="在当前页面直接修改该条目并重新模拟"
+                      @click="openInlineEditWorldbookEntry(item.uid)"
+                    >
+                      {{ inlineEditUid === item.uid ? '收起修改' : '⚡ 就地修改' }}
+                    </button>
+                    <button
+                      type="button"
                       class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
                       title="跳转到资产面板编辑该主世界书条目"
                       @click="emit('open-worldbook-entry', item.uid)"
@@ -753,9 +918,25 @@ watch(
                   </div>
                 </div>
 
+                <!-- Phase 6D §4.4: In-Place Worldbook Entry Editor -> Save & Rerun -->
+                <WorldbookEntryEditor
+                  v-if="inlineEditUid === item.uid"
+                  :form="inlineEditForm"
+                  :title="`就地修改条目 #${item.uid}`"
+                  :saving="store.isWritingAsset.value"
+                  save-label="保存并重跑"
+                  :compact="true"
+                  @save="saveAndRerunInlineWorldbookEntry"
+                  @cancel="cancelInlineEditWorldbookEntry"
+                />
+
                 <div v-if="item.skipReason" class="st-cw-card-desc">{{ item.skipReason }}</div>
-                <div v-if="item.groupOdds?.length" class="st-cw-card-desc">组内候选权重 · {{ item.groupOdds.join(' / ') }}</div>
-                <div v-for="warning in item.warnings" :key="warning" class="st-cw-banner st-cw-banner--warn">{{ warning }}</div>
+                <div v-if="item.groupOdds?.length" class="st-cw-card-desc">
+                  组内候选权重 · {{ item.groupOdds.join(' / ') }}
+                </div>
+                <div v-for="warning in item.warnings" :key="warning" class="st-cw-banner st-cw-banner--warn">
+                  {{ warning }}
+                </div>
                 <!-- Muted diagnostic meta line for inactive green-light entries -->
                 <div v-if="item.status === 'inactive_green'" class="st-cw-wi-miss-meta">
                   <span>关键词：{{ item.keys.length > 0 ? item.keys.join(', ') : '（未配置关键词）' }}</span>
@@ -769,13 +950,17 @@ watch(
                     class="st-cw-wi-snippet-btn"
                     @click="togglePrimaryExpand(item.uid)"
                   >
-                    <span class="st-cw-wi-snippet-caret">{{ expandedPrimaryUids.has(item.uid) ? '▾' : '▸' }}</span>
+                    <span class="st-cw-wi-snippet-caret">
+                      {{ expandedPrimaryUids.has(item.uid) ? '▾' : '▸' }}
+                    </span>
                     <span v-if="!expandedPrimaryUids.has(item.uid)" class="st-cw-wi-snippet-line">
                       {{ item.content.replace(/\s+/g, ' ').slice(0, 110) }}
                     </span>
                     <span v-else class="st-cw-wi-snippet-label">收起正文</span>
                   </button>
-                  <pre v-if="expandedPrimaryUids.has(item.uid)" class="st-cw-wi-content-body">{{ item.content }}</pre>
+                  <pre v-if="expandedPrimaryUids.has(item.uid)" class="st-cw-wi-content-body">{{
+                    item.content
+                  }}</pre>
                 </div>
               </div>
             </div>
@@ -793,7 +978,9 @@ watch(
                 {{ externalDrawerOpen ? '▾' : '▸' }}
                 全局 / 聊天世界书挂载清单
                 <small>
-                  (全局 {{ wiReport.mountedGlobalWorldbooks.length }} 本{{ wiReport.chatBoundWorldbook ? ' · 聊天书 1 本' : '' }})
+                  (全局 {{ wiReport.mountedGlobalWorldbooks.length }} 本{{
+                    wiReport.chatBoundWorldbook ? ' · 聊天书 1 本' : ''
+                  }})
                 </small>
               </span>
               <span v-if="wiReport.mountedGlobalWorldbooks.length > 0" class="st-cw-wi-drawer-mounts">
@@ -824,7 +1011,7 @@ watch(
                 </div>
               </div>
 
-              <div class="st-cw-wi-empty" style="text-align: left; padding-top: 6px;">
+              <div class="st-cw-wi-empty st-cw-text-left st-cw-mt-xs">
                 工作台采用纯只读主书本地模拟，不调用宿主扫描接口，避免写回污染作者注记与定时世界书状态。
               </div>
             </div>
@@ -834,11 +1021,16 @@ watch(
 
       <!-- 3. Real Chat Floor MVU Variable Diff & One-Click Diagnostic Forwarder -->
       <div class="st-cw-card st-cw-floor-panel">
-        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+        <div class="st-cw-toolbar-row st-cw-justify-between">
           <div class="st-cw-toolbar-row">
             <strong>🧪 实机楼层 MVU 变量检视</strong>
-            <span v-if="floorAnalysis.floor" class="st-cw-badge">
-              #{{ floorAnalysis.floor.floorIndex }} · swipe {{ floorAnalysis.floor.swipeId + 1 }}/{{ floorAnalysis.floor.swipeCount }}
+            <span
+              v-if="floorAnalysis.floor"
+              class="st-cw-badge"
+              title="当前回复分支 (swipe)"
+            >
+              #{{ floorAnalysis.floor.floorIndex }} · 回复分支
+              {{ floorAnalysis.floor.swipeId + 1 }}/{{ floorAnalysis.floor.swipeCount }}
             </span>
           </div>
 
@@ -846,16 +1038,12 @@ watch(
             <select
               v-if="selectableFloors.length > 0"
               v-model.number="selectedFloorIndex"
-              class="st-cw-select"
-              style="width: auto; min-width: 150px;"
+              class="st-cw-select st-cw-select--auto"
               aria-label="选择要检视的聊天楼层"
             >
-              <option
-                v-for="fl in selectableFloors"
-                :key="fl.floorIndex"
-                :value="fl.floorIndex"
-              >
-                #{{ fl.floorIndex }} {{ fl.isUser ? '👤' : '🤖' }} {{ fl.name }}{{ fl.hasVariables ? ' [有变量]' : '' }}
+              <option v-for="fl in selectableFloors" :key="fl.floorIndex" :value="fl.floorIndex">
+                #{{ fl.floorIndex }} {{ fl.isUser ? '👤' : '🤖' }} {{ fl.name
+                }}{{ fl.hasVariables ? ' [有变量]' : '' }}
               </option>
             </select>
             <button
@@ -869,7 +1057,8 @@ watch(
         </div>
 
         <div v-if="!isBoundActiveInHost" class="st-cw-wi-empty">
-          当前酒馆未打开绑定角色卡，进入 <code>{{ WORKBENCH_TEST_CHAT_NAME }}</code> 试演（或在酒馆中打开该角色）后即可实时读取各楼层 MVU <code>stat_data</code> 增量变化。
+          当前酒馆未打开绑定角色卡，进入 <code>{{ WORKBENCH_TEST_CHAT_NAME }}</code>
+          试演（或在酒馆中打开该角色）后即可实时读取各楼层 MVU 变量增量变化。
         </div>
 
         <div v-else-if="!floorAnalysis.floor" class="st-cw-wi-empty">
@@ -880,8 +1069,7 @@ watch(
           <!-- Anomalies & Static Schema Warnings -->
           <div
             v-if="floorAnalysis.anomalies.length > 0"
-            class="st-cw-banner st-cw-banner--warn"
-            style="flex-direction: column; align-items: stretch;"
+            class="st-cw-banner st-cw-banner--warn st-cw-banner--col"
           >
             <strong>⚠️ 检测到 {{ floorAnalysis.anomalies.length }} 项楼层变量/校验提示：</strong>
             <ul class="st-cw-floor-anomaly-list">
@@ -891,8 +1079,10 @@ watch(
 
           <!-- Floor <UpdateVariable> Block -->
           <div class="st-cw-floor-section">
-            <div class="st-cw-toolbar-row" style="justify-content: space-between;">
-              <span class="st-cw-floor-subhead">📝 本楼 <code>&lt;UpdateVariable&gt;</code> 语句</span>
+            <div class="st-cw-toolbar-row st-cw-justify-between">
+              <span class="st-cw-floor-subhead">
+                📝 本楼 <code>&lt;UpdateVariable&gt;</code> 语句
+              </span>
               <button
                 v-if="floorAnalysis.floor.updateVariableBlocks.length > 0"
                 type="button"
@@ -902,7 +1092,10 @@ watch(
                 {{ showUpdateBlockFull ? '收起' : '展开全文' }}
               </button>
             </div>
-            <div v-if="floorAnalysis.floor.updateVariableBlocks.length === 0" class="st-cw-wi-empty" style="text-align: left; padding: 6px 8px;">
+            <div
+              v-if="floorAnalysis.floor.updateVariableBlocks.length === 0"
+              class="st-cw-wi-empty st-cw-text-left st-cw-pad-xs"
+            >
               本楼原始消息中未发现 <code>&lt;UpdateVariable&gt;</code> 块。
             </div>
             <pre
@@ -914,11 +1107,13 @@ watch(
 
           <!-- Floor stat_data Incremental Diff -->
           <div class="st-cw-floor-section">
-            <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+            <div class="st-cw-toolbar-row st-cw-justify-between">
               <span class="st-cw-floor-subhead">
-                📊 变量增量 Diff
+                📊 变量增量变化
                 <small v-if="floorAnalysis.previousVarFloorIndex !== null">
-                  （对比 #{{ floorAnalysis.previousVarFloorIndex }} → #{{ floorAnalysis.floor.floorIndex }}）
+                  （对比 #{{ floorAnalysis.previousVarFloorIndex }} → #{{
+                    floorAnalysis.floor.floorIndex
+                  }}）
                 </small>
               </span>
               <button
@@ -927,15 +1122,21 @@ watch(
                 class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
                 @click="showRawFloorStatJson = !showRawFloorStatJson"
               >
-                {{ showRawFloorStatJson ? '隐藏快照 JSON' : '查看本楼 stat_data JSON' }}
+                {{ showRawFloorStatJson ? '隐藏快照 JSON' : '查看本楼变量快照' }}
               </button>
             </div>
 
-            <div v-if="!floorAnalysis.floor.statData" class="st-cw-wi-empty" style="text-align: left; padding: 6px 8px;">
-              本楼当前 swipe 暂无 <code>variables[swipe_id].stat_data</code> 数据。
+            <div
+              v-if="!floorAnalysis.floor.statData"
+              class="st-cw-wi-empty st-cw-text-left st-cw-pad-xs"
+            >
+              本楼当前回复分支暂无变量状态数据。
             </div>
-            <div v-else-if="floorAnalysis.varDiffs.length === 0" class="st-cw-wi-empty" style="text-align: left; padding: 6px 8px;">
-              相对上一有效楼层，<code>stat_data</code> 数值未发生变化。
+            <div
+              v-else-if="floorAnalysis.varDiffs.length === 0"
+              class="st-cw-wi-empty st-cw-text-left st-cw-pad-xs"
+            >
+              相对上一有效楼层，变量数值未发生变化。
             </div>
             <div v-else class="st-cw-diff-kv-list">
               <div

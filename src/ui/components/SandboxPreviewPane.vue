@@ -32,6 +32,7 @@ import {
 } from '@/domain/sandboxRuntimeProvider';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 import MockVarNodeEditor from './MockVarNodeEditor.vue';
+import EmptyState from './shared/EmptyState.vue';
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -481,37 +482,58 @@ defineExpose({
 <template>
   <section class="st-cw-panel">
     <!-- Unbound Guard -->
-    <div v-if="!store.boundAsset.value" class="st-cw-empty-state">
-      <h3>未绑定角色卡</h3>
-      <p>绑定一张角色卡后，即可在强隔离沙盒中实时预览状态栏、微界面与待审 Staging Diff 效果。</p>
-      <button type="button" class="st-cw-btn st-cw-btn--primary" @click="emit('open-card-picker')">
-        选择或新建角色卡
-      </button>
-    </div>
+    <EmptyState
+      v-if="!store.boundAsset.value"
+      title="未绑定角色卡"
+      description="选择一张角色卡后，即可在隔离沙盒中实时预览状态栏、微界面与待审提案效果。"
+      :is-dual-pane="isDualPane"
+    >
+      <template #actions>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--primary"
+          @click="emit('open-card-picker')"
+        >
+          选择角色卡
+        </button>
+      </template>
+    </EmptyState>
 
     <div v-else class="st-cw-panel-scroll">
-      <!-- Top Bar: Built-in Studio Packs + Overlay Toggles + Manual Refresh -->
+      <!-- Top Bar: Built-in Studio Packs + Overlay Toggles + Cross-Jumps -->
       <div class="st-cw-card">
-        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+        <div class="st-cw-toolbar-row st-cw-justify-between">
           <div class="st-cw-toolbar-row">
             <strong>👁️ 状态栏与微界面隔离沙盒</strong>
-            <span class="st-cw-badge st-cw-badge--success" title="严禁开启 allow-same-origin，预览脚本无法触碰宿主酒馆上下文">
-              sandbox="allow-scripts"
+            <span
+              class="st-cw-badge st-cw-badge--success"
+              title="严格隔离 sandbox='allow-scripts'（无 allow-same-origin），预览脚本无法触碰宿主酒馆上下文"
+            >
+              隔离沙盒
             </span>
-            <span v-if="virtualResult && virtualResult.overlaidDiffCount > 0" class="st-cw-badge st-cw-badge--accent">
-              已叠加 {{ virtualResult.overlaidDiffCount }} 项待审 Diff
+            <span
+              v-if="virtualResult && virtualResult.overlaidDiffCount > 0"
+              class="st-cw-badge st-cw-badge--accent"
+            >
+              已叠加 {{ virtualResult.overlaidDiffCount }} 项待审提案
             </span>
-            <span v-if="virtualResult && virtualResult.overlaidDraftCount > 0" class="st-cw-badge st-cw-badge--warn">
+            <span
+              v-if="virtualResult && virtualResult.overlaidDraftCount > 0"
+              class="st-cw-badge st-cw-badge--warn"
+            >
               已叠加 {{ virtualResult.overlaidDraftCount }} 项未保存草稿
             </span>
           </div>
 
           <div class="st-cw-toolbar-row">
-            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="emit('open-mvu')">
-              🧬 MVU 工坊
+            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="emit('open-audition')">
+              🧪 进入试演
             </button>
             <button type="button" class="st-cw-btn st-cw-btn--sm" @click="emit('open-diff')">
-              ⚖️ Diff ({{ store.pendingDiffCount.value }})
+              ⚖️ 查看提案 ({{ store.pendingDiffCount.value }})
+            </button>
+            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="emit('open-mvu')">
+              🧬 MVU
             </button>
             <button
               type="button"
@@ -533,7 +555,7 @@ defineExpose({
             @click="store.togglePackEnabled(studioPack.id)"
           >
             <span>{{ studioPack.enabled ? '✓' : '○' }}</span>
-            <span>插槽：{{ studioPack.name }}</span>
+            <span>积木：{{ studioPack.name }}</span>
           </button>
           <button
             v-if="mvuPack"
@@ -543,25 +565,25 @@ defineExpose({
             @click="store.togglePackEnabled(mvuPack.id)"
           >
             <span>{{ mvuPack.enabled ? '✓' : '○' }}</span>
-            <span>插槽：{{ mvuPack.name }}</span>
+            <span>积木：{{ mvuPack.name }}</span>
           </button>
         </div>
 
-        <div class="st-cw-toolbar-row" style="margin-top: 4px;">
-          <label style="display: flex; align-items: center; gap: 5px; font-size: 12px;">
+        <div class="st-cw-toolbar-row st-cw-toolbar-row--wrap st-cw-mt-xs">
+          <label class="st-cw-inline-check">
             <input v-model="overlayStagedDiff" type="checkbox" class="st-cw-checkbox" />
-            叠加已勾选待审 Diff（零落盘即时预览）
+            <span>叠加已勾选待审提案（零写入即时预览）</span>
           </label>
-          <label style="display: flex; align-items: center; gap: 5px; font-size: 12px;">
+          <label class="st-cw-inline-check">
             <input v-model="overlayUnsavedDraft" type="checkbox" class="st-cw-checkbox" />
-            叠加当前未保存草稿
+            <span>叠加当前未保存草稿</span>
           </label>
           <label
-            style="display: flex; align-items: center; gap: 5px; font-size: 12px;"
+            class="st-cw-inline-check"
             title="默认关闭以保持离线极速与最小外部依赖；若状态栏依赖外部 jQuery/Lodash/Vue/Tailwind CDN 可按需开启"
           >
             <input v-model="allowSandboxCdn" type="checkbox" class="st-cw-checkbox" />
-            允许沙盒加载外部 CDN 库
+            <span>允许沙盒加载外部 CDN 库</span>
           </label>
         </div>
       </div>
@@ -624,134 +646,14 @@ defineExpose({
         </div>
       </div>
 
-      <!-- Collapsible Schema-Driven Mock Variable Console -->
-      <details class="st-cw-mock-panel" open>
-        <summary>
-          <span>
-            🎛️ Mock 变量控制台
-            <span v-if="liveZodIssues.length > 0" class="st-cw-badge st-cw-badge--danger" style="margin-left: 6px;">
-              Zod 校验异常 {{ liveZodIssues.length }}
-            </span>
-            <span v-else-if="virtualResult?.mvuState.activeTree" class="st-cw-badge st-cw-badge--success" style="margin-left: 6px;">
-              Schema 校验通过
-            </span>
-          </span>
-          <span class="st-cw-card-desc">双向联动沙盒</span>
-        </summary>
-
-        <div class="st-cw-toolbar-row" style="margin-top: 8px; justify-content: space-between;">
-          <div class="st-cw-toolbar-row">
-            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleResetMockDefaults">
-              重置为 Schema 默认值
-            </button>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-              @click="mockJsonEditorOpen = !mockJsonEditorOpen"
-            >
-              {{ mockJsonEditorOpen ? '收起 JSON 视图' : 'JSON 编辑' }}
-            </button>
-          </div>
-          <span class="st-cw-card-desc">
-            模式：{{ composedScene?.mode === 'frontend' ? '前端界面块' : composedScene?.mode === 'mixed' ? '混合渲染' : '内联文本/宏' }} · 已应用 {{ composedScene?.appliedRegexCount ?? 0 }} 条显示正则
-          </span>
-        </div>
-
-        <!-- Zod Validation Issues -->
-        <div v-if="liveZodIssues.length > 0" class="st-cw-audit-list" style="margin-top: 8px;">
-          <div v-for="(issue, idx) in liveZodIssues" :key="idx" class="st-cw-audit-item st-cw-audit-item--error">
-            <code>{{ issue.path }}</code>：{{ issue.message }}
-          </div>
-        </div>
-
-        <!-- JSON Fallback / Power Editor -->
-        <div v-if="mockJsonEditorOpen" class="st-cw-field" style="margin-top: 8px;">
-          <textarea v-model="mockJsonText" class="st-cw-textarea st-cw-code-textarea" rows="6" />
-          <div v-if="mockJsonError" class="st-cw-card-desc" style="color: var(--st-cw-danger);">
-            {{ mockJsonError }}
-          </div>
-          <div class="st-cw-toolbar-row">
-            <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--primary" @click="handleApplyMockJson">
-              应用 Mock JSON
-            </button>
-          </div>
-        </div>
-
-        <!-- Structured Schema Controls -->
-        <div v-else-if="virtualResult?.mvuState.activeTree?.children?.length" class="st-cw-mock-grid">
-          <MockVarNodeEditor
-            v-for="child in virtualResult.mvuState.activeTree.children"
-            :key="child.id"
-            :node="child"
-            :model-value="mockStatData[child.key]"
-            @update:model-value="(val) => handleMockFieldUpdate(child.key, val)"
-          />
-        </div>
-
-        <p v-else class="st-cw-card-desc" style="margin-top: 8px;">
-          当前未检测到 Schema 或 [InitVar] 变量树，可点击「JSON 编辑」手动输入测试变量，或前往「MVU 工坊」生成脚手架。
-        </p>
-      </details>
-
       <div v-if="inputPreview !== null" class="st-cw-card">
         <strong>沙盒填词预览 · 未发送到酒馆</strong>
         <pre class="st-cw-preview-item-body">{{ inputPreview }}</pre>
       </div>
-      <!-- Sample Message & Lightweight EJS Worldbook Entry Preview -->
-      <details class="st-cw-mock-panel">
-        <summary>
-          <span>📝 示例消息与世界书 EJS 条件预览</span>
-          <span class="st-cw-card-desc">展开可自由编辑测试文本</span>
-        </summary>
 
-        <div class="st-cw-form-grid" style="margin-top: 8px;">
-          <div class="st-cw-field">
-            <label>示例消息模板</label>
-            <select
-              class="st-cw-select"
-              :value="selectedSampleId"
-              @change="applySampleTemplate(($event.target as HTMLSelectElement).value)"
-            >
-              <option v-for="tpl in PREVIEW_SAMPLE_TEMPLATES" :key="tpl.id" :value="tpl.id">
-                {{ tpl.label }}
-              </option>
-              <option value="__first_mes__">当前角色主开场白 (first_mes)</option>
-            </select>
-          </div>
-
-          <div class="st-cw-field">
-            <label>世界书条目 EJS 展开预览（选填）</label>
-            <select
-              class="st-cw-select"
-              :value="selectedWorldbookPreviewUid ?? ''"
-              @change="selectedWorldbookPreviewUid = ($event.target as HTMLSelectElement).value === '' ? null : Number(($event.target as HTMLSelectElement).value)"
-            >
-              <option value="">-- 不预览世界书条目 --</option>
-              <option v-for="entry in virtualWorldbookEntries" :key="entry.uid" :value="entry.uid">
-                #{{ entry.uid }} {{ entry.comment || '未命名条目' }}
-              </option>
-            </select>
-          </div>
-
-          <div class="st-cw-field st-cw-field--full">
-            <label>测试消息正文（支持 &lt;StatusPlaceHolderImpl/&gt;、&lt;forum&gt; 与自定义标签）</label>
-            <textarea
-              v-model="sampleMessageText"
-              class="st-cw-textarea st-cw-code-textarea"
-              rows="5"
-            />
-          </div>
-
-          <div v-if="composedScene?.ejsEntryOutput !== undefined" class="st-cw-field st-cw-field--full">
-            <label>世界书条目轻量 EJS 展开结果</label>
-            <pre class="st-cw-preview-item-body" style="max-height: 180px;">{{ composedScene.ejsEntryOutput }}</pre>
-          </div>
-        </div>
-      </details>
-
-      <!-- Live Diagnostics & One-Click AI Feedback Loop -->
-      <div class="st-cw-card">
-        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+      <!-- Live Diagnostics & One-Click AI Feedback Loop (Upfront above Mock Console per §4.4) -->
+      <div class="st-cw-card st-cw-preview-diagnostics">
+        <div class="st-cw-toolbar-row st-cw-justify-between">
           <div class="st-cw-toolbar-row">
             <strong>🔍 预览诊断与一键反馈 AI</strong>
             <span
@@ -761,6 +663,16 @@ defineExpose({
               {{ totalDiagnosticCount > 0 ? `${totalDiagnosticCount} 项诊断` : '运行正常' }}
             </span>
           </div>
+          <span class="st-cw-card-desc">
+            模式：{{
+              composedScene?.mode === 'frontend'
+                ? '前端界面块'
+                : composedScene?.mode === 'mixed'
+                  ? '混合渲染'
+                  : '内联文本/宏'
+            }}
+            · 已应用 {{ composedScene?.appliedRegexCount ?? 0 }} 条显示正则
+          </span>
         </div>
 
         <div v-if="totalDiagnosticCount > 0" class="st-cw-audit-list">
@@ -775,7 +687,9 @@ defineExpose({
             v-for="diag in composedScene?.diagnostics ?? []"
             :key="diag.id"
             class="st-cw-audit-item"
-            :class="diag.severity === 'error' ? 'st-cw-audit-item--error' : 'st-cw-audit-item--warn'"
+            :class="
+              diag.severity === 'error' ? 'st-cw-audit-item--error' : 'st-cw-audit-item--warn'
+            "
           >
             <strong>[{{ diag.label }}]</strong> {{ diag.message }}
           </div>
@@ -792,8 +706,7 @@ defineExpose({
           <input
             v-model="userFeedbackNote"
             type="text"
-            class="st-cw-input"
-            style="flex: 1 1 auto;"
+            class="st-cw-input st-cw-flex-1"
             placeholder="补充样式/布局微调要求（选填，例如：把好感度进度条改成圆角渐变）"
           />
           <button
@@ -813,6 +726,155 @@ defineExpose({
           </button>
         </div>
       </div>
+
+      <!-- Collapsible Schema-Driven Mock Variable Console (Collapsed by default per §4.4) -->
+      <details class="st-cw-mock-panel">
+        <summary>
+          <span>
+            🎛️ Mock 变量控制台
+            <span
+              v-if="liveZodIssues.length > 0"
+              class="st-cw-badge st-cw-badge--danger st-cw-ml-xs"
+            >
+              Zod 校验异常 {{ liveZodIssues.length }}
+            </span>
+            <span
+              v-else-if="virtualResult?.mvuState.activeTree"
+              class="st-cw-badge st-cw-badge--success st-cw-ml-xs"
+            >
+              Schema 校验通过
+            </span>
+          </span>
+          <span class="st-cw-card-desc">展开调节测试变量</span>
+        </summary>
+
+        <div class="st-cw-toolbar-row st-cw-mt-sm st-cw-justify-between">
+          <div class="st-cw-toolbar-row">
+            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleResetMockDefaults">
+              重置为 Schema 默认值
+            </button>
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+              @click="mockJsonEditorOpen = !mockJsonEditorOpen"
+            >
+              {{ mockJsonEditorOpen ? '收起 JSON 视图' : 'JSON 编辑' }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Zod Validation Issues -->
+        <div v-if="liveZodIssues.length > 0" class="st-cw-audit-list st-cw-mt-sm">
+          <div
+            v-for="(issue, idx) in liveZodIssues"
+            :key="idx"
+            class="st-cw-audit-item st-cw-audit-item--error"
+          >
+            <code>{{ issue.path }}</code>：{{ issue.message }}
+          </div>
+        </div>
+
+        <!-- JSON Fallback / Power Editor -->
+        <div v-if="mockJsonEditorOpen" class="st-cw-field st-cw-mt-sm">
+          <textarea
+            v-model="mockJsonText"
+            class="st-cw-textarea st-cw-code-textarea"
+            rows="6"
+          />
+          <div v-if="mockJsonError" class="st-cw-card-desc st-cw-text-danger">
+            {{ mockJsonError }}
+          </div>
+          <div class="st-cw-toolbar-row">
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+              @click="handleApplyMockJson"
+            >
+              应用 Mock JSON
+            </button>
+          </div>
+        </div>
+
+        <!-- Structured Schema Controls -->
+        <div
+          v-else-if="virtualResult?.mvuState.activeTree?.children?.length"
+          class="st-cw-mock-grid"
+        >
+          <MockVarNodeEditor
+            v-for="child in virtualResult.mvuState.activeTree.children"
+            :key="child.id"
+            :node="child"
+            :model-value="mockStatData[child.key]"
+            @update:model-value="(val) => handleMockFieldUpdate(child.key, val)"
+          />
+        </div>
+
+        <p v-else class="st-cw-card-desc st-cw-mt-sm">
+          当前未检测到 Schema 或 [InitVar] 变量树，可点击「JSON 编辑」手动输入测试变量，或前往「MVU 工坊」生成脚手架。
+        </p>
+      </details>
+
+      <!-- Sample Message & Lightweight EJS Worldbook Entry Preview -->
+      <details class="st-cw-mock-panel">
+        <summary>
+          <span>📝 示例消息与世界书 EJS 条件预览</span>
+          <span class="st-cw-card-desc">展开可自由编辑测试文本</span>
+        </summary>
+
+        <div class="st-cw-form-grid st-cw-mt-sm">
+          <div class="st-cw-field">
+            <label>示例消息模板</label>
+            <select
+              class="st-cw-select"
+              :value="selectedSampleId"
+              @change="applySampleTemplate(($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="tpl in PREVIEW_SAMPLE_TEMPLATES" :key="tpl.id" :value="tpl.id">
+                {{ tpl.label }}
+              </option>
+              <option value="__first_mes__">当前角色主开场白</option>
+            </select>
+          </div>
+
+          <div class="st-cw-field">
+            <label>世界书条目 EJS 展开预览（选填）</label>
+            <select
+              class="st-cw-select"
+              :value="selectedWorldbookPreviewUid ?? ''"
+              @change="
+                selectedWorldbookPreviewUid =
+                  ($event.target as HTMLSelectElement).value === ''
+                    ? null
+                    : Number(($event.target as HTMLSelectElement).value)
+              "
+            >
+              <option value="">-- 不预览世界书条目 --</option>
+              <option v-for="entry in virtualWorldbookEntries" :key="entry.uid" :value="entry.uid">
+                #{{ entry.uid }} {{ entry.comment || '未命名条目' }}
+              </option>
+            </select>
+          </div>
+
+          <div class="st-cw-field st-cw-field--full">
+            <label>测试消息正文（支持 &lt;StatusPlaceHolderImpl/&gt;、&lt;forum&gt; 与自定义标签）</label>
+            <textarea
+              v-model="sampleMessageText"
+              class="st-cw-textarea st-cw-code-textarea"
+              rows="5"
+            />
+          </div>
+
+          <div
+            v-if="composedScene?.ejsEntryOutput !== undefined"
+            class="st-cw-field st-cw-field--full"
+          >
+            <label>世界书条目轻量 EJS 展开结果</label>
+            <pre class="st-cw-preview-item-body st-cw-max-h-md">{{
+              composedScene.ejsEntryOutput
+            }}</pre>
+          </div>
+        </div>
+      </details>
     </div>
   </section>
 </template>

@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, ref } from 'vue';
 import type { AuthoringBlueprint } from '@/types';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 import { downloadJsonFile, readFileAsUtf8Text } from '../utils/browserIo';
+import PanelToolbar from './shared/PanelToolbar.vue';
+import TwoStepConfirm from './shared/TwoStepConfirm.vue';
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -111,10 +113,10 @@ function submitEditor(): void {
 function toggleMountOnThread(bpId: string): void {
   if (activeBlueprintId.value === bpId) {
     props.store.setActiveThreadBlueprint(null);
-    setFeedback('info', '已取消当前会话的经验配方挂载。');
+    setFeedback('info', '已取消当前对话的经验配方挂载。');
   } else {
     props.store.setActiveThreadBlueprint(bpId);
-    setFeedback('info', '已将该经验配方挂载至当前会话 Slot 6（历史后）。');
+    setFeedback('info', '已将该经验配方挂载至当前对话（注入位置：历史后）。');
   }
 }
 
@@ -160,23 +162,20 @@ async function handleImportFile(event: Event): Promise<void> {
   <section class="st-cw-panel">
     <!-- Blueprint Editor View -->
     <template v-if="editingBlueprint">
-      <div class="st-cw-panel-toolbar">
-        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
-          <strong>编辑制卡经验配方</strong>
-          <div class="st-cw-toolbar-row">
-            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="cancelEditor">
-              返回列表
-            </button>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-              @click="submitEditor"
-            >
-              保存配方
-            </button>
-          </div>
-        </div>
-      </div>
+      <PanelToolbar title="编辑制卡经验配方">
+        <template #actions>
+          <button type="button" class="st-cw-btn st-cw-btn--sm" @click="cancelEditor">
+            返回列表
+          </button>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+            @click="submitEditor"
+          >
+            保存配方
+          </button>
+        </template>
+      </PanelToolbar>
 
       <div class="st-cw-panel-scroll">
         <div
@@ -211,18 +210,20 @@ async function handleImportFile(event: Event): Promise<void> {
                 v-model="editingBlueprint.description"
                 class="st-cw-input"
                 type="text"
-                placeholder="例如：记录适用卡型、槽位排布习惯、蓝绿灯编排与个人风格偏好…"
+                placeholder="例如：记录适用卡型、条目分布习惯、蓝绿灯编排与个人风格偏好…"
               />
             </div>
 
             <div class="st-cw-field st-cw-field--full">
-              <label for="st_cw_bp_content">配方正文（挂载后作为当前会话 Slot 6 参考骨架注入）</label>
+              <label for="st_cw_bp_content" title="发送顺序：Slot 6（历史后）">
+                配方正文（挂载后在对话历史后作为参考骨架注入）
+              </label>
               <textarea
                 id="st_cw_bp_content"
                 v-model="editingBlueprint.content"
                 class="st-cw-textarea"
                 rows="14"
-                placeholder="可记录你沉淀的骨架范式、槽位与 order 分层习惯、常用条目切分方式、文风偏好或自检清单…"
+                placeholder="可记录你沉淀的骨架范式、条目与优先级分层习惯、常用切分方式、文风偏好或自检清单…"
               />
             </div>
           </div>
@@ -232,49 +233,53 @@ async function handleImportFile(event: Event): Promise<void> {
 
     <!-- Blueprint List View -->
     <template v-else>
-      <div class="st-cw-panel-toolbar">
-        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
-          <div class="st-cw-toolbar-row">
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-              @click="openCreateEditor"
-            >
-              + 新建配方
-            </button>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm"
-              :disabled="!store.boundAsset.value"
-              :title="
-                store.boundAsset.value
-                  ? '从当前绑定角色卡提炼世界书槽位、模块切分与触发骨架草稿（自动剥离角色名）'
-                  : '请先绑定一张角色卡'
-              "
-              @click="openExtractFromBoundCard"
-            >
-              📦 从当前卡提炼草稿
-            </button>
-            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="triggerImportClick">
-              导入 JSON
-            </button>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm"
-              :disabled="blueprints.length === 0"
-              @click="handleExportAll"
-            >
-              导出全部
-            </button>
-            <input
-              ref="fileInputEl"
-              type="file"
-              accept=".json,application/json"
-              class="st-cw-sr-only"
-              @change="handleImportFile"
-            />
-          </div>
+      <PanelToolbar
+        title="📐 制卡经验配方"
+        description="沉淀你个人的制卡结构、条目分层与风格偏好；按需挂载到当前对话作为参考骨架。"
+      >
+        <template #actions>
           <span class="st-cw-badge">共 {{ blueprints.length }} 份</span>
+        </template>
+
+        <div class="st-cw-toolbar-row">
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+            @click="openCreateEditor"
+          >
+            + 新建配方
+          </button>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :disabled="!store.boundAsset.value"
+            :title="
+              store.boundAsset.value
+                ? '从当前绑定角色卡提炼世界书条目分布、模块切分与触发骨架草稿（自动剥离角色名）'
+                : '请先选择一张角色卡'
+            "
+            @click="openExtractFromBoundCard"
+          >
+            📦 从当前卡提炼草稿
+          </button>
+          <button type="button" class="st-cw-btn st-cw-btn--sm" @click="triggerImportClick">
+            导入 JSON
+          </button>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :disabled="blueprints.length === 0"
+            @click="handleExportAll"
+          >
+            导出全部
+          </button>
+          <input
+            ref="fileInputEl"
+            type="file"
+            accept=".json,application/json"
+            class="st-cw-sr-only"
+            @change="handleImportFile"
+          />
         </div>
 
         <input
@@ -283,7 +288,7 @@ async function handleImportFile(event: Event): Promise<void> {
           type="search"
           placeholder="搜索配方名称、说明或正文…"
         />
-      </div>
+      </PanelToolbar>
 
       <div class="st-cw-panel-scroll">
         <div
@@ -297,7 +302,7 @@ async function handleImportFile(event: Event): Promise<void> {
         <div v-if="filteredBlueprints.length === 0" class="st-cw-empty-state">
           <h3>{{ blueprints.length === 0 ? '经验配方库目前为空（出厂留白）' : '没有匹配的经验配方' }}</h3>
           <p>
-            经验配方用于沉淀你个人的制卡骨架、槽位分层与风格偏好。可点击上方「+ 新建配方」手工编写，或在绑定成熟角色卡后点击「📦 从当前卡提炼草稿」一键抽取无角色名骨架；然后在对话输入栏上方按需挂载至当前会话 Slot 6。
+            经验配方用于沉淀你个人的制卡骨架、条目分层与风格偏好。可点击上方「+ 新建配方」手工编写，或在绑定成熟角色卡后点击「📦 从当前卡提炼」一键抽取无角色名骨架；然后在对话输入栏按需挂载到当前对话。
           </p>
         </div>
 
@@ -310,11 +315,8 @@ async function handleImportFile(event: Event): Promise<void> {
           <div class="st-cw-card-head">
             <div class="st-cw-card-title-row">
               <span class="st-cw-card-title">{{ bp.name }}</span>
-              <span
-                v-if="activeBlueprintId === bp.id"
-                class="st-cw-badge st-cw-badge--success"
-              >
-                📌 当前会话已挂载
+              <span v-if="activeBlueprintId === bp.id" class="st-cw-badge st-cw-badge--success">
+                📌 当前对话已挂载
               </span>
             </div>
             <div class="st-cw-toolbar-row">
@@ -325,13 +327,9 @@ async function handleImportFile(event: Event): Promise<void> {
                 :disabled="store.threadReadError.value !== null"
                 @click="toggleMountOnThread(bp.id)"
               >
-                {{ activeBlueprintId === bp.id ? '取消挂载' : '挂载到当前会话' }}
+                {{ activeBlueprintId === bp.id ? '取消挂载' : '挂载到当前对话' }}
               </button>
-              <button
-                type="button"
-                class="st-cw-btn st-cw-btn--sm"
-                @click="openEditEditor(bp)"
-              >
+              <button type="button" class="st-cw-btn st-cw-btn--sm" @click="openEditEditor(bp)">
                 编辑
               </button>
             </div>
@@ -340,11 +338,11 @@ async function handleImportFile(event: Event): Promise<void> {
           <p v-if="bp.description" class="st-cw-card-desc">{{ bp.description }}</p>
 
           <div class="st-cw-card-badges">
-            <span class="st-cw-badge">Slot 6 (历史后)</span>
+            <span class="st-cw-badge" title="发送顺序：Slot 6（历史后）">注入位置：历史后</span>
             <span class="st-cw-badge">{{ bp.content.length }} 字</span>
           </div>
 
-          <div class="st-cw-toolbar-row" style="justify-content: flex-end;">
+          <div class="st-cw-toolbar-row st-cw-justify-end">
             <button
               type="button"
               class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
@@ -359,13 +357,11 @@ async function handleImportFile(event: Event): Promise<void> {
             >
               复制
             </button>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
-              @click="store.deleteAuthoringBlueprint(bp.id)"
-            >
-              删除
-            </button>
+            <TwoStepConfirm
+              label="删除"
+              confirm-label="确认删除"
+              @confirm="store.deleteAuthoringBlueprint(bp.id)"
+            />
           </div>
         </article>
       </div>

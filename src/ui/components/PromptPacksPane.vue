@@ -12,6 +12,8 @@ import {
 } from '@/domain/builtinPacks';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 import { downloadJsonFile, readFileAsUtf8Text } from '../utils/browserIo';
+import PanelToolbar from './shared/PanelToolbar.vue';
+import TwoStepConfirm from './shared/TwoStepConfirm.vue';
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -214,17 +216,14 @@ function toggleOfficialPreview(packId: string): void {
   <section class="st-cw-panel">
     <!-- Pack Editor View -->
     <template v-if="editingPack">
-      <div class="st-cw-panel-toolbar">
-        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
-          <strong>编辑提示词积木</strong>
-          <div class="st-cw-toolbar-row">
-            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="cancelEditor">返回列表</button>
-            <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--primary" @click="submitEditor">
-              保存积木
-            </button>
-          </div>
-        </div>
-      </div>
+      <PanelToolbar title="编辑提示词积木">
+        <template #actions>
+          <button type="button" class="st-cw-btn st-cw-btn--sm" @click="cancelEditor">返回列表</button>
+          <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--primary" @click="submitEditor">
+            保存积木
+          </button>
+        </template>
+      </PanelToolbar>
 
       <div class="st-cw-panel-scroll">
         <div v-if="feedbackMessage" class="st-cw-banner" :class="`st-cw-banner--${feedbackMessage.type}`">
@@ -244,11 +243,13 @@ function toggleOfficialPreview(packId: string): void {
             </div>
 
             <div class="st-cw-field">
-              <label for="st_cw_pack_placement">注入槽位</label>
+              <label for="st_cw_pack_placement" title="技术槽位：before_history / after_history / post_user">
+                注入位置
+              </label>
               <select id="st_cw_pack_placement" v-model="editingPack.placement" class="st-cw-select">
-                <option value="before_history">历史前 (before_history)</option>
-                <option value="after_history">历史后 (after_history)</option>
-                <option value="post_user">用户输入后 (post_user)</option>
+                <option value="before_history">历史前</option>
+                <option value="after_history">历史后</option>
+                <option value="post_user">用户输入后</option>
               </select>
             </div>
 
@@ -266,8 +267,8 @@ function toggleOfficialPreview(packId: string): void {
               <input id="st_cw_pack_order" v-model.number="editingPack.order" class="st-cw-input" type="number" />
             </div>
 
-            <div class="st-cw-field" style="justify-content: flex-end;">
-              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <div class="st-cw-field st-cw-field--end">
+              <label class="st-cw-inline-check">
                 <input v-model="editingPack.enabled" class="st-cw-checkbox" type="checkbox" />
                 <span>启用此积木</span>
               </label>
@@ -299,7 +300,7 @@ function toggleOfficialPreview(packId: string): void {
 
         <!-- Quick-Prompt Capsules Editor -->
         <div class="st-cw-card">
-          <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+          <div class="st-cw-toolbar-row st-cw-justify-between">
             <div>
               <strong>快捷提示词胶囊 ({{ editingPack.quickPrompts.length }})</strong>
               <p class="st-cw-card-desc">积木启用时，这些胶囊会显示在聊天输入框上方。</p>
@@ -309,10 +310,7 @@ function toggleOfficialPreview(packId: string): void {
             </button>
           </div>
 
-          <div
-            v-if="editingPack.quickPrompts.length === 0"
-            style="font-size: 12px; color: var(--st-cw-text-muted);"
-          >
+          <div v-if="editingPack.quickPrompts.length === 0" class="st-cw-card-desc">
             暂未配置快捷胶囊，点击“+ 添加胶囊”自由定制常用指令按钮。
           </div>
 
@@ -321,7 +319,7 @@ function toggleOfficialPreview(packId: string): void {
             :key="capsule.id || idx"
             class="st-cw-capsule-editor-item"
           >
-            <div class="st-cw-toolbar-row" style="justify-content: space-between;">
+            <div class="st-cw-toolbar-row st-cw-justify-between">
               <span class="st-cw-badge">胶囊 #{{ idx + 1 }}</span>
               <div class="st-cw-toolbar-row">
                 <button
@@ -340,13 +338,11 @@ function toggleOfficialPreview(packId: string): void {
                 >
                   ↓
                 </button>
-                <button
-                  type="button"
-                  class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
-                  @click="removeCapsule(idx)"
-                >
-                  删除
-                </button>
+                <TwoStepConfirm
+                  label="删除"
+                  confirm-label="确认删除"
+                  @confirm="removeCapsule(idx)"
+                />
               </div>
             </div>
 
@@ -359,8 +355,8 @@ function toggleOfficialPreview(packId: string): void {
               <div class="st-cw-field">
                 <label>点击行为</label>
                 <select v-model="capsule.action" class="st-cw-select">
-                  <option value="fill">填入输入框 (fill)</option>
-                  <option value="send">立即发送 (send)</option>
+                  <option value="fill">填入输入框</option>
+                  <option value="send">立即发送</option>
                 </select>
               </div>
 
@@ -381,64 +377,63 @@ function toggleOfficialPreview(packId: string): void {
 
     <!-- Pack List View -->
     <template v-else>
-      <div class="st-cw-panel-toolbar">
-        <div class="st-cw-toolbar-row" style="justify-content: space-between;">
-          <div class="st-cw-toolbar-row">
-            <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--primary" @click="openCreateEditor">
-              + 新建积木
-            </button>
-            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="triggerImportClick">
-              导入 JSON
-            </button>
-            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleExportAll">
-              导出全部
-            </button>
-            <input
-              ref="fileInputEl"
-              type="file"
-              accept=".json,application/json"
-              class="st-cw-sr-only"
-              @change="handleImportFile"
-            />
-          </div>
+      <PanelToolbar
+        title="🧱 提示词积木"
+        description="管理可复用的写卡指令积木与快捷胶囊；启用的积木会按注入位置拼入每次对话请求。"
+      >
+        <template #actions>
           <span class="st-cw-badge">
             已启用 {{ store.enabledPacks.value.length }}/{{ store.config.promptPacks.length }}
           </span>
+        </template>
+
+        <div class="st-cw-toolbar-row">
+          <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--primary" @click="openCreateEditor">
+            + 新建积木
+          </button>
+          <button type="button" class="st-cw-btn st-cw-btn--sm" @click="triggerImportClick">
+            导入 JSON
+          </button>
+          <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleExportAll">
+            导出全部
+          </button>
+          <input
+            ref="fileInputEl"
+            type="file"
+            accept=".json,application/json"
+            class="st-cw-sr-only"
+            @change="handleImportFile"
+          />
         </div>
 
         <div class="st-cw-toolbar-row">
           <input
             v-model="searchQuery"
-            class="st-cw-input"
-            style="flex: 1 1 160px;"
+            class="st-cw-input st-cw-flex-1"
             type="search"
             placeholder="搜索积木名称、分类或正文…"
           />
           <select
             v-model="placementFilter"
-            class="st-cw-select"
-            style="width: auto; min-width: 120px;"
-            aria-label="按槽位筛选"
+            class="st-cw-select st-cw-select--auto"
+            aria-label="按注入位置筛选"
           >
-            <option value="all">全部槽位</option>
+            <option value="all">全部位置</option>
             <option value="before_history">历史前</option>
             <option value="after_history">历史后</option>
             <option value="post_user">用户输入后</option>
           </select>
         </div>
-      </div>
+      </PanelToolbar>
 
       <div class="st-cw-panel-scroll">
         <div v-if="feedbackMessage" class="st-cw-banner" :class="`st-cw-banner--${feedbackMessage.type}`">
           <span>{{ feedbackMessage.text }}</span>
         </div>
 
-        <div
-          v-if="filteredPacks.length === 0"
-          class="st-cw-empty-state"
-        >
+        <div v-if="filteredPacks.length === 0" class="st-cw-empty-state">
           <h3>没有匹配的提示词积木</h3>
-          <p>可清除筛选条件，或点击上方“+ 新建积木”创建自定义指令包。</p>
+          <p>可清除筛选条件，或点击上方「+ 新建积木」创建自定义指令包。</p>
         </div>
 
         <article
@@ -448,7 +443,7 @@ function toggleOfficialPreview(packId: string): void {
           :class="{ 'st-cw-card--active': pack.enabled }"
         >
           <div class="st-cw-card-head">
-            <label class="st-cw-card-title-row" style="cursor: pointer;">
+            <label class="st-cw-card-title-row st-cw-clickable">
               <input
                 type="checkbox"
                 class="st-cw-checkbox"
@@ -487,12 +482,12 @@ function toggleOfficialPreview(packId: string): void {
 
           <div class="st-cw-card-badges">
             <span class="st-cw-badge">{{ pack.category }}</span>
-            <span class="st-cw-badge st-cw-badge--accent">{{ placementLabel(pack.placement) }}</span>
+            <span class="st-cw-badge st-cw-badge--accent" :title="`技术槽位：${pack.placement}`">
+              {{ placementLabel(pack.placement) }}
+            </span>
             <span class="st-cw-badge">{{ pack.role }}</span>
             <span class="st-cw-badge">权重 {{ pack.order }}</span>
-            <span class="st-cw-badge st-cw-badge--success">
-              胶囊 {{ pack.quickPrompts.length }}
-            </span>
+            <span class="st-cw-badge st-cw-badge--success">胶囊 {{ pack.quickPrompts.length }}</span>
             <span v-if="isBuiltinPackId(pack.id)" class="st-cw-badge st-cw-badge--warn">内置模板</span>
             <span
               v-if="isBuiltinPackOutdatedOrCustomized(pack)"
@@ -507,23 +502,22 @@ function toggleOfficialPreview(packId: string): void {
             v-if="previewOfficialPackId === pack.id && getBuiltinPromptPackById(pack.id)"
             class="st-cw-official-preview"
           >
-            <div class="st-cw-toolbar-row" style="justify-content: space-between; margin-bottom: 6px;">
+            <div class="st-cw-toolbar-row st-cw-justify-between st-cw-mb-sm">
               <strong>
                 📄 最新官方版：{{ getBuiltinPromptPackById(pack.id)!.name }}
-                <small style="color: var(--st-cw-text-muted);">
+                <small class="st-cw-card-desc">
                   ({{ placementLabel(getBuiltinPromptPackById(pack.id)!.placement) }} · 权重
                   {{ getBuiltinPromptPackById(pack.id)!.order }} · 胶囊
                   {{ getBuiltinPromptPackById(pack.id)!.quickPrompts.length }})
                 </small>
               </strong>
               <div class="st-cw-toolbar-row">
-                <button
-                  type="button"
-                  class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-                  @click="handleResetBuiltin(pack.id)"
-                >
-                  🔄 一键同步重置为官方版
-                </button>
+                <TwoStepConfirm
+                  label="🔄 同步重置为官方版"
+                  confirm-label="确认重置"
+                  variant="warn"
+                  @confirm="handleResetBuiltin(pack.id)"
+                />
                 <button
                   type="button"
                   class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
@@ -536,14 +530,14 @@ function toggleOfficialPreview(packId: string): void {
             <pre class="st-cw-preview-item-body">{{ getBuiltinPromptPackById(pack.id)!.content }}</pre>
           </div>
 
-          <div class="st-cw-toolbar-row" style="justify-content: flex-end;">
+          <div class="st-cw-toolbar-row st-cw-justify-end">
             <button
               v-if="isBuiltinPackOutdatedOrCustomized(pack)"
               type="button"
               class="st-cw-btn st-cw-btn--sm"
               @click="toggleOfficialPreview(pack.id)"
             >
-              {{ previewOfficialPackId === pack.id ? '收起官方版' : '📄 查看最新官方版' }}
+              {{ previewOfficialPackId === pack.id ? '收起官方版' : '📄 查看官方版' }}
             </button>
             <button
               type="button"
@@ -559,21 +553,18 @@ function toggleOfficialPreview(packId: string): void {
             >
               复制
             </button>
-            <button
+            <TwoStepConfirm
               v-if="isBuiltinPackId(pack.id)"
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-              @click="handleResetBuiltin(pack.id)"
-            >
-              重置默认
-            </button>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--danger"
-              @click="store.deletePromptPack(pack.id)"
-            >
-              删除
-            </button>
+              label="重置默认"
+              confirm-label="确认重置"
+              variant="warn"
+              @confirm="handleResetBuiltin(pack.id)"
+            />
+            <TwoStepConfirm
+              label="删除"
+              confirm-label="确认删除"
+              @confirm="store.deletePromptPack(pack.id)"
+            />
           </div>
         </article>
       </div>

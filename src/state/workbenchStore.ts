@@ -125,6 +125,16 @@ import {
   type HostRegexBridgeAdapter,
 } from '@/services/hostRegexBridge';
 import {
+  createHostHookBridge,
+  type HostHookBridgeAdapter,
+} from '@/services/hostHookBridge';
+import {
+  clampSplitRatio,
+  readUiPrefs,
+  writeUiPrefs,
+  type WorkbenchUiPrefs,
+} from '@/services/uiPrefs';
+import {
   AssetTransferService,
   defaultAssetTransferService,
 } from '@/services/assetTransferService';
@@ -291,6 +301,7 @@ export interface WorkbenchStoreDeps {
   hostAuditionBridge?: HostAuditionBridge;
   macroBridge?: HostMacroBridgeAdapter;
   regexBridge?: HostRegexBridgeAdapter;
+  hookBridge?: HostHookBridgeAdapter;
 }
 
 const DOCKED_WIDTH_STORAGE_KEY = 'st_cw_docked_width_v1';
@@ -477,7 +488,36 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   const storagePrefDeps = deps.storagePreferenceDeps;
   const macroBridge = deps.macroBridge ?? createHostMacroBridge();
   const regexBridge = deps.regexBridge ?? createHostRegexBridge();
+  const hookBridge = deps.hookBridge ?? createHostHookBridge();
   const generationRunner = new GenerationRunner(channel);
+
+  // Phase 6B/6C: Browser-local UI preferences (`st_cw_ui_prefs_v1`)
+  const uiPrefs = reactive<WorkbenchUiPrefs>(readUiPrefs());
+
+  function updateUiPrefs(patch: Partial<WorkbenchUiPrefs>): void {
+    if (patch.splitRatio !== undefined) {
+      uiPrefs.splitRatio = clampSplitRatio(patch.splitRatio);
+    }
+    if (patch.collapsedPane !== undefined) {
+      uiPrefs.collapsedPane = patch.collapsedPane;
+    }
+    if (patch.fullCompatWarningAck !== undefined) {
+      uiPrefs.fullCompatWarningAck = Boolean(patch.fullCompatWarningAck);
+    }
+    if (patch.collapsedSections !== undefined) {
+      uiPrefs.collapsedSections = { ...uiPrefs.collapsedSections, ...patch.collapsedSections };
+    }
+    writeUiPrefs(uiPrefs);
+  }
+
+  function setSectionCollapsed(sectionId: string, collapsed: boolean): void {
+    if (uiPrefs.collapsedSections[sectionId] === collapsed) return;
+    uiPrefs.collapsedSections = {
+      ...uiPrefs.collapsedSections,
+      [sectionId]: collapsed,
+    };
+    writeUiPrefs(uiPrefs);
+  }
 
   // Phase 6A: Unified pipeline telemetry & context overflow intercept state
   const lastSentPromptSnapshot = ref<LastSentPromptSnapshot | null>(null);
@@ -713,10 +753,66 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   function setActiveThreadCompatLevel(level: CompatLevel): void {
     if (!canMutate() || blockIfGenerating('切换兼容级别')) return;
     if (level !== 'isolated' && level !== 'standard' && level !== 'full') return;
+    if (level === 'full' && !uiPrefs.fullCompatWarningAck) {
+      updateUiPrefs({ fullCompatWarningAck: true });
+    }
     if (activeThread.value.compatLevel === level) return;
     activeThread.value.compatLevel = level;
     activeThread.value.updatedAt = Date.now();
     void enqueueActiveThreadSave();
+  }
+
+  function createFullCompatHookCallbacks(
+    pipelineResult: PromptPipelineResult,
+  ): {
+    beforeBuildPayload?: (messages: RolePrompt[], signal: AbortSignal) => Promise<RolePrompt[]>;
+    beforeSendPayload?: (
+      payload: import('@/types').ChatCompletionPayload,
+      signal: AbortSignal,
+    ) => Promise<import('@/types').ChatCompletionPayload>;
+  } {
+    if (pipelineResult.compatLevel !== 'full') {
+      return {};
+    }
+
+    return {
+      beforeBuildPayload: async (_messages, signal) => {
+        const res = await hookBridge.runPromptReadyHook({
+          segments: pipelineResult.items.map((seg) => ({
+            role: seg.role,
+            content: seg.content,
+            segmentOrigin: seg.segmentOrigin,
+          })),
+          signal,
+        });
+        if (!res.aborted && lastSentPromptSnapshot.value) {
+          lastSentPromptSnapshot.value = {
+            ...lastSentPromptSnapshot.value,
+            finalPrompts: res.messages.map((m) => ({ ...m })),
+            hookApplied: res.applied,
+            hookTimedOut: lastSentPromptSnapshot.value.hookTimedOut || res.timedOut,
+            hookFallbackUsed: lastSentPromptSnapshot.value.hookFallbackUsed || res.fallbackUsed,
+            hookDiffs: res.diffs,
+            warnings: [...lastSentPromptSnapshot.value.warnings, ...res.warnings],
+          };
+        }
+        return res.messages;
+      },
+      beforeSendPayload: async (payload, signal) => {
+        const res = await hookBridge.runSettingsReadyHook({ payload, signal });
+        if (!res.aborted && lastSentPromptSnapshot.value) {
+          lastSentPromptSnapshot.value = {
+            ...lastSentPromptSnapshot.value,
+            hookApplied: lastSentPromptSnapshot.value.hookApplied || res.applied,
+            hookTimedOut: lastSentPromptSnapshot.value.hookTimedOut || res.timedOut,
+            hookFallbackUsed: lastSentPromptSnapshot.value.hookFallbackUsed || res.fallbackUsed,
+            settingsMutatedKeys: res.mutatedKeys,
+            warnings: [...lastSentPromptSnapshot.value.warnings, ...res.warnings],
+          };
+        }
+        return res.payload;
+      },
+    };
   }
 
   function getPipelineAdapters(includeExactTokenizer: boolean): PromptPipelineAdapters {
@@ -4003,11 +4099,15 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         if (!hopResult.metrics.isOverLimit) {
           recordLastSentSnapshot(hopResult);
         }
+        const hopHooks = hopResult.metrics.isOverLimit
+          ? {}
+          : createFullCompatHookCallbacks(hopResult);
         return {
           orderedPrompts: hopResult.orderedPrompts,
           overLimit: hopResult.metrics.isOverLimit,
           measuredTokens: hopResult.metrics.measuredTokens,
           inputBudget: hopResult.metrics.inputBudget,
+          ...hopHooks,
         };
       },
     };
@@ -4255,6 +4355,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       const target = createBoundTargetForActiveThread();
       const protocol = buildProtocolContinuationConfig(userMessage.id);
       recordLastSentSnapshot(finalResult);
+      const hookCallbacks = createFullCompatHookCallbacks(finalResult);
 
       await generationRunner.startSend({
         target,
@@ -4264,6 +4365,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         protocol,
         maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
         stopStringPolicy: contextBudget.value.stopStringPolicy ?? 'strip',
+        ...hookCallbacks,
       });
     };
 
@@ -4472,6 +4574,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       const target = createBoundTargetForActiveThread();
       const protocol = buildProtocolContinuationConfig(rootUserMessageId);
       recordLastSentSnapshot(finalResult);
+      const hookCallbacks = createFullCompatHookCallbacks(finalResult);
 
       await generationRunner.startRegenerate({
         target,
@@ -4481,6 +4584,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         chainRange: { startIndex: chainStart, endIndex: chainEnd },
         maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
         stopStringPolicy: contextBudget.value.stopStringPolicy ?? 'strip',
+        ...hookCallbacks,
       });
     };
 
@@ -4540,6 +4644,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       const target = createBoundTargetForActiveThread();
       const protocol = buildProtocolContinuationConfig(rootUserMessageId);
       recordLastSentSnapshot(finalResult);
+      const hookCallbacks = createFullCompatHookCallbacks(finalResult);
 
       await generationRunner.startContinue({
         target,
@@ -4548,6 +4653,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         protocol,
         maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
         stopStringPolicy: contextBudget.value.stopStringPolicy ?? 'strip',
+        ...hookCallbacks,
       });
     };
 
@@ -4946,9 +5052,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     hostLiveChat,
     hostChatRevision,
 
-    // Phase 6A Pipeline & Context Guard state
+    // Phase 6A/6B Pipeline, Context Guard & UI Prefs state
     lastSentPromptSnapshot,
     pendingContextOverflow,
+    uiPrefs,
 
     // Computed
     resolvedPresetName,
@@ -5031,6 +5138,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     setMountConfirmedScratchpad,
     updateContextBudget,
     setActiveThreadCompatLevel,
+    updateUiPrefs,
+    setSectionCollapsed,
     resolveContextOverflow,
     clearPendingContextOverflow,
     saveManualOverride,

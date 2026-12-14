@@ -2570,3 +2570,67 @@
 .st-cw-btn--warn:hover:not(:disabled) {
   background: rgba(251, 191, 36, 0.24);
 }
+
+.st-cw-justify-between {
+  justify-content: space-between;
+}
+
+.st-cw-compat-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.st-cw-compat-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.st-cw-compat-radio {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--st-cw-radius-sm);
+  border: 1px solid var(--st-cw-border);
+  background: var(--st-cw-surface-soft);
+  cursor: pointer;
+}
+
+.st-cw-compat-radio--active {
+  border-color: var(--st-cw-accent);
+  background: var(--st-cw-accent-soft);
+}
+
+.st-cw-compat-radio-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.st-cw-hook-diff-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--st-cw-radius-sm);
+  border: 1px solid var(--st-cw-border);
+  background: var(--st-cw-surface-soft);
+  margin-bottom: 6px;
+}
+
+.st-cw-hook-diff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.st-cw-hook-diff-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}

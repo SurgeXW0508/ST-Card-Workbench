@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue';
-import type { PromptPreviewStage } from '@/types';
+import type { CompatLevel, PromptPreviewStage } from '@/types';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 
 const props = defineProps<{
@@ -18,7 +18,34 @@ const emit = defineEmits<{
 const isDrawerOpen = ref(false);
 const isPreviewOpen = ref(false);
 const previewStage = ref<PromptPreviewStage>('processed');
+const pendingFullCompatConfirm = ref(false);
 const expandedItems = reactive<Record<number, boolean>>({});
+
+const COMPAT_OPTIONS: Array<{ value: CompatLevel; label: string; desc: string }> = [
+  { value: 'isolated', label: '隔离', desc: '原文直发，不运行宏、正则和宿主钩子' },
+  { value: 'standard', label: '标准（默认）', desc: '解析预设/积木宏与历史正则副本，不派发钩子' },
+  { value: 'full', label: '完整', desc: '发送前派发酒馆钩子以支持 EJS 预设与扩展脚本（工作台自有段落受哨兵保护）' },
+];
+
+function handleSelectCompatLevel(level: CompatLevel): void {
+  if (level === 'full' && !props.store.uiPrefs.fullCompatWarningAck && props.store.activeCompatLevel.value !== 'full') {
+    pendingFullCompatConfirm.value = true;
+    return;
+  }
+  pendingFullCompatConfirm.value = false;
+  props.store.setActiveThreadCompatLevel(level);
+}
+
+function confirmEnableFullCompat(): void {
+  pendingFullCompatConfirm.value = false;
+  props.store.setActiveThreadCompatLevel('full');
+}
+
+const lastSentHookChanges = computed(() => {
+  const snap = props.store.lastSentPromptSnapshot.value;
+  if (!snap) return [];
+  return snap.hookDiffs.filter((d) => d.kind !== 'unchanged');
+});
 
 const displayedPreviewItems = computed(() => {
   if (previewStage.value === 'raw') {
@@ -469,6 +496,67 @@ function sourceBadgeClass(badge: string): string {
 
       <hr class="st-cw-divider" />
 
+      <div class="st-cw-compat-section">
+        <div class="st-cw-toolbar-row st-cw-justify-between">
+          <span class="st-cw-text-xs st-cw-font-semibold st-cw-text-secondary">
+            本对话兼容级别
+          </span>
+          <span
+            v-if="store.assembledPreview.value.hasEjsInActivePrompts && store.activeCompatLevel.value !== 'full'"
+            class="st-cw-badge st-cw-badge--warn"
+            title="当前勾选的预设或积木包含 EJS 模板语法（<% ... %>），仅在「完整」兼容档由 ST-Prompt-Template 渲染"
+          >
+            检测到 EJS · 仅完整档渲染
+          </span>
+        </div>
+
+        <div class="st-cw-compat-options" role="radiogroup" aria-label="本对话兼容级别">
+          <label
+            v-for="opt in COMPAT_OPTIONS"
+            :key="opt.value"
+            class="st-cw-compat-radio"
+            :class="{ 'st-cw-compat-radio--active': store.activeCompatLevel.value === opt.value }"
+          >
+            <input
+              type="radio"
+              name="st_cw_thread_compat"
+              :value="opt.value"
+              :checked="store.activeCompatLevel.value === opt.value"
+              :disabled="store.isGenerating.value"
+              @change="handleSelectCompatLevel(opt.value)"
+            />
+            <span class="st-cw-compat-radio-body">
+              <strong>{{ opt.label }}</strong>
+              <small class="st-cw-text-muted">{{ opt.desc }}</small>
+            </span>
+          </label>
+        </div>
+
+        <div v-if="pendingFullCompatConfirm" class="st-cw-banner st-cw-banner--warn">
+          <span>
+            「完整」兼容档会在每次真实发送前派发宿主 PROMPT_READY / SETTINGS_READY 钩子（默认 10 秒超时保护，工作台自有段落启用哨兵防执行）。随时可切回标准或隔离档。确认开启？
+          </span>
+          <div class="st-cw-toolbar-row">
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+              @click="confirmEnableFullCompat"
+            >
+              确认开启完整档
+            </button>
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              @click="pendingFullCompatConfirm = false"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <hr class="st-cw-divider" />
+
       <div class="st-cw-toolbar-row" style="justify-content: space-between;">
         <button
           type="button"
@@ -527,6 +615,58 @@ function sourceBadgeClass(badge: string): string {
           <span>
             {{ store.assembledPreview.value.warnings.map((w) => w.message).join('；') }}
           </span>
+        </div>
+
+        <div
+          v-if="previewStage === 'last_sent' && store.lastSentPromptSnapshot.value"
+          class="st-cw-hook-diff-summary"
+        >
+          <div class="st-cw-toolbar-row st-cw-justify-between">
+            <span class="st-cw-text-xs st-cw-text-secondary">
+              上次发送（{{ store.lastSentPromptSnapshot.value.compatLevel === 'full' ? '完整档' : store.lastSentPromptSnapshot.value.compatLevel === 'isolated' ? '隔离档' : '标准档' }}）
+              <template v-if="store.lastSentPromptSnapshot.value.hookApplied">
+                · 钩子改动 {{ lastSentHookChanges.length }} 处
+              </template>
+              <template v-if="store.lastSentPromptSnapshot.value.settingsMutatedKeys.length > 0">
+                · 参数变更: {{ store.lastSentPromptSnapshot.value.settingsMutatedKeys.join(', ') }}
+              </template>
+            </span>
+            <span
+              v-if="store.lastSentPromptSnapshot.value.hookFallbackUsed"
+              class="st-cw-badge st-cw-badge--warn"
+            >
+              {{ store.lastSentPromptSnapshot.value.hookTimedOut ? '钩子超时已回退' : '钩子异常已回退' }}
+            </span>
+          </div>
+          <div
+            v-if="store.lastSentPromptSnapshot.value.warnings.length > 0"
+            class="st-cw-banner st-cw-banner--warn"
+          >
+            <span>{{ store.lastSentPromptSnapshot.value.warnings.map((w) => w.message).join('；') }}</span>
+          </div>
+          <div v-if="lastSentHookChanges.length > 0" class="st-cw-hook-diff-list">
+            <div
+              v-for="diff in lastSentHookChanges"
+              :key="`hd-${diff.index}-${diff.kind}`"
+              class="st-cw-hook-diff-item"
+            >
+              <span
+                class="st-cw-badge"
+                :class="
+                  diff.kind === 'added'
+                    ? 'st-cw-badge--success'
+                    : diff.kind === 'removed'
+                      ? 'st-cw-badge--danger'
+                      : 'st-cw-badge--accent'
+                "
+              >
+                #{{ diff.index + 1 }} {{ diff.kind === 'added' ? '钩子新增' : diff.kind === 'removed' ? '钩子移除' : '钩子修改' }}
+              </span>
+              <span class="st-cw-text-xs st-cw-text-secondary">
+                {{ (diff.after?.content ?? diff.before?.content ?? '').slice(0, 120) }}
+              </span>
+            </div>
+          </div>
         </div>
 
         <div

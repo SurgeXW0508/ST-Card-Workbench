@@ -1,8 +1,10 @@
 import type {
   ChatCompletionExtractedData,
+  ChatCompletionPayload,
   ChatCompletionStreamFactory,
   RolePrompt,
   SillyTavernContext,
+  StopStringPolicy,
 } from '@/types';
 import { getHostContext } from './hostContext';
 
@@ -22,6 +24,18 @@ export interface ChannelGenerateRequest {
   onProgress?: (progress: ChannelProgress) => void;
   /** Optional workbench-only `max_tokens` override for this request payload (never mutates host settings/presets) */
   maxTokensOverride?: number | null;
+  /** Phase 6A: `'strip'` (default) deletes `stop` from payload; `'follow_host'` keeps host stop strings */
+  stopStringPolicy?: StopStringPolicy;
+  /** Phase 6B hook extension point: optional async transform for outgoing messages before payload build */
+  beforeBuildPayload?: (
+    messages: RolePrompt[],
+    signal: AbortSignal,
+  ) => Promise<RolePrompt[]>;
+  /** Phase 6B hook extension point: optional async transform for built payload before `sendRequest` */
+  beforeSendPayload?: (
+    payload: ChatCompletionPayload,
+    signal: AbortSignal,
+  ) => Promise<ChatCompletionPayload>;
 }
 
 export interface ChannelGenerateResult {
@@ -185,7 +199,9 @@ export class ChatCompletionChannel {
     const hostMaxTokens =
       parsePositiveInt(settings?.openai_max_tokens) ??
       parsePositiveInt(settings?.max_tokens);
-    const hostMaxContext = parsePositiveInt(ctx?.maxContext);
+    const hostMaxContext =
+      parsePositiveInt(settings?.openai_max_context) ??
+      parsePositiveInt(ctx?.maxContext);
     const overrideInt = parsePositiveInt(maxTokensOverride);
     return {
       hostMaxTokens,
@@ -195,8 +211,32 @@ export class ChatCompletionChannel {
     };
   }
 
+  public hasExactTokenizer(): boolean {
+    const ctx = this.getContextFn();
+    return typeof ctx?.getTokenCountAsync === 'function';
+  }
+
+  public async countTokensAsync(text: string): Promise<number | null> {
+    const ctx = this.getContextFn();
+    if (typeof ctx?.getTokenCountAsync !== 'function') {
+      return null;
+    }
+    const count = await ctx.getTokenCountAsync(text, 0);
+    return typeof count === 'number' && Number.isFinite(count) && count >= 0
+      ? Math.ceil(count)
+      : null;
+  }
+
   public async generate(request: ChannelGenerateRequest): Promise<ChannelGenerateResult> {
-    const { orderedPrompts, signal, onProgress, maxTokensOverride } = request;
+    const {
+      orderedPrompts,
+      signal,
+      onProgress,
+      maxTokensOverride,
+      stopStringPolicy = 'strip',
+      beforeBuildPayload,
+      beforeSendPayload,
+    } = request;
 
     if (signal.aborted) {
       return { content: '', reasoning: '', aborted: true };
@@ -213,7 +253,14 @@ export class ChatCompletionChannel {
     const shouldStream = Boolean(settings?.stream_openai);
     const model = ctx.getChatCompletionModel!(settings);
 
-    const messages = orderedPrompts.map(({ role, content }) => ({ role, content }));
+    let messages: RolePrompt[] = orderedPrompts.map(({ role, content }) => ({ role, content }));
+
+    if (beforeBuildPayload) {
+      messages = await beforeBuildPayload(messages, signal);
+      if (signal.aborted) {
+        return { content: '', reasoning: '', aborted: true };
+      }
+    }
 
     const overrideMaxTokens = parsePositiveInt(maxTokensOverride);
     const overridePreset = overrideMaxTokens !== null ? { openai_max_tokens: overrideMaxTokens } : {};
@@ -241,12 +288,29 @@ export class ChatCompletionChannel {
           ? { max_completion_tokens: overrideMaxTokens }
           : { max_tokens: overrideMaxTokens };
 
-    const payload = {
+    let payload: ChatCompletionPayload = {
       ...basePayload,
       stream: shouldStream,
       include_reasoning: true,
       ...maxTokensPatch,
     };
+
+    // Phase 6A (§3.3): Remove host `stop` field by default (delete key only; never set empty array)
+    // so roleplay stop strings (e.g. `</content>`) cannot truncate authoring output.
+    if (stopStringPolicy !== 'follow_host' && 'stop' in payload) {
+      delete payload.stop;
+    }
+
+    if (beforeSendPayload) {
+      payload = await beforeSendPayload(payload, signal);
+      if (signal.aborted) {
+        return { content: '', reasoning: '', aborted: true };
+      }
+      // Enforce stop-string policy after settings hook as well unless explicitly following host
+      if (stopStringPolicy !== 'follow_host' && 'stop' in payload) {
+        delete payload.stop;
+      }
+    }
 
     let response: ChatCompletionExtractedData | ChatCompletionStreamFactory;
     try {

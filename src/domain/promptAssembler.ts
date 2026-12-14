@@ -41,6 +41,12 @@ export interface AssemblePromptInput {
   retainRecentReadTurns?: number | null;
   /** Phase 5A: Message ID whose raw `<cw_patch>` should NOT be compressed (used during one-click continue) */
   preservePatchMessageId?: string;
+  /** Phase 6A: Non-destructive send-time override folding all non-active `<cw_read>` results */
+  forceFoldReadResults?: boolean;
+  /** Phase 6A: Non-destructive send-time override folding all historical & current reference attachments */
+  forceFoldAttachments?: boolean;
+  /** Phase 6A: Non-destructive send-time override keeping only the most recent N user turns of history */
+  recentTurnsLimit?: number | null;
 }
 
 const CJK_REGEX = /[\u3000-\u9fff\uac00-\ud7af\uf900-\ufaff]/g;
@@ -95,6 +101,7 @@ export function formatMessageWithAttachments(
   baseText: string,
   attachments?: readonly ReferenceDocAttachment[],
   turnNumber?: number,
+  forceFoldAll = false,
 ): string {
   if (!Array.isArray(attachments) || attachments.length === 0) {
     return baseText;
@@ -107,7 +114,7 @@ export function formatMessageWithAttachments(
   for (const att of attachments) {
     if (!att || typeof att.content !== 'string') continue;
     const encLabel = att.encoding ? `, ${att.encoding}` : '';
-    if (att.collapsed) {
+    if (att.collapsed || forceFoldAll) {
       blocks.push(
         `[参考文档附件已折叠${turnCue}: ${att.fileName} (${att.charCount} 字${encLabel})；如需全文请展开附件或调 <cw_read> target="archived_history"${turnCue ? ` turnRange:[${turnNumber},${turnNumber}]` : ''} 回查]`,
       );
@@ -209,6 +216,9 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
     activeReadChainRootId,
     retainRecentReadTurns = DEFAULT_RETAIN_RECENT_READ_TURNS,
     preservePatchMessageId,
+    forceFoldReadResults = false,
+    forceFoldAttachments = false,
+    recentTurnsLimit = null,
   } = input;
 
   const items: AssembledPromptItem[] = [];
@@ -223,6 +233,8 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       role: entry.role,
       content: entry.content,
       source: 'preset_pre',
+      segmentOrigin: 'preset',
+      presetEntryId: entry.id,
       sourceBadge: 'Preset',
       sourceName: entry.name,
       placementLabel: entry.placementLabel,
@@ -235,6 +247,7 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       role: pack.role,
       content: pack.content,
       source: 'pack_before_history',
+      segmentOrigin: 'pack',
       sourceBadge: 'Pack',
       sourceName: pack.name,
       placementLabel: 'Slot 2 · Before History',
@@ -247,6 +260,7 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       role: 'system',
       content: protocolGuide,
       source: 'protocol_guide',
+      segmentOrigin: 'protocol',
       sourceBadge: 'Protocol',
       sourceName: '工作台读写协议与手册目录',
       placementLabel: 'Slot 3 · Static Protocol',
@@ -259,6 +273,7 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       role: 'system',
       content: confirmedScratchpad,
       source: 'confirmed_scratchpad',
+      segmentOrigin: 'protocol',
       sourceBadge: 'Scratchpad',
       sourceName: '草稿本 · 已拍板共识 (Confirmed)',
       placementLabel: 'Slot 4 · Confirmed',
@@ -271,6 +286,7 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       role: 'system',
       content: residentCardCatalog,
       source: 'card_catalog',
+      segmentOrigin: 'card_catalog',
       sourceBadge: 'Card',
       sourceName: '绑定角色卡常驻目录',
       placementLabel: 'Slot 4 · Card Catalog',
@@ -279,7 +295,21 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
 
   // Slot 5: Thread History (completed non-empty messages only)
   const retentionCutoff = computeReadRetentionCutoffIndex(threadHistory, retainRecentReadTurns);
+  const recentTurnStartIndex =
+    typeof recentTurnsLimit === 'number' && Number.isFinite(recentTurnsLimit)
+      ? computeReadRetentionCutoffIndex(threadHistory, Math.max(0, Math.floor(recentTurnsLimit)))
+      : 0;
   let turnCounter = 0;
+
+  const effectiveUserTurn = formatMessageWithAttachments(
+    currentUserInput,
+    currentAttachments,
+    undefined,
+    forceFoldAttachments,
+  );
+  const hasCurrentUserTurn = effectiveUserTurn.trim().length > 0;
+
+  const pendingHistoryItems: Array<Omit<AssembledPromptItem, 'charCount' | 'estimatedTokens'>> = [];
 
   threadHistory.forEach((msg, index) => {
     if (!msg || typeof msg.content !== 'string') return;
@@ -289,19 +319,27 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
     } else if (turnCounter === 0) {
       turnCounter = 1;
     }
+    if (index < recentTurnStartIndex) return;
+
     const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
     if (msg.content.trim().length === 0 && !hasAttachments) return;
 
     let effectiveContent = msg.content;
     let sourceName = `消息 #${index + 1}`;
+    let segmentOrigin: AssembledPromptItem['segmentOrigin'] = 'history';
+    let rawHistoryText: string | undefined;
+    let historyAttachments: readonly ReferenceDocAttachment[] | undefined;
+    let historyTurnNumber: number | undefined;
 
     if (msg.kind === 'read_result') {
+      segmentOrigin = 'read_result';
       const inActiveChain =
         Boolean(activeReadChainRootId) &&
         msg.readTurnRootId === activeReadChainRootId;
       const shouldFold =
         !inActiveChain &&
-        (msg.collapsedInContext === true ||
+        (forceFoldReadResults ||
+          msg.collapsedInContext === true ||
           (msg.collapsedInContext !== false && index < retentionCutoff));
 
       if (shouldFold) {
@@ -318,18 +356,53 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
           ? msg.content
           : compressHistoricalPatchBlocks(msg.content, msg.patchSummary);
     } else if (msg.role === 'user' && hasAttachments) {
-      effectiveContent = formatMessageWithAttachments(msg.content, msg.attachments, turnCounter);
+      rawHistoryText = msg.content;
+      historyAttachments = forceFoldAttachments
+        ? msg.attachments!.map((att) => ({ ...att, collapsed: true }))
+        : msg.attachments;
+      historyTurnNumber = turnCounter;
+      effectiveContent = formatMessageWithAttachments(
+        msg.content,
+        msg.attachments,
+        turnCounter,
+        forceFoldAttachments,
+      );
+      if (msg.content.trim().length === 0) {
+        segmentOrigin = 'attachment';
+      }
     }
 
-    pushItem(items, {
+    pendingHistoryItems.push({
       role: msg.role,
       content: effectiveContent,
       source: 'history',
+      segmentOrigin,
+      messageId: msg.id,
+      ...(rawHistoryText !== undefined ? { rawHistoryText } : {}),
+      ...(historyAttachments ? { historyAttachments } : {}),
+      ...(historyTurnNumber !== undefined ? { historyTurnNumber } : {}),
       sourceBadge: 'History',
       sourceName,
       placementLabel: 'Slot 5 · History',
     });
   });
+
+  // Compute SillyTavern-aligned reverse depth for regular chat history items (excluding read_result).
+  const regularHistoryIndices: number[] = [];
+  pendingHistoryItems.forEach((item, idx) => {
+    if (item.segmentOrigin === 'history') {
+      regularHistoryIndices.push(idx);
+    }
+  });
+  const regularCount = regularHistoryIndices.length;
+  regularHistoryIndices.forEach((itemIdx, pos) => {
+    const depthOffset = hasCurrentUserTurn ? 1 : 0;
+    pendingHistoryItems[itemIdx].historyDepth = regularCount - 1 - pos + depthOffset;
+  });
+
+  for (const item of pendingHistoryItems) {
+    pushItem(items, item);
+  }
 
   // Slot 6a: Active Authoring Blueprint (thread-mounted)
   if (activeBlueprint && typeof activeBlueprint.content === 'string' && activeBlueprint.content.trim().length > 0) {
@@ -337,6 +410,7 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       role: 'system',
       content: `[当前挂载制卡经验配方 — ${activeBlueprint.name}]\n${activeBlueprint.content}`,
       source: 'blueprint',
+      segmentOrigin: 'protocol',
       sourceBadge: 'Blueprint',
       sourceName: activeBlueprint.name,
       placementLabel: 'Slot 6 · Blueprint',
@@ -349,6 +423,7 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       role: pack.role,
       content: pack.content,
       source: 'pack_after_history',
+      segmentOrigin: 'pack',
       sourceBadge: 'Pack',
       sourceName: pack.name,
       placementLabel: 'Slot 6 · After History',
@@ -356,12 +431,16 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
   }
 
   // Slot 7a: Current User Input (+ pending reference attachments)
-  const effectiveUserTurn = formatMessageWithAttachments(currentUserInput, currentAttachments);
-  if (effectiveUserTurn.trim().length > 0) {
+  if (hasCurrentUserTurn) {
+    const onlyAttachments =
+      currentUserInput.trim().length === 0 &&
+      Array.isArray(currentAttachments) &&
+      currentAttachments.length > 0;
     pushItem(items, {
       role: 'user',
       content: effectiveUserTurn,
       source: 'user_input',
+      segmentOrigin: onlyAttachments ? 'attachment' : 'user_input',
       sourceBadge: 'User',
       sourceName: '当前用户输入',
       placementLabel: 'Slot 7 · Current Turn',
@@ -376,6 +455,8 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       role: entry.role,
       content: entry.content,
       source: 'preset_post',
+      segmentOrigin: 'preset',
+      presetEntryId: entry.id,
       sourceBadge: 'Preset',
       sourceName: entry.name,
       placementLabel: entry.placementLabel,
@@ -388,6 +469,7 @@ export function assembleOrderedPrompts(input: AssemblePromptInput): AssembledPro
       role: pack.role,
       content: pack.content,
       source: 'pack_post_user',
+      segmentOrigin: 'pack',
       sourceBadge: 'Pack',
       sourceName: pack.name,
       placementLabel: 'Slot 7 · Post User',

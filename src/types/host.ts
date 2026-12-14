@@ -19,8 +19,22 @@ export interface PresetSnapshot {
   prompts: readonly PresetPrompt[];
 }
 
+export type TavernRegexSource =
+  | 'user_input'
+  | 'ai_output'
+  | 'slash_command'
+  | 'world_info'
+  | 'reasoning';
+
+export type TavernRegexDestination = 'display' | 'prompt';
+
+export interface TavernRegexFormatOptions {
+  depth?: number;
+  character_name?: string;
+}
+
 /**
- * Read-only TavernHelper preset inspection contract.
+ * Read-only TavernHelper preset & regex inspection contract.
  * Generation uses SillyTavern's ChatCompletionService; card/worldbook IO uses native endpoints.
  */
 export interface TavernHelperGlobal {
@@ -28,11 +42,18 @@ export interface TavernHelperGlobal {
   getLoadedPresetName?: () => string;
   getPreset?: (target: string) => { prompts?: PresetPrompt[]; [key: string]: unknown } | null | undefined;
   getGlobalWorldbookNames?: () => string[];
+  formatAsTavernRegexedString?: (
+    text: string,
+    source: TavernRegexSource,
+    destination: TavernRegexDestination,
+    options?: TavernRegexFormatOptions,
+  ) => string;
 }
 
 export interface ChatCompletionSettings {
   stream_openai?: boolean;
   chat_completion_source?: string;
+  openai_max_context?: number;
   openai_max_tokens?: number;
   max_tokens?: number;
   [key: string]: unknown;
@@ -229,7 +250,24 @@ export interface SillyTavernExtensionSettings {
     };
     [key: string]: unknown;
   };
+  /** Strictly read-only inspection of host global variables; NEVER mutate! */
+  variables?: {
+    global?: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  /** Strictly read-only inspection of host regex rules; NEVER mutate! */
+  regex?: unknown[];
   [key: string]: unknown;
+}
+
+export interface SubstituteParamsOptions {
+  name1Override?: string;
+  name2Override?: string;
+  original?: string;
+  groupOverride?: string;
+  replaceCharacterCard?: boolean;
+  dynamicMacros?: Record<string, unknown>;
+  postProcessFn?: (value: string) => string;
 }
 
 export interface SillyTavernContext {
@@ -257,6 +295,8 @@ export interface SillyTavernContext {
   name1?: string;
   name2?: string;
   maxContext?: number;
+  getTokenCountAsync?: (text: string, padding?: number) => Promise<number>;
+  substituteParams?: (content: string, options?: SubstituteParamsOptions) => string;
   streamingProcessor?: { isFinished?: boolean; isStopped?: boolean; [key: string]: unknown } | null;
   powerUserSettings?: { persona_description?: string; [key: string]: unknown };
   ChatCompletionService?: ChatCompletionServiceApi;

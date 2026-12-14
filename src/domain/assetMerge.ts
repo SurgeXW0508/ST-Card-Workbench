@@ -22,6 +22,7 @@ import {
   getThreadFileName,
   normalizeAuthoringMode,
   normalizeCardBinding,
+  normalizeCompatLevel,
   normalizeStagingDiff,
   normalizeThreadMessages,
 } from '@/services/storage';
@@ -94,6 +95,10 @@ function cloneThread(thread: ThreadDocument): ThreadDocument {
     cloned.activeBlueprintId = null;
   } else if (typeof thread.activeBlueprintId === 'string' && thread.activeBlueprintId.trim()) {
     cloned.activeBlueprintId = thread.activeBlueprintId.trim();
+  }
+  const compatLevel = normalizeCompatLevel(thread.compatLevel);
+  if (compatLevel !== undefined) {
+    cloned.compatLevel = compatLevel;
   }
   return cloned;
 }

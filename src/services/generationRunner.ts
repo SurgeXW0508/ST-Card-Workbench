@@ -1,8 +1,10 @@
 import type {
   AuthoringMode,
   BoundAssetState,
+  ChatCompletionPayload,
   RolePrompt,
   StagingDiffItem,
+  StopStringPolicy,
   ThreadDocument,
   ThreadsIndexDocument,
   WorkbenchMessage,
@@ -22,6 +24,7 @@ import {
   getThreadFileName,
   normalizeAuthoringMode,
   normalizeCardBinding,
+  normalizeCompatLevel,
   normalizeStagingDiff,
   normalizeThreadMessages,
   PersistenceQueue,
@@ -42,6 +45,24 @@ export interface BoundGenerationTarget {
   buildBoundIndexSnapshot: (thread: ThreadDocument) => ThreadsIndexDocument;
 }
 
+export interface HopPromptBuildResult {
+  orderedPrompts: readonly RolePrompt[];
+  overLimit?: boolean;
+  measuredTokens?: number;
+  inputBudget?: number | null;
+  /** Optional per-hop hooks override (e.g. fresh sentinel map for hop N) */
+  beforeBuildPayload?: (messages: RolePrompt[], signal: AbortSignal) => Promise<RolePrompt[]>;
+  beforeSendPayload?: (
+    payload: ChatCompletionPayload,
+    signal: AbortSignal,
+  ) => Promise<ChatCompletionPayload>;
+}
+
+export type HopPromptBuilderOutput =
+  | readonly RolePrompt[]
+  | HopPromptBuildResult
+  | Promise<readonly RolePrompt[] | HopPromptBuildResult>;
+
 export interface ProtocolContinuationConfig {
   /** Bound card asset snapshot locked for this generation chain (`null` on unbound threads for manual/archived_history reads) */
   boundAsset: BoundAssetState | null;
@@ -57,11 +78,11 @@ export interface ProtocolContinuationConfig {
   unlimitedRead?: boolean;
   /** Phase 5A: user custom overrides for built-in manuals */
   manualOverrides?: Readonly<Record<string, string>> | null;
-  /** Re-assembles ordered prompts for continuation hops 1..N */
+  /** Re-assembles ordered prompts for continuation hops 1..N (sync or async with context limit check) */
   buildHopPrompts: (
     historyBeforePlaceholder: readonly WorkbenchMessage[],
     activeReadChainRootId: string,
-  ) => readonly RolePrompt[];
+  ) => HopPromptBuilderOutput;
   /** Optional hook fired whenever validated <cw_patch> items enter the thread's Staging Diff queue */
   onDiffItemsStaged?: (threadId: string, items: StagingDiffItem[]) => void;
   /** Optional session-scoped set of manually unlocked protected large card script IDs */
@@ -76,6 +97,14 @@ export interface SendRunParams {
   protocol?: ProtocolContinuationConfig;
   /** Phase 5A: optional workbench-only `max_tokens` payload override */
   maxTokensOverride?: number | null;
+  /** Phase 6A: stop string policy */
+  stopStringPolicy?: StopStringPolicy;
+  /** Phase 6B: optional hook callbacks for hop 0 */
+  beforeBuildPayload?: (messages: RolePrompt[], signal: AbortSignal) => Promise<RolePrompt[]>;
+  beforeSendPayload?: (
+    payload: ChatCompletionPayload,
+    signal: AbortSignal,
+  ) => Promise<ChatCompletionPayload>;
 }
 
 export interface RegenerateRunParams {
@@ -87,6 +116,14 @@ export interface RegenerateRunParams {
   chainRange?: { startIndex: number; endIndex: number };
   /** Phase 5A: optional workbench-only `max_tokens` payload override */
   maxTokensOverride?: number | null;
+  /** Phase 6A: stop string policy */
+  stopStringPolicy?: StopStringPolicy;
+  /** Phase 6B: optional hook callbacks for hop 0 */
+  beforeBuildPayload?: (messages: RolePrompt[], signal: AbortSignal) => Promise<RolePrompt[]>;
+  beforeSendPayload?: (
+    payload: ChatCompletionPayload,
+    signal: AbortSignal,
+  ) => Promise<ChatCompletionPayload>;
 }
 
 export interface ContinueRunParams {
@@ -96,6 +133,14 @@ export interface ContinueRunParams {
   protocol?: ProtocolContinuationConfig;
   /** Phase 5A: optional workbench-only `max_tokens` payload override */
   maxTokensOverride?: number | null;
+  /** Phase 6A: stop string policy */
+  stopStringPolicy?: StopStringPolicy;
+  /** Phase 6B: optional hook callbacks for hop 0 */
+  beforeBuildPayload?: (messages: RolePrompt[], signal: AbortSignal) => Promise<RolePrompt[]>;
+  beforeSendPayload?: (
+    payload: ChatCompletionPayload,
+    signal: AbortSignal,
+  ) => Promise<ChatCompletionPayload>;
 }
 
 export function continuationScope(
@@ -157,7 +202,19 @@ export function cloneThreadForPersistence(thread: ThreadDocument): ThreadDocumen
     cloned.activeBlueprintId = thread.activeBlueprintId.trim();
   }
 
+  const compatLevel = normalizeCompatLevel(thread.compatLevel);
+  if (compatLevel !== undefined) {
+    cloned.compatLevel = compatLevel;
+  }
+
   return cloned;
+}
+
+function normalizeHopResult(raw: readonly RolePrompt[] | HopPromptBuildResult): HopPromptBuildResult {
+  if (Array.isArray(raw)) {
+    return { orderedPrompts: raw };
+  }
+  return raw as HopPromptBuildResult;
 }
 
 function appendNotice(existing: string | undefined, addition: string): string {
@@ -365,7 +422,17 @@ export class GenerationRunner {
       return Promise.reject(new Error('已有生成任务正在进行中'));
     }
 
-    const { target, userMessage, assistantMessage, orderedPrompts, protocol, maxTokensOverride } = params;
+    const {
+      target,
+      userMessage,
+      assistantMessage,
+      orderedPrompts,
+      protocol,
+      maxTokensOverride,
+      stopStringPolicy,
+      beforeBuildPayload,
+      beforeSendPayload,
+    } = params;
     const controller = new AbortController();
 
     target.thread.messages.push(userMessage, assistantMessage);
@@ -377,6 +444,8 @@ export class GenerationRunner {
 
       let currentAssistant = assistantMessage;
       let currentPrompts: readonly RolePrompt[] = orderedPrompts;
+      let currentBeforeBuild = beforeBuildPayload;
+      let currentBeforeSend = beforeSendPayload;
       let hopCount = 0;
 
       try {
@@ -385,6 +454,9 @@ export class GenerationRunner {
             orderedPrompts: currentPrompts,
             signal: controller.signal,
             maxTokensOverride,
+            stopStringPolicy,
+            beforeBuildPayload: currentBeforeBuild,
+            beforeSendPayload: currentBeforeSend,
             onProgress: ({ content, reasoning }) => {
               // Hot path: memory-only text updates; never run protocol parsing or fingerprinting here.
               if (content) {
@@ -426,6 +498,31 @@ export class GenerationRunner {
             break;
           }
 
+          // Phase 6A (§3.3): Check hop context limit BEFORE appending the next assistant placeholder
+          const candidateHistory = [...target.thread.messages, nextReadMessage];
+          const hopBuilt = normalizeHopResult(
+            await protocol.buildHopPrompts(
+              candidateHistory,
+              protocol.turnRootUserMessageId,
+            ),
+          );
+
+          if (controller.signal.aborted) {
+            break;
+          }
+
+          if (hopBuilt.overLimit) {
+            const limitDesc =
+              typeof hopBuilt.measuredTokens === 'number' && typeof hopBuilt.inputBudget === 'number'
+                ? `（约 ${hopBuilt.measuredTokens} / ${hopBuilt.inputBudget} tokens）`
+                : '';
+            currentAssistant.protocolNotice = appendNotice(
+              currentAssistant.protocolNotice,
+              `自动续读已停止：续读后的上下文超出上限${limitDesc}。可折叠更早的查阅结果或调整预算后继续追问。`,
+            );
+            break;
+          }
+
           hopCount++;
           const nextAssistant: WorkbenchMessage = {
             id: generateSafeId('msg'),
@@ -447,11 +544,9 @@ export class GenerationRunner {
             break;
           }
 
-          const historyBeforeNext = target.thread.messages.slice(0, -1);
-          currentPrompts = protocol.buildHopPrompts(
-            historyBeforeNext,
-            protocol.turnRootUserMessageId,
-          );
+          currentPrompts = hopBuilt.orderedPrompts;
+          currentBeforeBuild = hopBuilt.beforeBuildPayload;
+          currentBeforeSend = hopBuilt.beforeSendPayload;
           currentAssistant = nextAssistant;
         }
       } catch (err) {
@@ -513,7 +608,16 @@ export class GenerationRunner {
       return Promise.reject(new Error('已有生成任务正在进行中'));
     }
 
-    const { target, assistantMessage, orderedPrompts, protocol, maxTokensOverride } = params;
+    const {
+      target,
+      assistantMessage,
+      orderedPrompts,
+      protocol,
+      maxTokensOverride,
+      stopStringPolicy,
+      beforeBuildPayload,
+      beforeSendPayload,
+    } = params;
     const controller = new AbortController();
 
     // Determine chain range `[startIndex, endIndex)` in `target.thread.messages`
@@ -664,6 +768,8 @@ export class GenerationRunner {
         ? previousReasoning + (suffix ? '\n\n[续写思考]\n' + suffix : '')
         : suffix;
       let currentPrompts: readonly RolePrompt[] = orderedPrompts;
+      let currentBeforeBuild = beforeBuildPayload;
+      let currentBeforeSend = beforeSendPayload;
       let hopCount = 0;
 
       try {
@@ -672,6 +778,9 @@ export class GenerationRunner {
             orderedPrompts: currentPrompts,
             signal: controller.signal,
             maxTokensOverride,
+            stopStringPolicy,
+            beforeBuildPayload: currentBeforeBuild,
+            beforeSendPayload: currentBeforeSend,
             onProgress: ({ content, reasoning }) => {
               if (content) {
                 currentAssistant.content = (currentAssistant === firstAssistant ? prefix : '') + content;
@@ -728,6 +837,38 @@ export class GenerationRunner {
             return;
           }
 
+          // Phase 6A (§3.3): Check hop context limit BEFORE inserting the next assistant placeholder
+          const insertAt = startIndex + insertedCount;
+          const candidateHistory = [
+            ...target.thread.messages.slice(0, insertAt),
+            nextReadMessage,
+          ];
+          const hopBuilt = normalizeHopResult(
+            await protocol.buildHopPrompts(
+              candidateHistory,
+              protocol.turnRootUserMessageId,
+            ),
+          );
+
+          if (controller.signal.aborted) {
+            restoreOriginalChain(action + '已停止，已保留原有回复。');
+            return;
+          }
+
+          if (hopBuilt.overLimit) {
+            const limitDesc =
+              typeof hopBuilt.measuredTokens === 'number' && typeof hopBuilt.inputBudget === 'number'
+                ? `（约 ${hopBuilt.measuredTokens} / ${hopBuilt.inputBudget} tokens）`
+                : '';
+            currentAssistant.protocolNotice = appendNotice(
+              currentAssistant.protocolNotice,
+              `自动续读已停止：续读后的上下文超出上限${limitDesc}。可折叠更早的查阅结果或调整预算后继续追问。`,
+            );
+            target.thread.updatedAt = Date.now();
+            replaced = true;
+            return;
+          }
+
           hopCount++;
           const nextAssistant: WorkbenchMessage = {
             id: generateSafeId('msg'),
@@ -740,15 +881,12 @@ export class GenerationRunner {
             status: 'streaming',
           };
 
-          const insertAt = startIndex + insertedCount;
           target.thread.messages.splice(insertAt, 0, nextReadMessage, nextAssistant);
           insertedCount += 2;
 
-          const historyBeforeNext = target.thread.messages.slice(0, insertAt + 1);
-          currentPrompts = protocol.buildHopPrompts(
-            historyBeforeNext,
-            protocol.turnRootUserMessageId,
-          );
+          currentPrompts = hopBuilt.orderedPrompts;
+          currentBeforeBuild = hopBuilt.beforeBuildPayload;
+          currentBeforeSend = hopBuilt.beforeSendPayload;
           currentAssistant = nextAssistant;
         }
       } catch (err) {

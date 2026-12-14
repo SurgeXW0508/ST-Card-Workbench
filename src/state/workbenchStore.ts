@@ -1,6 +1,5 @@
 import { computed, reactive, ref } from 'vue';
 import type {
-  AssembledPromptResult,
   AssetSubTab,
   AssetWriteOutcome,
   AuthoringBlueprint,
@@ -9,19 +8,26 @@ import type {
   CardSnapshotDocument,
   CardSnapshotIndex,
   CharacterListItem,
+  CompatLevel,
   ContextBudgetSettings,
+  ContextOverflowAction,
+  ContextOverflowState,
   DockedWidthPreset,
+  LastSentPromptSnapshot,
   MvuCdnPreference,
   NormalizedCardScript,
   PresetLensProfile,
   PresetSnapshot,
   PresetSourceMode,
   PromptPack,
+  PromptPipelineResult,
+  PromptPipelineScenario,
   QuickPromptCapsule,
   RawWorldbookData,
   RawWorldbookEntry,
   ReferenceDocAttachment,
   RegexScriptData,
+  RolePrompt,
   ScratchpadItem,
   ScratchpadStatus,
   StagingDiffItem,
@@ -96,10 +102,28 @@ import {
   getEnabledNonPlaceholderPromptIds,
 } from '@/domain/presetLens';
 import {
-  assembleOrderedPrompts,
   DEFAULT_RETAIN_RECENT_READ_TURNS,
+  estimateTokens,
+  formatMessageWithAttachments,
   isReadResultFoldedInContext,
 } from '@/domain/promptAssembler';
+import {
+  computeContextBudgetMetrics,
+  DEFAULT_COMPAT_LEVEL,
+  inspectOverflowRemediationInfo,
+  runPromptPipelineAsync,
+  runPromptPipelineSync,
+  type PromptPipelineAdapters,
+  type PromptPipelineInput,
+} from '@/domain/promptPipeline';
+import {
+  createHostMacroBridge,
+  type HostMacroBridgeAdapter,
+} from '@/services/hostMacroBridge';
+import {
+  createHostRegexBridge,
+  type HostRegexBridgeAdapter,
+} from '@/services/hostRegexBridge';
 import {
   AssetTransferService,
   defaultAssetTransferService,
@@ -265,6 +289,8 @@ export interface WorkbenchStoreDeps {
   storageFactory?: (mode: StorageMode) => WorkbenchStorageProvider;
   storagePreferenceDeps?: StoragePreferenceDeps;
   hostAuditionBridge?: HostAuditionBridge;
+  macroBridge?: HostMacroBridgeAdapter;
+  regexBridge?: HostRegexBridgeAdapter;
 }
 
 const DOCKED_WIDTH_STORAGE_KEY = 'st_cw_docked_width_v1';
@@ -364,6 +390,7 @@ const DEFAULT_CONTEXT_BUDGET: ContextBudgetSettings = {
   diagnosticsMaxChars: DEFAULT_DIAGNOSTICS_MAX_CHARS,
   retainRecentReadTurns: DEFAULT_RETAIN_RECENT_READ_TURNS,
   maxOutputTokensOverride: null,
+  stopStringPolicy: 'strip',
 };
 
 function normalizeContextBudget(raw?: Partial<ContextBudgetSettings> | null): ContextBudgetSettings {
@@ -398,6 +425,7 @@ function normalizeContextBudget(raw?: Partial<ContextBudgetSettings> | null): Co
       typeof raw.maxOutputTokensOverride === 'number' && Number.isFinite(raw.maxOutputTokensOverride) && raw.maxOutputTokensOverride > 0
         ? Math.floor(raw.maxOutputTokensOverride)
         : null,
+    stopStringPolicy: raw.stopStringPolicy === 'follow_host' ? 'follow_host' : 'strip',
   };
 }
 
@@ -447,7 +475,24 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     deps.hostAuditionBridge ?? new HostAuditionBridge({ hostAssetBridge });
   const storageFactory = deps.storageFactory ?? createStorageProvider;
   const storagePrefDeps = deps.storagePreferenceDeps;
+  const macroBridge = deps.macroBridge ?? createHostMacroBridge();
+  const regexBridge = deps.regexBridge ?? createHostRegexBridge();
   const generationRunner = new GenerationRunner(channel);
+
+  // Phase 6A: Unified pipeline telemetry & context overflow intercept state
+  const lastSentPromptSnapshot = ref<LastSentPromptSnapshot | null>(null);
+  const pendingContextOverflow = ref<ContextOverflowState | null>(null);
+  let preFlightGenerationSeq = 0;
+  interface PendingOverflowContext {
+    actionKind: 'send' | 'regenerate' | 'continue';
+    basePipelineInput: PromptPipelineInput;
+    pipelineResult: PromptPipelineResult;
+    forceFoldReadResults: boolean;
+    forceFoldAttachments: boolean;
+    recentTurnsLimit: number | null;
+    executeWithResult: (finalPipelineResult: PromptPipelineResult) => Promise<void>;
+  }
+  let pendingOverflowCtx: PendingOverflowContext | null = null;
 
   const hostSettings = getHostWorkbenchSettings();
   const initialStorageMode = readLocalStorageMode(storagePrefDeps);
@@ -661,6 +706,102 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     () => activeThread.value.authoringMode ?? 'brainstorm',
   );
 
+  const activeCompatLevel = computed<CompatLevel>(
+    () => activeThread.value.compatLevel ?? DEFAULT_COMPAT_LEVEL,
+  );
+
+  function setActiveThreadCompatLevel(level: CompatLevel): void {
+    if (!canMutate() || blockIfGenerating('切换兼容级别')) return;
+    if (level !== 'isolated' && level !== 'standard' && level !== 'full') return;
+    if (activeThread.value.compatLevel === level) return;
+    activeThread.value.compatLevel = level;
+    activeThread.value.updatedAt = Date.now();
+    void enqueueActiveThreadSave();
+  }
+
+  function getPipelineAdapters(includeExactTokenizer: boolean): PromptPipelineAdapters {
+    const canExactCount =
+      includeExactTokenizer &&
+      typeof channel.countTokensAsync === 'function' &&
+      (typeof channel.hasExactTokenizer !== 'function' || channel.hasExactTokenizer());
+    return {
+      macroBridge,
+      regexBridge,
+      ...(canExactCount
+        ? { countTokensAsync: (text: string) => channel.countTokensAsync(text) }
+        : {}),
+    };
+  }
+
+  function hasHostExactTokenizer(): boolean {
+    return (
+      typeof channel.countTokensAsync === 'function' &&
+      typeof channel.hasExactTokenizer === 'function' &&
+      channel.hasExactTokenizer()
+    );
+  }
+
+  function getBoundCardDisplayName(): string | undefined {
+    const assetName = boundAsset.value?.card?.name || boundAsset.value?.card?.data?.name;
+    if (typeof assetName === 'string' && assetName.trim()) return assetName.trim();
+    const bindingName = activeThread.value.boundCard?.displayName;
+    if (typeof bindingName === 'string' && bindingName.trim()) return bindingName.trim();
+    return undefined;
+  }
+
+  function buildUnifiedPipelineInput(
+    scenario: PromptPipelineScenario,
+    overrides: Partial<PromptPipelineInput> = {},
+  ): PromptPipelineInput {
+    const tokenInfo = effectiveMaxTokensInfo.value;
+    return {
+      scenario,
+      compatLevel: activeCompatLevel.value,
+      boundCardName: getBoundCardDisplayName(),
+      hostMaxContext: tokenInfo.hostMaxContext,
+      effectiveMaxOutputTokens: tokenInfo.effectiveMaxTokens,
+      presetSnapshot: presetSnapshot.value,
+      lensProfile: activeLensProfile.value,
+      promptPacks: config.promptPacks,
+      threadHistory: activeThread.value.messages,
+      currentUserInput: '',
+      currentAttachments: undefined,
+      protocolGuide: activeProtocolGuide.value || undefined,
+      confirmedScratchpad: confirmedScratchpadText.value || undefined,
+      residentCardCatalog: residentCatalogResult.value?.text,
+      activeBlueprint: activeBlueprint.value,
+      retainRecentReadTurns: effectiveRetainReadTurns.value,
+      ...overrides,
+    };
+  }
+
+  function recordLastSentSnapshot(
+    pipelineResult: PromptPipelineResult,
+    extras?: Partial<LastSentPromptSnapshot>,
+  ): void {
+    lastSentPromptSnapshot.value = {
+      timestamp: Date.now(),
+      scenario: pipelineResult.scenario,
+      compatLevel: pipelineResult.compatLevel,
+      rawItems: pipelineResult.rawItems.map((i) => ({ ...i })),
+      processedItems: pipelineResult.items.map((i) => ({ ...i, stageWarnings: [...i.stageWarnings] })),
+      finalPrompts: pipelineResult.orderedPrompts.map((m) => ({ ...m })),
+      hookApplied: false,
+      hookTimedOut: false,
+      hookFallbackUsed: false,
+      hookDiffs: [],
+      settingsMutatedKeys: [],
+      warnings: pipelineResult.warnings.map((w) => ({ ...w })),
+      metrics: { ...pipelineResult.metrics },
+      ...extras,
+    };
+  }
+
+  function clearPendingContextOverflow(): void {
+    pendingContextOverflow.value = null;
+    pendingOverflowCtx = null;
+  }
+
   const stagingDiffItems = computed<StagingDiffItem[]>(
     () => activeThread.value.stagingDiff ?? [],
   );
@@ -675,7 +816,16 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   const effectiveMaxTokensInfo = computed<EffectiveMaxTokensInfo>(() => {
     void hostPresetRevision.value;
-    return channel.getEffectiveMaxTokensInfo(contextBudget.value.maxOutputTokensOverride);
+    if (typeof channel.getEffectiveMaxTokensInfo === 'function') {
+      return channel.getEffectiveMaxTokensInfo(contextBudget.value.maxOutputTokensOverride);
+    }
+    const override = contextBudget.value.maxOutputTokensOverride;
+    return {
+      hostMaxTokens: null,
+      effectiveMaxTokens: override,
+      isOverridden: override !== null,
+      hostMaxContext: null,
+    };
   });
 
   const effectiveRetainReadTurns = computed<number | null>(() =>
@@ -758,21 +908,92 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     return null;
   });
 
-  const assembledPreview = computed<AssembledPromptResult>(() =>
-    assembleOrderedPrompts({
-      presetSnapshot: presetSnapshot.value,
-      lensProfile: activeLensProfile.value,
-      promptPacks: config.promptPacks,
-      threadHistory: activeThread.value.messages,
-      currentUserInput: draftInput.value,
-      currentAttachments: pendingAttachments.value,
-      protocolGuide: activeProtocolGuide.value || undefined,
-      confirmedScratchpad: confirmedScratchpadText.value || undefined,
-      residentCardCatalog: residentCatalogResult.value?.text,
-      activeBlueprint: activeBlueprint.value,
-      retainRecentReadTurns: effectiveRetainReadTurns.value,
-    }),
+  const TYPING_PLACEHOLDER_SENTINEL = '__ST_CW_TYPING_TURN_PLACEHOLDER__';
+
+  const hasDraftOrAttachments = computed<boolean>(
+    () => draftInput.value.trim().length > 0 || pendingAttachments.value.length > 0,
   );
+
+  // Layer 1 preview pipeline: caches S1 + S2 (macros) + S3 (regex) independent of per-keystroke composer edits.
+  const basePreviewPipeline = computed<PromptPipelineResult>(() => {
+    void hostPresetRevision.value;
+    return runPromptPipelineSync(
+      buildUnifiedPipelineInput('preview', {
+        currentUserInput: hasDraftOrAttachments.value ? TYPING_PLACEHOLDER_SENTINEL : '',
+        currentAttachments: undefined,
+      }),
+      getPipelineAdapters(false),
+    );
+  });
+
+  // Layer 2 preview pipeline: substitutes only the live composer segment on keystrokes without re-running S2/S3.
+  const assembledPreview = computed<PromptPipelineResult>(() => {
+    const base = basePreviewPipeline.value;
+    if (!hasDraftOrAttachments.value) {
+      return base;
+    }
+
+    const liveTurnText = formatMessageWithAttachments(draftInput.value, pendingAttachments.value);
+    const onlyAttachments =
+      draftInput.value.trim().length === 0 && pendingAttachments.value.length > 0;
+    const liveOrigin = onlyAttachments ? ('attachment' as const) : ('user_input' as const);
+    const liveTokens = estimateTokens(liveTurnText);
+
+    const updatedRawItems = base.rawItems.map((item) =>
+      item.source === 'user_input'
+        ? {
+            ...item,
+            segmentOrigin: liveOrigin,
+            content: liveTurnText,
+            charCount: liveTurnText.length,
+            estimatedTokens: liveTokens,
+          }
+        : item,
+    );
+
+    const updatedItems = base.items.map((seg) =>
+      seg.source === 'user_input'
+        ? {
+            ...seg,
+            segmentOrigin: liveOrigin,
+            rawContent: liveTurnText,
+            content: liveTurnText,
+            charCount: liveTurnText.length,
+            estimatedTokens: liveTokens,
+          }
+        : seg,
+    );
+
+    const orderedPrompts: RolePrompt[] = [];
+    for (const seg of updatedItems) {
+      if (seg.content.trim().length === 0) continue;
+      orderedPrompts.push({ role: seg.role, content: seg.content });
+    }
+
+    const totalChars = orderedPrompts.reduce((sum, m) => sum + m.content.length, 0);
+    const estimatedTokensTotal = orderedPrompts.reduce(
+      (sum, m) => sum + estimateTokens(m.content),
+      0,
+    );
+    const metrics = computeContextBudgetMetrics({
+      totalChars,
+      estimatedTokens: estimatedTokensTotal,
+      measuredTokens: estimatedTokensTotal,
+      tokenCountSource: 'estimated',
+      hostMaxContext: base.metrics.hostMaxContext,
+      effectiveMaxOutputTokens: base.metrics.effectiveMaxOutputTokens,
+    });
+
+    return {
+      ...base,
+      rawItems: updatedRawItems,
+      items: updatedItems,
+      orderedPrompts,
+      totalChars,
+      estimatedTokens: estimatedTokensTotal,
+      metrics,
+    };
+  });
 
   function resetAssetEditorDraft(): void {
     const empty = createEmptyAssetEditorDraft();
@@ -3745,6 +3966,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       ...p,
       quickPrompts: p.quickPrompts.map((q) => ({ ...q })),
     }));
+    const lockedCompatLevel = activeCompatLevel.value;
+    const lockedCardName = getBoundCardDisplayName();
+    const lockedTokenInfo = effectiveMaxTokensInfo.value;
 
     return {
       boundAsset: lockedAsset,
@@ -3755,19 +3979,37 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       manualOverrides: lockedManualOverrides,
       getUnlockedScriptIds: () =>
         lockedAsset ? getUnlockedScriptIdSetForAvatar(lockedAsset.avatar) : new Set<string>(),
-      buildHopPrompts: (historyBeforePlaceholder, activeReadChainRootId) =>
-        assembleOrderedPrompts({
-          presetSnapshot: lockedPresetSnap,
-          lensProfile: lockedLens,
-          promptPacks: lockedPacks,
-          threadHistory: historyBeforePlaceholder,
-          protocolGuide: lockedGuide,
-          confirmedScratchpad: lockedConfirmed,
-          residentCardCatalog: lockedCatalog,
-          activeBlueprint: lockedBlueprint,
-          activeReadChainRootId,
-          retainRecentReadTurns: lockedRetainTurns,
-        }).orderedPrompts,
+      buildHopPrompts: async (historyBeforePlaceholder, activeReadChainRootId) => {
+        const hopResult = await runPromptPipelineAsync(
+          {
+            scenario: 'hop',
+            compatLevel: lockedCompatLevel,
+            boundCardName: lockedCardName,
+            hostMaxContext: lockedTokenInfo.hostMaxContext,
+            effectiveMaxOutputTokens: lockedTokenInfo.effectiveMaxTokens,
+            presetSnapshot: lockedPresetSnap,
+            lensProfile: lockedLens,
+            promptPacks: lockedPacks,
+            threadHistory: historyBeforePlaceholder,
+            protocolGuide: lockedGuide,
+            confirmedScratchpad: lockedConfirmed,
+            residentCardCatalog: lockedCatalog,
+            activeBlueprint: lockedBlueprint,
+            activeReadChainRootId,
+            retainRecentReadTurns: lockedRetainTurns,
+          },
+          getPipelineAdapters(true),
+        );
+        if (!hopResult.metrics.isOverLimit) {
+          recordLastSentSnapshot(hopResult);
+        }
+        return {
+          orderedPrompts: hopResult.orderedPrompts,
+          overLimit: hopResult.metrics.isOverLimit,
+          measuredTokens: hopResult.metrics.measuredTokens,
+          inputBudget: hopResult.metrics.inputBudget,
+        };
+      },
     };
   }
 
@@ -3784,6 +4026,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     fresh.title = title.trim() || '新写卡对话';
     // P1-2: Synchronously clear old bound-card projection in the exact tick activeThread switches
     clearBoundAssetProjection();
+    clearPendingContextOverflow();
+    lastSentPromptSnapshot.value = null;
     activeThread.value = fresh;
     draftInput.value = '';
     clearPendingAttachments();
@@ -3812,6 +4056,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       threadReadError.value = null;
       // P1-2: Synchronously clear old bound-card projection in the exact tick activeThread switches
       clearBoundAssetProjection();
+      clearPendingContextOverflow();
+      lastSentPromptSnapshot.value = null;
       activeThread.value = loaded.thread;
       clearPendingAttachments();
       threadsIndex.activeThreadId = loaded.thread.id;
@@ -3872,6 +4118,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       threadReadError.value = null;
       clearPendingAttachments();
       clearBoundAssetProjection();
+      clearPendingContextOverflow();
+      lastSentPromptSnapshot.value = null;
       if (threadsIndex.threads.length > 0) {
         const nextId = threadsIndex.threads[0].id;
         threadsIndex.activeThreadId = nextId;
@@ -3946,70 +4194,210 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     }
 
     const historyBeforeTurn = activeThread.value.messages.map((m) => ({ ...m }));
-    const assembled = assembleOrderedPrompts({
-      presetSnapshot: presetSnapshot.value,
-      lensProfile: activeLensProfile.value,
-      promptPacks: config.promptPacks,
+    const pipelineInput = buildUnifiedPipelineInput('send', {
       threadHistory: historyBeforeTurn,
       currentUserInput: text,
       currentAttachments: attachmentsToSend,
-      protocolGuide: activeProtocolGuide.value || undefined,
-      confirmedScratchpad: confirmedScratchpadText.value || undefined,
-      residentCardCatalog: residentCatalogResult.value?.text,
-      activeBlueprint: activeBlueprint.value,
-      retainRecentReadTurns: effectiveRetainReadTurns.value,
     });
+    const preFlightSeq = ++preFlightGenerationSeq;
+    const pipelineResult = hasHostExactTokenizer()
+      ? await runPromptPipelineAsync(pipelineInput, getPipelineAdapters(true))
+      : runPromptPipelineSync(pipelineInput, getPipelineAdapters(false));
 
-    if (assembled.orderedPrompts.length === 0) {
+    if (disposed || preFlightSeq !== preFlightGenerationSeq) return;
+
+    if (pipelineResult.orderedPrompts.length === 0) {
       threadActionError.value = '组装后的提示词为空，请先输入内容或启用提示词积木。';
       return;
     }
 
-    if (
-      activeThread.value.messages.length === 0 &&
-      (activeThread.value.title === '新写卡对话' || !activeThread.value.title.trim())
-    ) {
-      activeThread.value.title = deriveThreadTitle(
-        rawTrimmed || attachmentsToSend[0]?.fileName || text,
-      );
-    }
+    const executeSend = async (finalResult: PromptPipelineResult): Promise<void> => {
+      if (disposed) return;
+      if (finalResult.orderedPrompts.length === 0) {
+        threadActionError.value = '组装后的提示词为空，请先输入内容或启用提示词积木。';
+        return;
+      }
 
-    const userMessage: WorkbenchMessage = {
-      id: createId('msg'),
-      role: 'user',
-      kind: 'chat',
-      content: text,
-      createdAt: Date.now(),
-      status: 'done',
-      ...(attachmentsToSend.length > 0 ? { attachments: attachmentsToSend } : {}),
+      if (
+        activeThread.value.messages.length === 0 &&
+        (activeThread.value.title === '新写卡对话' || !activeThread.value.title.trim())
+      ) {
+        activeThread.value.title = deriveThreadTitle(
+          rawTrimmed || attachmentsToSend[0]?.fileName || text,
+        );
+      }
+
+      const userMessage: WorkbenchMessage = {
+        id: createId('msg'),
+        role: 'user',
+        kind: 'chat',
+        content: text,
+        createdAt: Date.now(),
+        status: 'done',
+        ...(attachmentsToSend.length > 0 ? { attachments: attachmentsToSend } : {}),
+      };
+
+      const assistantMessage = reactive<WorkbenchMessage>({
+        id: createId('msg'),
+        role: 'assistant',
+        kind: 'chat',
+        content: '',
+        reasoning: '',
+        createdAt: Date.now(),
+        status: 'streaming',
+      });
+
+      if (rawText === undefined) {
+        draftInput.value = '';
+        clearPendingAttachments();
+      }
+
+      const target = createBoundTargetForActiveThread();
+      const protocol = buildProtocolContinuationConfig(userMessage.id);
+      recordLastSentSnapshot(finalResult);
+
+      await generationRunner.startSend({
+        target,
+        userMessage,
+        assistantMessage,
+        orderedPrompts: finalResult.orderedPrompts,
+        protocol,
+        maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
+        stopStringPolicy: contextBudget.value.stopStringPolicy ?? 'strip',
+      });
     };
 
-    const assistantMessage = reactive<WorkbenchMessage>({
-      id: createId('msg'),
-      role: 'assistant',
-      kind: 'chat',
-      content: '',
-      reasoning: '',
-      createdAt: Date.now(),
-      status: 'streaming',
-    });
-
-    if (rawText === undefined) {
-      draftInput.value = '';
-      clearPendingAttachments();
+    if (pipelineResult.metrics.isOverLimit) {
+      openContextOverflowIntercept('send', pipelineInput, pipelineResult, executeSend);
+      return;
     }
 
-    const target = createBoundTargetForActiveThread();
-    const protocol = buildProtocolContinuationConfig(userMessage.id);
+    await executeSend(pipelineResult);
+  }
 
-    await generationRunner.startSend({
-      target,
-      userMessage,
-      assistantMessage,
-      orderedPrompts: assembled.orderedPrompts,
-      protocol,
-      maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
+  function openContextOverflowIntercept(
+    actionKind: 'send' | 'regenerate' | 'continue',
+    basePipelineInput: PromptPipelineInput,
+    pipelineResult: PromptPipelineResult,
+    executeWithResult: (finalResult: PromptPipelineResult) => Promise<void>,
+  ): void {
+    const info = inspectOverflowRemediationInfo({
+      threadHistory: basePipelineInput.threadHistory,
+      currentAttachments: basePipelineInput.currentAttachments,
+      retainRecentReadTurns: basePipelineInput.retainRecentReadTurns,
+      activeReadChainRootId: basePipelineInput.activeReadChainRootId,
+      inputBudget: pipelineResult.metrics.inputBudget,
+      measuredTokens: pipelineResult.metrics.measuredTokens,
     });
+    pendingOverflowCtx = {
+      actionKind,
+      basePipelineInput,
+      pipelineResult,
+      forceFoldReadResults: false,
+      forceFoldAttachments: false,
+      recentTurnsLimit: null,
+      executeWithResult,
+    };
+    pendingContextOverflow.value = {
+      actionKind,
+      metrics: { ...pipelineResult.metrics },
+      ...info,
+    };
+  }
+
+  async function resolveContextOverflow(action: ContextOverflowAction): Promise<void> {
+    if (generationRunner.isRunning()) return;
+    const ctx = pendingOverflowCtx;
+    if (!ctx) return;
+
+    if (action.kind === 'cancel') {
+      clearPendingContextOverflow();
+      return;
+    }
+
+    if (action.kind === 'send_anyway') {
+      const exactResult = ctx.pipelineResult;
+      const runFn = ctx.executeWithResult;
+      clearPendingContextOverflow();
+      await runFn(exactResult);
+      return;
+    }
+
+    if (action.kind === 'fold_reads_and_attachments') {
+      ctx.forceFoldReadResults = true;
+      ctx.forceFoldAttachments = true;
+      const rechecked = await runPromptPipelineAsync(
+        {
+          ...ctx.basePipelineInput,
+          forceFoldReadResults: true,
+          forceFoldAttachments: true,
+          recentTurnsLimit: ctx.recentTurnsLimit,
+        },
+        getPipelineAdapters(true),
+      );
+      if (disposed || pendingOverflowCtx !== ctx) return;
+      ctx.pipelineResult = rechecked;
+      if (!rechecked.metrics.isOverLimit) {
+        const runFn = ctx.executeWithResult;
+        clearPendingContextOverflow();
+        await runFn(rechecked);
+        return;
+      }
+      const info = inspectOverflowRemediationInfo({
+        threadHistory: ctx.basePipelineInput.threadHistory,
+        currentAttachments: ctx.basePipelineInput.currentAttachments,
+        retainRecentReadTurns: ctx.basePipelineInput.retainRecentReadTurns,
+        activeReadChainRootId: ctx.basePipelineInput.activeReadChainRootId,
+        inputBudget: rechecked.metrics.inputBudget,
+        measuredTokens: rechecked.metrics.measuredTokens,
+      });
+      pendingContextOverflow.value = {
+        actionKind: ctx.actionKind,
+        metrics: { ...rechecked.metrics },
+        ...info,
+        foldableReadCount: 0,
+        foldableAttachmentCount: 0,
+        note: '折叠查阅结果与附件后仍超出上下文上限，可改为「本次只发最近 N 轮」或选择「仍然发送」。',
+      };
+      return;
+    }
+
+    if (action.kind === 'recent_turns') {
+      const turns = Math.max(0, Math.floor(action.turns));
+      ctx.recentTurnsLimit = turns;
+      const rechecked = await runPromptPipelineAsync(
+        {
+          ...ctx.basePipelineInput,
+          forceFoldReadResults: ctx.forceFoldReadResults,
+          forceFoldAttachments: ctx.forceFoldAttachments,
+          recentTurnsLimit: turns,
+        },
+        getPipelineAdapters(true),
+      );
+      if (disposed || pendingOverflowCtx !== ctx) return;
+      ctx.pipelineResult = rechecked;
+      if (!rechecked.metrics.isOverLimit) {
+        const runFn = ctx.executeWithResult;
+        clearPendingContextOverflow();
+        await runFn(rechecked);
+        return;
+      }
+      const info = inspectOverflowRemediationInfo({
+        threadHistory: ctx.basePipelineInput.threadHistory,
+        currentAttachments: ctx.basePipelineInput.currentAttachments,
+        retainRecentReadTurns: ctx.basePipelineInput.retainRecentReadTurns,
+        activeReadChainRootId: ctx.basePipelineInput.activeReadChainRootId,
+        inputBudget: rechecked.metrics.inputBudget,
+        measuredTokens: rechecked.metrics.measuredTokens,
+      });
+      pendingContextOverflow.value = {
+        actionKind: ctx.actionKind,
+        metrics: { ...rechecked.metrics },
+        ...info,
+        suggestedRecentTurns: Math.max(0, turns - 1),
+        note: `仅发送最近 ${turns} 轮后仍超出上限（${rechecked.metrics.measuredTokens} / ${rechecked.metrics.inputBudget} tokens），可继续减少轮数或选择「仍然发送」。`,
+      };
+    }
   }
 
   async function regenerateAssistantMessage(messageId: string): Promise<void> {
@@ -4062,36 +4450,46 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       historyBeforeTurn = messages.slice(0, chainStart).map((m) => ({ ...m }));
     }
 
-    const assembled = assembleOrderedPrompts({
-      presetSnapshot: presetSnapshot.value,
-      lensProfile: activeLensProfile.value,
-      promptPacks: config.promptPacks,
+    const pipelineInput = buildUnifiedPipelineInput('regenerate', {
       threadHistory: historyBeforeTurn,
       currentUserInput,
       currentAttachments,
-      protocolGuide: activeProtocolGuide.value || undefined,
-      confirmedScratchpad: confirmedScratchpadText.value || undefined,
-      residentCardCatalog: residentCatalogResult.value?.text,
-      activeBlueprint: activeBlueprint.value,
-      retainRecentReadTurns: effectiveRetainReadTurns.value,
     });
+    const preFlightSeq = ++preFlightGenerationSeq;
+    const pipelineResult = hasHostExactTokenizer()
+      ? await runPromptPipelineAsync(pipelineInput, getPipelineAdapters(true))
+      : runPromptPipelineSync(pipelineInput, getPipelineAdapters(false));
 
-    if (assembled.orderedPrompts.length === 0) {
+    if (disposed || preFlightSeq !== preFlightGenerationSeq) return;
+
+    if (pipelineResult.orderedPrompts.length === 0) {
       threadActionError.value = '组装后的提示词为空，无法重新生成。';
       return;
     }
 
-    const target = createBoundTargetForActiveThread();
-    const protocol = buildProtocolContinuationConfig(rootUserMessageId);
+    const executeRegenerate = async (finalResult: PromptPipelineResult): Promise<void> => {
+      if (disposed) return;
+      const target = createBoundTargetForActiveThread();
+      const protocol = buildProtocolContinuationConfig(rootUserMessageId);
+      recordLastSentSnapshot(finalResult);
 
-    await generationRunner.startRegenerate({
-      target,
-      assistantMessage: targetMsg,
-      orderedPrompts: assembled.orderedPrompts,
-      protocol,
-      chainRange: { startIndex: chainStart, endIndex: chainEnd },
-      maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
-    });
+      await generationRunner.startRegenerate({
+        target,
+        assistantMessage: targetMsg,
+        orderedPrompts: finalResult.orderedPrompts,
+        protocol,
+        chainRange: { startIndex: chainStart, endIndex: chainEnd },
+        maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
+        stopStringPolicy: contextBudget.value.stopStringPolicy ?? 'strip',
+      });
+    };
+
+    if (pipelineResult.metrics.isOverLimit) {
+      openContextOverflowIntercept('regenerate', pipelineInput, pipelineResult, executeRegenerate);
+      return;
+    }
+
+    await executeRegenerate(pipelineResult);
   }
 
   /**
@@ -4116,21 +4514,19 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const continueInstruction =
       '上一条回复因达到单次输出上限（max_tokens）被截断。请紧接着上文最后一个字符无缝续写剩余内容，不要重复已输出部分；若刚才正在输出 <cw_patch> 或 <cw_read> JSON，请直接续接未闭合部分并补全闭合标签。';
 
-    const assembled = assembleOrderedPrompts({
-      presetSnapshot: presetSnapshot.value,
-      lensProfile: activeLensProfile.value,
-      promptPacks: config.promptPacks,
+    const pipelineInput = buildUnifiedPipelineInput('continue', {
       threadHistory: historyUpToTarget,
       currentUserInput: continueInstruction,
-      protocolGuide: activeProtocolGuide.value || undefined,
-      confirmedScratchpad: confirmedScratchpadText.value || undefined,
-      residentCardCatalog: residentCatalogResult.value?.text,
-      activeBlueprint: activeBlueprint.value,
-      retainRecentReadTurns: effectiveRetainReadTurns.value,
       preservePatchMessageId: targetMsg.id,
     });
+    const preFlightSeq = ++preFlightGenerationSeq;
+    const pipelineResult = hasHostExactTokenizer()
+      ? await runPromptPipelineAsync(pipelineInput, getPipelineAdapters(true))
+      : runPromptPipelineSync(pipelineInput, getPipelineAdapters(false));
 
-    if (assembled.orderedPrompts.length === 0) {
+    if (disposed || preFlightSeq !== preFlightGenerationSeq) return;
+
+    if (pipelineResult.orderedPrompts.length === 0) {
       threadActionError.value = '组装后的提示词为空，无法续写。';
       return;
     }
@@ -4138,23 +4534,38 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const previous = messages[idx - 1];
     const rootUserMessageId = targetMsg.readTurnRootId ||
       (previous?.role === 'user' && previous.kind !== 'read_result' ? previous.id : createId('cont'));
-    const target = createBoundTargetForActiveThread();
-    const protocol = buildProtocolContinuationConfig(rootUserMessageId);
 
-    await generationRunner.startContinue({
-      target,
-      assistantMessage: targetMsg,
-      orderedPrompts: assembled.orderedPrompts,
-      protocol,
-      maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
-    });
+    const executeContinue = async (finalResult: PromptPipelineResult): Promise<void> => {
+      if (disposed) return;
+      const target = createBoundTargetForActiveThread();
+      const protocol = buildProtocolContinuationConfig(rootUserMessageId);
+      recordLastSentSnapshot(finalResult);
+
+      await generationRunner.startContinue({
+        target,
+        assistantMessage: targetMsg,
+        orderedPrompts: finalResult.orderedPrompts,
+        protocol,
+        maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
+        stopStringPolicy: contextBudget.value.stopStringPolicy ?? 'strip',
+      });
+    };
+
+    if (pipelineResult.metrics.isOverLimit) {
+      openContextOverflowIntercept('continue', pipelineInput, pipelineResult, executeContinue);
+      return;
+    }
+
+    await executeContinue(pipelineResult);
   }
 
   function stopActiveGeneration(): void {
+    preFlightGenerationSeq++;
     generationRunner.stop();
   }
 
   async function stopActiveGenerationAndWait(): Promise<void> {
+    preFlightGenerationSeq++;
     await generationRunner.stopAndWait();
   }
 
@@ -4469,6 +4880,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       storage.dispose?.();
       unlockedProtectedScriptKeys.clear();
       clearPendingAttachments();
+      clearPendingContextOverflow();
+      lastSentPromptSnapshot.value = null;
+      regexBridge.clearCache();
       activeCharScriptReloadNotice.value = null;
       isMinimizedPill.value = false;
       auditionReturnBookmark.value = null;
@@ -4532,6 +4946,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     hostLiveChat,
     hostChatRevision,
 
+    // Phase 6A Pipeline & Context Guard state
+    lastSentPromptSnapshot,
+    pendingContextOverflow,
+
     // Computed
     resolvedPresetName,
     classifiedPreset,
@@ -4541,6 +4959,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     enabledPacks,
     activeQuickPrompts,
     authoringMode,
+    activeCompatLevel,
     stagingDiffItems,
     pendingDiffCount,
     residentCatalogResult,
@@ -4611,6 +5030,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     deleteScratchpadItem,
     setMountConfirmedScratchpad,
     updateContextBudget,
+    setActiveThreadCompatLevel,
+    resolveContextOverflow,
+    clearPendingContextOverflow,
     saveManualOverride,
     resetManualOverride,
     createAuthoringBlueprint,

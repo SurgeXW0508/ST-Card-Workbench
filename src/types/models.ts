@@ -95,6 +95,24 @@ export interface ThreadsIndexDocument {
   threads: ThreadSummary[];
 }
 
+export type CompatLevel = 'isolated' | 'standard' | 'full';
+
+export type StopStringPolicy = 'strip' | 'follow_host';
+
+export type PromptPipelineScenario = 'preview' | 'send' | 'hop' | 'regenerate' | 'continue';
+
+export type PromptPreviewStage = 'raw' | 'processed' | 'last_sent';
+
+export type PromptSegmentOrigin =
+  | 'preset'
+  | 'pack'
+  | 'protocol'
+  | 'card_catalog'
+  | 'history'
+  | 'read_result'
+  | 'attachment'
+  | 'user_input';
+
 export interface ThreadDocument {
   schemaVersion: 1;
   id: string;
@@ -107,6 +125,8 @@ export interface ThreadDocument {
   stagingDiff?: StagingDiffItem[];
   /** Phase 5A optional thread-mounted Authoring Blueprint ID (injected into Slot 6 after_history) */
   activeBlueprintId?: string | null;
+  /** Phase 6 optional per-thread host compatibility level (defaults to 'standard' when omitted) */
+  compatLevel?: CompatLevel;
 }
 
 export type ScratchpadStatus = 'confirmed' | 'proposed' | 'open' | 'rejected';
@@ -144,6 +164,8 @@ export interface ContextBudgetSettings {
   retainRecentReadTurns: number | null;
   /** Optional workbench-only `max_tokens` payload override (`null` = follow host active connection; never mutates host presets) */
   maxOutputTokensOverride: number | null;
+  /** Phase 6A: whether to remove host `stop` strings on workbench requests (default `'strip'`) or follow host */
+  stopStringPolicy?: StopStringPolicy;
 }
 
 export type StorageMode = 'server_files' | 'indexeddb';
@@ -158,7 +180,7 @@ export type WorkbenchTab = 'chat' | 'assets' | 'diff' | 'preview' | 'audition' |
 
 export type WorkbenchRightTab = 'assets' | 'diff' | 'preview' | 'audition' | 'config';
 
-export type ConfigSubTab = 'packs' | 'blueprints' | 'manuals' | 'preset' | 'scratchpad';
+export type ConfigSubTab = 'preset' | 'packs' | 'blueprints' | 'manuals' | 'scratchpad' | 'compat' | 'storage';
 
 export type AssetSubTab = 'card' | 'worldbook' | 'regex' | 'scripts' | 'mvu' | 'audit' | 'snapshots';
 
@@ -218,11 +240,21 @@ export type AssembledPromptSource =
 
 export interface AssembledPromptItem extends RolePrompt {
   source: AssembledPromptSource;
+  /** Phase 6A canonical pipeline origin tag for stage routing (never guess by content) */
+  segmentOrigin?: PromptSegmentOrigin;
   sourceBadge: 'Preset' | 'Pack' | 'Protocol' | 'Scratchpad' | 'Card' | 'History' | 'Blueprint' | 'User';
   sourceName: string;
   placementLabel: string;
   charCount: number;
   estimatedTokens: number;
+  /** Optional provenance metadata for S2/S3 stage processing & caching */
+  presetEntryId?: string;
+  messageId?: string;
+  historyDepth?: number;
+  /** For history messages with attachments, raw user text before attachment formatting so regex only runs on user text */
+  rawHistoryText?: string;
+  historyAttachments?: readonly ReferenceDocAttachment[];
+  historyTurnNumber?: number;
 }
 
 export interface AssembledPromptResult {
@@ -230,4 +262,92 @@ export interface AssembledPromptResult {
   items: AssembledPromptItem[];
   totalChars: number;
   estimatedTokens: number;
+}
+
+export type SegmentMacroStatus = 'skipped' | 'untouched' | 'resolved' | 'fallback_error';
+
+export interface PipelineWarning {
+  stage: 'macro' | 'regex' | 'context' | 'hook';
+  code: string;
+  message: string;
+  segmentIndex?: number;
+  sourceName?: string;
+}
+
+export interface PipelinePromptSegment extends AssembledPromptItem {
+  segmentOrigin: PromptSegmentOrigin;
+  rawContent: string;
+  macroStatus: SegmentMacroStatus;
+  regexApplied: boolean;
+  hasVolatileMacros: boolean;
+  hasEjs: boolean;
+  stageWarnings: string[];
+}
+
+export interface ContextBudgetMetrics {
+  totalChars: number;
+  estimatedTokens: number;
+  measuredTokens: number;
+  tokenCountSource: 'estimated' | 'host_exact';
+  hostMaxContext: number | null;
+  effectiveMaxOutputTokens: number | null;
+  inputBudget: number | null;
+  usageRatio: number | null;
+  isNearLimit: boolean;
+  isOverLimit: boolean;
+}
+
+export interface PromptPipelineResult {
+  scenario: PromptPipelineScenario;
+  compatLevel: CompatLevel;
+  orderedPrompts: RolePrompt[];
+  rawItems: AssembledPromptItem[];
+  items: PipelinePromptSegment[];
+  totalChars: number;
+  estimatedTokens: number;
+  metrics: ContextBudgetMetrics;
+  warnings: PipelineWarning[];
+  macroDegraded: boolean;
+  regexDegraded: boolean;
+  hasVolatileMacros: boolean;
+  hasEjsInActivePrompts: boolean;
+}
+
+export interface HookPromptDiffEntry {
+  index: number;
+  kind: 'added' | 'removed' | 'modified' | 'unchanged';
+  before?: RolePrompt;
+  after?: RolePrompt;
+}
+
+export interface LastSentPromptSnapshot {
+  timestamp: number;
+  scenario: PromptPipelineScenario;
+  compatLevel: CompatLevel;
+  rawItems: AssembledPromptItem[];
+  processedItems: PipelinePromptSegment[];
+  finalPrompts: RolePrompt[];
+  hookApplied: boolean;
+  hookTimedOut: boolean;
+  hookFallbackUsed: boolean;
+  hookDiffs: HookPromptDiffEntry[];
+  settingsMutatedKeys: string[];
+  warnings: PipelineWarning[];
+  metrics: ContextBudgetMetrics;
+}
+
+export type ContextOverflowAction =
+  | { kind: 'fold_reads_and_attachments' }
+  | { kind: 'recent_turns'; turns: number }
+  | { kind: 'send_anyway' }
+  | { kind: 'cancel' };
+
+export interface ContextOverflowState {
+  actionKind: 'send' | 'regenerate' | 'continue';
+  metrics: ContextBudgetMetrics;
+  foldableReadCount: number;
+  foldableAttachmentCount: number;
+  totalUserTurns: number;
+  suggestedRecentTurns: number;
+  note?: string;
 }

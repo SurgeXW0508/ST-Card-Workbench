@@ -4,6 +4,7 @@ import type { StagingDiffItem, WorkbenchMessage } from '@/types';
 import { applyTextEdit, computeDiffShrinkWarning } from '@/domain/diffEngine';
 import { isReadResultFoldedInContext } from '@/domain/promptAssembler';
 import type { ActiveQuickPromptChip, WorkbenchStore } from '@/state/workbenchStore';
+import ContextOverflowPanel from './ContextOverflowPanel.vue';
 import MessageItem from './MessageItem.vue';
 import PromptPreviewDrawer from './PromptPreviewDrawer.vue';
 
@@ -793,5 +794,12 @@ defineExpose({
         </div>
       </div>
     </div>
+
+    <!-- Phase 6A (§3.3): Context Limit Overflow Intercept Dialog -->
+    <ContextOverflowPanel
+      :state="store.pendingContextOverflow.value"
+      :busy="store.isGenerating.value"
+      @resolve="(action) => store.resolveContextOverflow(action)"
+    />
   </section>
 </template>

@@ -1,6 +1,7 @@
 import type {
   AuthoringMode,
   CardBinding,
+  CompatLevel,
   ReferenceDocAttachment,
   ReferenceDocFileType,
   StagingDiffItem,
@@ -42,6 +43,13 @@ export function normalizeCardBinding(raw: unknown): CardBinding | null | undefin
 
 export function normalizeAuthoringMode(raw: unknown): AuthoringMode | undefined {
   if (raw === 'patch' || raw === 'brainstorm') {
+    return raw;
+  }
+  return undefined;
+}
+
+export function normalizeCompatLevel(raw: unknown): CompatLevel | undefined {
+  if (raw === 'isolated' || raw === 'standard' || raw === 'full') {
     return raw;
   }
   return undefined;
@@ -198,6 +206,11 @@ export function normalizeThreadDocument(raw: ThreadDocument): ThreadDocument {
     normalized.activeBlueprintId = null;
   } else if (typeof raw.activeBlueprintId === 'string' && raw.activeBlueprintId.trim()) {
     normalized.activeBlueprintId = raw.activeBlueprintId.trim();
+  }
+
+  const compatLevel = normalizeCompatLevel(raw.compatLevel);
+  if (compatLevel !== undefined) {
+    normalized.compatLevel = compatLevel;
   }
 
   return normalized;

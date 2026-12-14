@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
+import type { PromptPreviewStage } from '@/types';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 
 const props = defineProps<{
@@ -16,7 +17,59 @@ const emit = defineEmits<{
 // Collapsed by default per Architecture Anchor 5 & ACTIVE_PHASE_SPEC section 5.3.
 const isDrawerOpen = ref(false);
 const isPreviewOpen = ref(false);
+const previewStage = ref<PromptPreviewStage>('processed');
 const expandedItems = reactive<Record<number, boolean>>({});
+
+const displayedPreviewItems = computed(() => {
+  if (previewStage.value === 'raw') {
+    return props.store.assembledPreview.value.rawItems.map((item) => ({
+      key: `${item.source}-${item.sourceName}`,
+      sourceBadge: item.sourceBadge,
+      role: item.role,
+      sourceName: item.sourceName,
+      placementLabel: item.placementLabel,
+      content: item.content,
+      charCount: item.charCount,
+      macroStatus: 'skipped' as const,
+      regexApplied: false,
+      hasVolatileMacros: false,
+      hasEjs: false,
+      stageWarnings: [] as string[],
+    }));
+  }
+  if (previewStage.value === 'last_sent') {
+    const snap = props.store.lastSentPromptSnapshot.value;
+    if (!snap) return [];
+    return snap.finalPrompts.map((msg, idx) => ({
+      key: `sent-${idx}-${msg.role}`,
+      sourceBadge: 'History' as const,
+      role: msg.role,
+      sourceName: snap.processedItems[idx]?.sourceName ?? `发送消息 #${idx + 1}`,
+      placementLabel: snap.hookApplied ? '已执行宿主钩子' : '最终发送',
+      content: msg.content,
+      charCount: msg.content.length,
+      macroStatus: snap.processedItems[idx]?.macroStatus ?? ('skipped' as const),
+      regexApplied: snap.processedItems[idx]?.regexApplied ?? false,
+      hasVolatileMacros: snap.processedItems[idx]?.hasVolatileMacros ?? false,
+      hasEjs: snap.processedItems[idx]?.hasEjs ?? false,
+      stageWarnings: snap.processedItems[idx]?.stageWarnings ?? [],
+    }));
+  }
+  return props.store.assembledPreview.value.items.map((seg, idx) => ({
+    key: `${seg.source}-${idx}`,
+    sourceBadge: seg.sourceBadge,
+    role: seg.role,
+    sourceName: seg.sourceName,
+    placementLabel: seg.placementLabel,
+    content: seg.content,
+    charCount: seg.charCount,
+    macroStatus: seg.macroStatus,
+    regexApplied: seg.regexApplied,
+    hasVolatileMacros: seg.hasVolatileMacros,
+    hasEjs: seg.hasEjs,
+    stageWarnings: seg.stageWarnings,
+  }));
+});
 
 const MAX_TOKEN_PRESETS = [8192, 16384, 32768, 65536] as const;
 
@@ -159,8 +212,19 @@ function sourceBadgeClass(badge: string): string {
         >
           max {{ store.effectiveMaxTokensInfo.value.effectiveMaxTokens ?? '宿主' }}
         </span>
-        <span class="st-cw-badge" title="预计组装字符与 Token 估算">
-          {{ formatCompactCount(store.assembledPreview.value.totalChars) }} 字 · ~{{ formatCompactCount(store.assembledPreview.value.estimatedTokens) }} tok
+        <span
+          class="st-cw-badge"
+          :class="{
+            'st-cw-badge--danger': store.assembledPreview.value.metrics.isOverLimit,
+            'st-cw-badge--warn': store.assembledPreview.value.metrics.isNearLimit,
+          }"
+          title="预计组装字符与 Token 估算（超 90% 标黄，超限标红）"
+        >
+          ~{{ formatCompactCount(store.assembledPreview.value.estimatedTokens) }}
+          <template v-if="store.assembledPreview.value.metrics.inputBudget !== null">
+            / {{ formatCompactCount(store.assembledPreview.value.metrics.inputBudget) }}
+          </template>
+          tok
         </span>
       </div>
       <span class="st-cw-badge">{{ isDrawerOpen ? '收起 ▲' : '展开 ▼' }}</span>
@@ -419,15 +483,65 @@ function sourceBadgeClass(badge: string): string {
       </div>
 
       <div v-if="isPreviewOpen" class="st-cw-preview-list">
+        <div class="st-cw-toolbar-row st-cw-preview-stage-bar">
+          <div class="st-cw-toolbar-row" role="tablist" aria-label="发送预览阶段">
+            <button
+              type="button"
+              class="st-cw-filter-pill"
+              :class="{ 'st-cw-filter-pill--active': previewStage === 'raw' }"
+              @click="previewStage = 'raw'"
+            >
+              原文
+            </button>
+            <button
+              type="button"
+              class="st-cw-filter-pill"
+              :class="{ 'st-cw-filter-pill--active': previewStage === 'processed' }"
+              @click="previewStage = 'processed'"
+            >
+              宏和正则处理后
+            </button>
+            <button
+              type="button"
+              class="st-cw-filter-pill"
+              :class="{ 'st-cw-filter-pill--active': previewStage === 'last_sent' }"
+              :disabled="!store.lastSentPromptSnapshot.value"
+              @click="previewStage = 'last_sent'"
+            >
+              上次发送
+            </button>
+          </div>
+          <span
+            v-if="store.assembledPreview.value.hasVolatileMacros"
+            class="st-cw-badge st-cw-badge--warn"
+            title="包含 random / pick / roll 等随机宏，每次发送都会重新求值"
+          >
+            随机宏：每次发送会变化
+          </span>
+        </div>
+
         <div
-          v-if="store.assembledPreview.value.items.length === 0"
-          style="font-size: 12px; color: var(--st-cw-text-muted); padding: 6px 0;"
+          v-if="store.assembledPreview.value.warnings.length > 0"
+          class="st-cw-banner st-cw-banner--warn"
         >
-          当前没有待发送段落。启用积木、勾选预设条目或在下方输入内容后即可实时预览。
+          <span>
+            {{ store.assembledPreview.value.warnings.map((w) => w.message).join('；') }}
+          </span>
+        </div>
+
+        <div
+          v-if="displayedPreviewItems.length === 0"
+          class="st-cw-text-muted st-cw-text-xs st-cw-py-xs"
+        >
+          {{
+            previewStage === 'last_sent'
+              ? '本会话尚未发送过请求。'
+              : '当前没有待发送段落。启用积木、勾选预设条目或在下方输入内容后即可实时预览。'
+          }}
         </div>
         <div
-          v-for="(item, idx) in store.assembledPreview.value.items"
-          :key="`${item.source}-${idx}`"
+          v-for="(item, idx) in displayedPreviewItems"
+          :key="`${previewStage}-${item.key}-${idx}`"
           class="st-cw-preview-item"
         >
           <button
@@ -441,14 +555,26 @@ function sourceBadgeClass(badge: string): string {
                 [{{ item.sourceBadge }}]
               </span>
               <span class="st-cw-badge">{{ item.role }}</span>
-              <span style="font-weight: 600;">{{ item.sourceName }}</span>
-              <span style="color: var(--st-cw-text-muted);">{{ item.placementLabel }}</span>
+              <span class="st-cw-font-semibold">{{ item.sourceName }}</span>
+              <span class="st-cw-text-muted">{{ item.placementLabel }}</span>
+              <span v-if="item.macroStatus === 'resolved'" class="st-cw-badge st-cw-badge--success">
+                宏已解析
+              </span>
+              <span v-if="item.macroStatus === 'fallback_error'" class="st-cw-badge st-cw-badge--warn">
+                宏回退
+              </span>
+              <span v-if="item.regexApplied" class="st-cw-badge st-cw-badge--accent">
+                已套用正则
+              </span>
+              <span v-if="item.hasVolatileMacros" class="st-cw-badge st-cw-badge--warn">
+                每次发送会变化
+              </span>
             </div>
             <span class="st-cw-badge">
               {{ item.charCount }} 字 {{ expandedItems[idx] ? '▲' : '▼' }}
             </span>
           </button>
-          <pre v-if="expandedItems[idx]" class="st-cw-preview-item-body">{{ item.content }}</pre>
+          <pre v-if="expandedItems[idx]" class="st-cw-preview-item-body">{{ item.content || '（宏展开后为空，发送时自动跳过）' }}</pre>
         </div>
       </div>
     </div>

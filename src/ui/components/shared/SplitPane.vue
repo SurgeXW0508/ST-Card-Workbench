@@ -166,7 +166,7 @@ onBeforeUnmount(() => {
         @click="expandFromCollapsed"
       >
         <span>◂</span>
-        <span class="st-cw-split-rail-label">{{ rightLabel }}</span>
+        <span class="st-cw-split-rail-label">展开{{ rightLabel }}</span>
       </button>
     </div>
     <div v-else class="st-cw-pane st-cw-pane--right">

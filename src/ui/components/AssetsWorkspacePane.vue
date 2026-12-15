@@ -446,8 +446,8 @@ defineExpose({
     <!-- Unbound State -->
     <EmptyState
       v-if="!store.activeThread.value.boundCard"
-      title="当前对话处于自由脑暴态"
-      description="尚未绑定目标角色卡。可先在{chat}自由构思设定，或随时选择已有角色卡 / 新建一张卡。"
+      title="当前写卡对话处于自由脑暴态"
+      description="尚未绑定目标角色卡。可先在{chat}自由构思，或随时选卡/新建卡；工作台对话独立存储，不会干扰酒馆正常的 RP 聊天存档。"
       :is-dual-pane="isDualPane"
     >
       <template #actions>
@@ -458,9 +458,10 @@ defineExpose({
           v-if="store.activeHostCharacter.value"
           type="button"
           class="st-cw-btn"
+          title="将当前写卡对话绑定到酒馆正在打开的这张角色卡（不影响酒馆聊天存档）"
           @click="handleBindHostActiveCard"
         >
-          绑定酒馆当前角色：{{ store.activeHostCharacter.value.name }}
+          绑定到当前写卡对话：{{ store.activeHostCharacter.value.name }}
         </button>
       </template>
     </EmptyState>

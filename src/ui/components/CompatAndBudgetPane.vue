@@ -123,7 +123,7 @@ function handleRetainReadTurnsInput(event: Event): void {
           subtitle="每个写卡对话可独立切换，随时可回退至标准或隔离档"
         />
 
-        <div class="st-cw-compat-options" role="radiogroup" aria-label="本对话宿主兼容级别">
+        <div class="st-cw-compat-stack" role="radiogroup" aria-label="本对话宿主兼容级别">
           <label
             v-for="opt in COMPAT_OPTIONS"
             :key="opt.value"
@@ -132,6 +132,7 @@ function handleRetainReadTurnsInput(event: Event): void {
           >
             <input
               type="radio"
+              class="st-cw-compat-radio-input"
               name="st_cw_settings_compat"
               :value="opt.value"
               :checked="store.activeCompatLevel.value === opt.value"
@@ -184,7 +185,7 @@ function handleRetainReadTurnsInput(event: Event): void {
           subtitle="防止酒馆角色扮演用的停止串（如 </content>）误截断写卡输出"
         />
 
-        <div class="st-cw-toolbar-row st-cw-toolbar-row--wrap" role="radiogroup" aria-label="停止串策略">
+        <div class="st-cw-radio-stack" role="radiogroup" aria-label="停止串策略">
           <label class="st-cw-inline-check">
             <input
               type="radio"
@@ -220,7 +221,7 @@ function handleRetainReadTurnsInput(event: Event): void {
           subtitle="仅作用于工作台请求；超过输入上限时将弹出拦截面板供选择处理方式"
         />
 
-        <div class="st-cw-toolbar-row st-cw-toolbar-row--wrap">
+        <div class="st-cw-check-stack">
           <label class="st-cw-inline-check">
             <input
               type="checkbox"
@@ -248,52 +249,56 @@ function handleRetainReadTurnsInput(event: Event): void {
           </label>
         </div>
 
-        <div class="st-cw-budget-grid">
-          <div class="st-cw-field">
+        <div class="st-cw-budget-max-row">
+          <div class="st-cw-field st-cw-field--full">
             <label for="st_cw_cfg_max_out">
               输出 max_tokens 覆写
               <small class="st-cw-text-muted">
-                （宿主：{{ store.effectiveMaxTokensInfo.value.hostMaxTokens ?? '未读取' }}）
+                （当前宿主：{{ store.effectiveMaxTokensInfo.value.hostMaxTokens ?? '未读取' }}）
               </small>
             </label>
-            <input
-              id="st_cw_cfg_max_out"
-              class="st-cw-input"
-              type="number"
-              min="256"
-              step="256"
-              :value="store.contextBudget.value.maxOutputTokensOverride ?? ''"
-              placeholder="留空则跟随宿主"
-              @change="handleMaxTokensOverrideInput"
-            />
-            <div class="st-cw-toolbar-row st-cw-mt-xs">
-              <button
-                type="button"
-                class="st-cw-filter-pill"
-                :class="{
-                  'st-cw-filter-pill--active':
-                    store.contextBudget.value.maxOutputTokensOverride === null,
-                }"
-                @click="store.updateContextBudget({ maxOutputTokensOverride: null })"
-              >
-                跟随宿主
-              </button>
-              <button
-                v-for="preset in MAX_TOKEN_PRESETS"
-                :key="preset"
-                type="button"
-                class="st-cw-filter-pill"
-                :class="{
-                  'st-cw-filter-pill--active':
-                    store.contextBudget.value.maxOutputTokensOverride === preset,
-                }"
-                @click="store.updateContextBudget({ maxOutputTokensOverride: preset })"
-              >
-                {{ preset }}
-              </button>
+            <div class="st-cw-budget-max-controls">
+              <input
+                id="st_cw_cfg_max_out"
+                class="st-cw-input st-cw-budget-max-input"
+                type="number"
+                min="256"
+                step="256"
+                :value="store.contextBudget.value.maxOutputTokensOverride ?? ''"
+                placeholder="留空则跟随宿主"
+                @change="handleMaxTokensOverrideInput"
+              />
+              <div class="st-cw-toolbar-row st-cw-toolbar-row--wrap">
+                <button
+                  type="button"
+                  class="st-cw-filter-pill"
+                  :class="{
+                    'st-cw-filter-pill--active':
+                      store.contextBudget.value.maxOutputTokensOverride === null,
+                  }"
+                  @click="store.updateContextBudget({ maxOutputTokensOverride: null })"
+                >
+                  跟随宿主
+                </button>
+                <button
+                  v-for="preset in MAX_TOKEN_PRESETS"
+                  :key="preset"
+                  type="button"
+                  class="st-cw-filter-pill"
+                  :class="{
+                    'st-cw-filter-pill--active':
+                      store.contextBudget.value.maxOutputTokensOverride === preset,
+                  }"
+                  @click="store.updateContextBudget({ maxOutputTokensOverride: preset })"
+                >
+                  {{ preset }}
+                </button>
+              </div>
             </div>
           </div>
+        </div>
 
+        <div class="st-cw-budget-grid st-cw-budget-grid--2col">
           <div class="st-cw-field">
             <label for="st_cw_cfg_read_chars">单次按需查阅软上限（字）</label>
             <input

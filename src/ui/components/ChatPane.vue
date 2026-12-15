@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, reactive, ref, watch } from 'vue';
 import type { CompatLevel, StagingDiffItem, WorkbenchMessage } from '@/types';
 import { applyTextEdit, computeDiffShrinkWarning } from '@/domain/diffEngine';
 import { isReadResultFoldedInContext } from '@/domain/promptAssembler';
@@ -7,8 +7,17 @@ import type { ActiveQuickPromptChip, WorkbenchStore } from '@/state/workbenchSto
 import ContextOverflowPanel from './ContextOverflowPanel.vue';
 import MessageItem from './MessageItem.vue';
 import PromptPreviewDrawer from './PromptPreviewDrawer.vue';
+import ActionMenu, { type ActionMenuItem } from './shared/ActionMenu.vue';
 import NoticeStack, { type NoticeStackItem } from './shared/NoticeStack.vue';
 import TwoStepConfirm from './shared/TwoStepConfirm.vue';
+import WideModal from './shared/WideModal.vue';
+
+const QuickPromptManagerModal = defineAsyncComponent(
+  () => import('./QuickPromptManagerModal.vue'),
+);
+const BlueprintsPane = defineAsyncComponent(
+  () => import('./BlueprintsPane.vue'),
+);
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -30,6 +39,10 @@ const emit = defineEmits<{
 const messagesEl = ref<HTMLElement | null>(null);
 const composerEl = ref<HTMLTextAreaElement | null>(null);
 const docFileInputEl = ref<HTMLInputElement | null>(null);
+const capsulesStripEl = ref<HTMLElement | null>(null);
+
+const showQuickPromptManager = ref(false);
+const showBlueprintManager = ref(false);
 
 const isRenamingThread = ref(false);
 const renameDraft = ref('');
@@ -392,6 +405,54 @@ function handleComposerKeydown(event: KeyboardEvent): void {
   }
 }
 
+const pinnedBarChips = computed<ActiveQuickPromptChip[]>(() => {
+  const list = props.store.activeQuickPrompts.value;
+  const cap = props.store.quickPromptMaxVisible.value;
+  if (cap !== null && cap > 0 && list.length > cap) {
+    return list.slice(0, cap);
+  }
+  return list;
+});
+
+const overflowBarChips = computed<ActiveQuickPromptChip[]>(() => {
+  const list = props.store.activeQuickPrompts.value;
+  const cap = props.store.quickPromptMaxVisible.value;
+  if (cap !== null && cap > 0 && list.length > cap) {
+    return list.slice(cap);
+  }
+  return [];
+});
+
+const overflowMenuItems = computed<ActionMenuItem[]>(() =>
+  overflowBarChips.value.map((chip) => ({
+    id: chip.key,
+    label: `${chip.label} ${chip.action === 'send' ? '⚡' : '✎'}`,
+    disabled:
+      chip.action === 'send' &&
+      (props.store.isGenerating.value ||
+        props.store.isWritingAsset.value ||
+        !props.store.generationAvailable.value ||
+        props.store.threadReadError.value !== null ||
+        Boolean(props.store.boundAssetBlockReason.value)),
+  })),
+);
+
+function handleOverflowChipSelect(key: string): void {
+  const found = overflowBarChips.value.find((c) => c.key === key);
+  if (found) {
+    void handleQuickPromptClick(found);
+  }
+}
+
+function handleCapsulesWheel(event: WheelEvent): void {
+  const el = capsulesStripEl.value;
+  if (!el || el.scrollWidth <= el.clientWidth) return;
+  if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+    event.preventDefault();
+    el.scrollLeft += event.deltaY;
+  }
+}
+
 async function handleQuickPromptClick(chip: ActiveQuickPromptChip): Promise<void> {
   if (chip.action === 'send') {
     if (
@@ -732,13 +793,21 @@ defineExpose({
               📐 {{ bp.name }}
             </option>
           </select>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+            title="打开制卡经验配方管理窗口（了解用途、新建、从当前卡提炼或切换挂载）"
+            @click="showBlueprintManager = true"
+          >
+            管理
+          </button>
         </div>
 
         <button
           type="button"
           class="st-cw-btn st-cw-btn--sm"
           :disabled="isParsingAttachment || store.threadReadError.value !== null"
-          title="选择或拖入本地参考文档（.txt / .md / .csv / .docx）"
+          title="选择或拖入 .txt / .md / .csv / .docx：浏览器本地自动识别中文编码并抽取为纯文本插槽发送（非酒馆多模态附件，不会被脚本破坏）"
           @click="triggerDocFilePicker"
         >
           {{ isParsingAttachment ? '解析中…' : '📎 附件' }}
@@ -793,30 +862,57 @@ defineExpose({
         </span>
       </div>
 
-      <!-- Layer 2: Single-Row Horizontally Scrollable Quick Capsules -->
-      <div
-        v-if="store.activeQuickPrompts.value.length > 0"
-        class="st-cw-capsules st-cw-capsules--scroll"
-      >
-        <button
-          v-for="chip in store.activeQuickPrompts.value"
-          :key="`${chip.packId}-${chip.id}`"
-          type="button"
-          class="st-cw-capsule"
-          :disabled="
-            chip.action === 'send' &&
-            (store.isGenerating.value ||
-              store.isWritingAsset.value ||
-              !store.generationAvailable.value ||
-              store.threadReadError.value !== null ||
-              Boolean(store.boundAssetBlockReason.value))
-          "
-          :title="`[${chip.packName}] ${chip.action === 'send' ? '点击立即发送' : '点击填入输入框'}\n${chip.prompt}`"
-          @click="handleQuickPromptClick(chip)"
+      <!-- Layer 2: Single-Row Sleek Quick Capsules + Overflow + Manager -->
+      <div class="st-cw-capsules-row">
+        <div
+          v-if="pinnedBarChips.length > 0"
+          ref="capsulesStripEl"
+          class="st-cw-capsules st-cw-capsules--scroll"
+          @wheel="handleCapsulesWheel"
         >
-          <span>{{ chip.label }}</span>
-          <span class="st-cw-capsule-kind">{{ chip.action === 'send' ? '⚡' : '✎' }}</span>
-        </button>
+          <button
+            v-for="chip in pinnedBarChips"
+            :key="chip.key"
+            type="button"
+            class="st-cw-capsule"
+            :disabled="
+              chip.action === 'send' &&
+              (store.isGenerating.value ||
+                store.isWritingAsset.value ||
+                !store.generationAvailable.value ||
+                store.threadReadError.value !== null ||
+                Boolean(store.boundAssetBlockReason.value))
+            "
+            :title="`[${chip.packName}] ${chip.action === 'send' ? '点击立即发送' : '点击填入输入框（确认后再发）'}\n${chip.prompt}`"
+            @click="handleQuickPromptClick(chip)"
+          >
+            <span>{{ chip.label }}</span>
+            <span class="st-cw-capsule-kind">{{ chip.action === 'send' ? '⚡' : '✎' }}</span>
+          </button>
+        </div>
+        <span v-else class="st-cw-text-xs st-cw-text-muted">
+          快捷指令栏已清空，可点右侧「管理」重新固定或新建
+        </span>
+
+        <div class="st-cw-capsules-controls">
+          <ActionMenu
+            v-if="overflowBarChips.length > 0"
+            :items="overflowMenuItems"
+            :trigger-label="`+${overflowBarChips.length} 更多 ▾`"
+            trigger-class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+            trigger-title="查看其余已启用的快捷指令"
+            aria-label="更多快捷指令"
+            @select="handleOverflowChipSelect"
+          />
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+            title="管理快捷指令：自定义固定、隐藏默认项、拖拽排序与展示数量上限"
+            @click="showQuickPromptManager = true"
+          >
+            ⚙ 管理
+          </button>
+        </div>
       </div>
 
       <!-- Layer 3: Textarea + Send / Stop -->
@@ -870,5 +966,25 @@ defineExpose({
       :busy="store.isGenerating.value"
       @resolve="(action) => store.resolveContextOverflow(action)"
     />
+
+    <!-- Quick Prompt Bar Customization Modal -->
+    <QuickPromptManagerModal
+      v-if="showQuickPromptManager"
+      :open="showQuickPromptManager"
+      :store="store"
+      @close="showQuickPromptManager = false"
+    />
+
+    <!-- Authoring Blueprints Quick Manager Modal -->
+    <WideModal
+      v-if="showBlueprintManager"
+      :open="showBlueprintManager"
+      title="📐 制卡经验配方管理"
+      subtitle="沉淀你的卡型骨架、槽位分层与写作风格，按对话单选挂载在历史后作为参考框架。"
+      size="lg"
+      @close="showBlueprintManager = false"
+    >
+      <BlueprintsPane :store="store" in-modal />
+    </WideModal>
   </section>
 </template>

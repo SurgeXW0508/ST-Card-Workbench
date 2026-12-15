@@ -3,10 +3,12 @@ import type {
   CardSnapshotDocument,
   CardSnapshotIndex,
   ContextBudgetSettings,
+  CustomQuickPrompt,
   PromptPack,
   PromptPlacement,
   PromptRole,
   QuickPromptAction,
+  QuickPromptBarPrefs,
   QuickPromptCapsule,
   ScratchpadStatus,
   SnapshotBackupBundle,
@@ -620,6 +622,9 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
         typeof cb.maxOutputTokensOverride === 'number' && Number.isFinite(cb.maxOutputTokensOverride) && cb.maxOutputTokensOverride > 0
           ? Math.floor(cb.maxOutputTokensOverride)
           : null,
+      ...(cb.stopStringPolicy === 'strip' || cb.stopStringPolicy === 'follow_host'
+        ? { stopStringPolicy: cb.stopStringPolicy }
+        : {}),
     };
   }
 
@@ -627,6 +632,58 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
     typeof rawConfig.mountConfirmedScratchpad === 'boolean'
       ? rawConfig.mountConfirmedScratchpad
       : undefined;
+
+  let customQuickPrompts: CustomQuickPrompt[] | undefined;
+  if (Array.isArray(rawConfig.customQuickPrompts)) {
+    customQuickPrompts = [];
+    for (const item of rawConfig.customQuickPrompts) {
+      if (!isRecord(item)) continue;
+      if (typeof item.id !== 'string' || !item.id.trim()) continue;
+      if (typeof item.label !== 'string' || !item.label.trim()) continue;
+      if (typeof item.prompt !== 'string' || !item.prompt.trim()) continue;
+      customQuickPrompts.push({
+        id: item.id.trim(),
+        label: item.label.trim(),
+        prompt: item.prompt,
+        action: item.action === 'send' ? 'send' : 'fill',
+        ...(typeof item.category === 'string' && item.category.trim()
+          ? { category: item.category.trim() }
+          : {}),
+        updatedAt:
+          typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt)
+            ? item.updatedAt
+            : Date.now(),
+      });
+    }
+  }
+
+  let quickPromptPrefs: QuickPromptBarPrefs | undefined;
+  if (isRecord(rawConfig.quickPromptPrefs)) {
+    const qp = rawConfig.quickPromptPrefs;
+    const out: QuickPromptBarPrefs = {};
+    if (Array.isArray(qp.order)) {
+      const order = Array.from(
+        new Set(qp.order.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)),
+      );
+      if (order.length > 0) out.order = order;
+    }
+    if (Array.isArray(qp.hiddenKeys)) {
+      const hiddenKeys = Array.from(
+        new Set(
+          qp.hiddenKeys.filter((k): k is string => typeof k === 'string' && k.trim().length > 0),
+        ),
+      );
+      if (hiddenKeys.length > 0) out.hiddenKeys = hiddenKeys;
+    }
+    if (qp.maxVisible === null) {
+      out.maxVisible = null;
+    } else if (typeof qp.maxVisible === 'number' && Number.isFinite(qp.maxVisible) && qp.maxVisible > 0) {
+      out.maxVisible = Math.floor(qp.maxVisible);
+    }
+    if (Object.keys(out).length > 0) {
+      quickPromptPrefs = out;
+    }
+  }
 
   if (errors.length > 0) {
     return { ok: false, errors };
@@ -658,6 +715,12 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
   }
   if (mountConfirmedScratchpad !== undefined) {
     parsedConfig.mountConfirmedScratchpad = mountConfirmedScratchpad;
+  }
+  if (customQuickPrompts !== undefined) {
+    parsedConfig.customQuickPrompts = customQuickPrompts;
+  }
+  if (quickPromptPrefs !== undefined) {
+    parsedConfig.quickPromptPrefs = quickPromptPrefs;
   }
 
   return {

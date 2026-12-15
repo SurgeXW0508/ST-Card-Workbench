@@ -11,9 +11,11 @@ import {
   isBuiltinPackOutdatedOrCustomized,
 } from '@/domain/builtinPacks';
 import type { WorkbenchStore } from '@/state/workbenchStore';
-import { downloadJsonFile, readFileAsUtf8Text } from '../utils/browserIo';
+import { copyTextToClipboard, downloadJsonFile, readFileAsUtf8Text } from '../utils/browserIo';
+import ActionMenu, { type ActionMenuItem } from './shared/ActionMenu.vue';
 import PanelToolbar from './shared/PanelToolbar.vue';
 import TwoStepConfirm from './shared/TwoStepConfirm.vue';
+import WideModal from './shared/WideModal.vue';
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -21,8 +23,10 @@ const props = defineProps<{
 
 const searchQuery = ref('');
 const placementFilter = ref<'all' | PromptPlacement>('all');
+const viewingPackId = ref<string | null>(null);
+const viewingOfficialTab = ref<'current' | 'official'>('current');
 const editingPack = ref<PromptPack | null>(null);
-const previewOfficialPackId = ref<string | null>(null);
+const copiedPackId = ref<string | null>(null);
 const feedbackMessage = ref<{ type: 'info' | 'danger'; text: string } | null>(null);
 const fileInputEl = ref<HTMLInputElement | null>(null);
 let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -54,6 +58,16 @@ const filteredPacks = computed(() => {
   });
 });
 
+const viewingPack = computed<PromptPack | null>(() => {
+  if (!viewingPackId.value) return null;
+  return props.store.config.promptPacks.find((p) => p.id === viewingPackId.value) ?? null;
+});
+
+const viewingOfficialTemplate = computed<PromptPack | null>(() => {
+  if (!viewingPack.value) return null;
+  return getBuiltinPromptPackById(viewingPack.value.id);
+});
+
 function placementLabel(placement: PromptPlacement): string {
   if (placement === 'before_history') return '历史前';
   if (placement === 'after_history') return '历史后';
@@ -73,7 +87,14 @@ function setFeedback(type: 'info' | 'danger', text: string): void {
   }, 4000);
 }
 
+function openViewPack(pack: PromptPack, initialTab: 'current' | 'official' = 'current'): void {
+  editingPack.value = null;
+  viewingOfficialTab.value = initialTab;
+  viewingPackId.value = pack.id;
+}
+
 function openCreateEditor(): void {
+  viewingPackId.value = null;
   const maxOrder = props.store.config.promptPacks.reduce((m, p) => Math.max(m, p.order), 0);
   editingPack.value = {
     id: `pack_${Date.now().toString(36)}`,
@@ -92,13 +113,15 @@ function openCreateEditor(): void {
 }
 
 function openEditEditor(pack: PromptPack): void {
+  viewingPackId.value = null;
   editingPack.value = {
     ...pack,
     quickPrompts: pack.quickPrompts.map((q) => ({ ...q })),
   };
 }
 
-function cancelEditor(): void {
+function closeModals(): void {
+  viewingPackId.value = null;
   editingPack.value = null;
 }
 
@@ -161,6 +184,16 @@ function removeCapsule(index: number): void {
   editingPack.value.quickPrompts.splice(index, 1);
 }
 
+async function copyPackContent(pack: PromptPack): Promise<void> {
+  const ok = await copyTextToClipboard(pack.content);
+  if (ok) {
+    copiedPackId.value = pack.id;
+    setTimeout(() => {
+      if (copiedPackId.value === pack.id) copiedPackId.value = null;
+    }, 1500);
+  }
+}
+
 function handleExportSingle(pack: PromptPack): void {
   const json = props.store.exportSinglePack(pack.id);
   if (!json) return;
@@ -200,33 +233,315 @@ async function handleImportFile(event: Event): Promise<void> {
 
 function handleResetBuiltin(packId: string): void {
   if (props.store.resetBuiltinPack(packId)) {
-    if (previewOfficialPackId.value === packId) {
-      previewOfficialPackId.value = null;
-    }
+    viewingOfficialTab.value = 'current';
     setFeedback('info', '已同步重置为最新官方封版内置积木。');
   }
 }
 
-function toggleOfficialPreview(packId: string): void {
-  previewOfficialPackId.value = previewOfficialPackId.value === packId ? null : packId;
+function getPackMoreItems(pack: PromptPack, idx: number): ActionMenuItem[] {
+  const items: ActionMenuItem[] = [
+    { id: 'up', label: '↑ 上移排序', disabled: idx === 0 },
+    { id: 'down', label: '↓ 下移排序', disabled: idx === filteredPacks.value.length - 1 },
+    { id: 'copy_text', label: copiedPackId.value === pack.id ? '已复制正文 ✓' : '📋 复制正文', separatorBefore: true },
+    { id: 'duplicate', label: '📑 复制一份' },
+    { id: 'export', label: '⬇ 导出 JSON' },
+  ];
+  if (isBuiltinPackOutdatedOrCustomized(pack)) {
+    items.push({ id: 'view_official', label: '📄 对照官方最新版', separatorBefore: true });
+  }
+  return items;
+}
+
+function handlePackMoreSelect(pack: PromptPack, actionId: string): void {
+  if (actionId === 'up') props.store.movePromptPackOrder(pack.id, 'up');
+  else if (actionId === 'down') props.store.movePromptPackOrder(pack.id, 'down');
+  else if (actionId === 'copy_text') void copyPackContent(pack);
+  else if (actionId === 'duplicate') props.store.duplicatePromptPack(pack.id);
+  else if (actionId === 'export') handleExportSingle(pack);
+  else if (actionId === 'view_official') openViewPack(pack, 'official');
 }
 </script>
 
 <template>
   <section class="st-cw-panel">
-    <!-- Pack Editor View -->
-    <template v-if="editingPack">
-      <PanelToolbar title="编辑提示词积木">
-        <template #actions>
-          <button type="button" class="st-cw-btn st-cw-btn--sm" @click="cancelEditor">返回列表</button>
-          <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--primary" @click="submitEditor">
-            保存积木
-          </button>
-        </template>
-      </PanelToolbar>
+    <PanelToolbar
+      title="🧱 提示词积木"
+      description="可多开的写卡能力模块；点击任意积木即可宽窗查看正文与快捷指令。"
+    >
+      <template #actions>
+        <span class="st-cw-badge st-cw-badge--success">
+          已启用 {{ store.enabledPacks.value.length }} / {{ store.config.promptPacks.length }}
+        </span>
+      </template>
 
-      <div class="st-cw-panel-scroll">
-        <div v-if="feedbackMessage" class="st-cw-banner" :class="`st-cw-banner--${feedbackMessage.type}`">
+      <div class="st-cw-toolbar-row st-cw-toolbar-row--wrap">
+        <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--primary" @click="openCreateEditor">
+          + 新建积木
+        </button>
+        <button type="button" class="st-cw-btn st-cw-btn--sm" @click="triggerImportClick">
+          导入 JSON
+        </button>
+        <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleExportAll">
+          导出全部
+        </button>
+        <input
+          ref="fileInputEl"
+          type="file"
+          accept=".json,application/json"
+          class="st-cw-sr-only"
+          @change="handleImportFile"
+        />
+      </div>
+
+      <div class="st-cw-toolbar-row">
+        <input
+          v-model="searchQuery"
+          class="st-cw-input st-cw-flex-1"
+          type="search"
+          placeholder="搜索积木名称、分类或正文…"
+        />
+        <select
+          v-model="placementFilter"
+          class="st-cw-select st-cw-select--auto"
+          aria-label="按注入位置筛选"
+        >
+          <option value="all">全部位置</option>
+          <option value="before_history">历史前</option>
+          <option value="after_history">历史后</option>
+          <option value="post_user">用户输入后</option>
+        </select>
+      </div>
+    </PanelToolbar>
+
+    <div class="st-cw-panel-scroll">
+      <div v-if="feedbackMessage" class="st-cw-banner" :class="`st-cw-banner--${feedbackMessage.type}`">
+        <span>{{ feedbackMessage.text }}</span>
+      </div>
+
+      <div v-if="filteredPacks.length === 0" class="st-cw-empty-state">
+        <h3>没有匹配的提示词积木</h3>
+        <p>可清除筛选条件，或点击上方「+ 新建积木」创建自定义指令包。</p>
+      </div>
+
+      <article
+        v-for="(pack, idx) in filteredPacks"
+        :key="pack.id"
+        class="st-cw-card st-cw-compact-card"
+        :class="{
+          'st-cw-card--active st-cw-preset-item--selected': pack.enabled,
+          'st-cw-compact-card--dim': !pack.enabled,
+        }"
+      >
+        <div class="st-cw-card-head">
+          <div class="st-cw-compact-card-left">
+            <label class="st-cw-inline-check st-cw-shrink-0" :title="pack.enabled ? '关闭此积木' : '启用此积木'">
+              <input
+                type="checkbox"
+                class="st-cw-checkbox"
+                :checked="pack.enabled"
+                @change="store.togglePackEnabled(pack.id)"
+              />
+            </label>
+            <button
+              type="button"
+              class="st-cw-compact-card-trigger"
+              title="点击宽窗查看此积木的正文与快捷指令"
+              @click="openViewPack(pack)"
+            >
+              <span class="st-cw-card-title">{{ pack.name }}</span>
+              <span v-if="isBuiltinPackOutdatedOrCustomized(pack)" class="st-cw-badge st-cw-badge--accent">
+                已定制
+              </span>
+              <span v-else-if="isBuiltinPackId(pack.id)" class="st-cw-badge">内置</span>
+            </button>
+          </div>
+
+          <div class="st-cw-toolbar-row st-cw-shrink-0">
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+              @click="openViewPack(pack)"
+            >
+              查看
+            </button>
+            <button type="button" class="st-cw-btn st-cw-btn--sm" @click="openEditEditor(pack)">
+              编辑
+            </button>
+            <ActionMenu
+              :items="getPackMoreItems(pack, idx)"
+              aria-label="更多积木操作"
+              @select="(id) => handlePackMoreSelect(pack, id)"
+            />
+          </div>
+        </div>
+
+        <p
+          v-if="pack.description"
+          class="st-cw-card-desc st-cw-line-clamp-2 st-cw-clickable"
+          @click="openViewPack(pack)"
+        >
+          {{ pack.description }}
+        </p>
+
+        <div class="st-cw-meta-line">
+          <span>{{ pack.category }}</span>
+          <span>·</span>
+          <span :title="`技术槽位：${pack.placement}`">{{ placementLabel(pack.placement) }}</span>
+          <span>·</span>
+          <span>{{ pack.quickPrompts.length }} 枚快捷指令</span>
+          <span>·</span>
+          <span>{{ pack.content.length }} 字</span>
+        </div>
+      </article>
+    </div>
+
+    <!-- Centered Wide Modal: Read-Only Pack Inspector -->
+    <WideModal
+      :open="Boolean(viewingPack && !editingPack)"
+      :title="`🧱 ${viewingPack?.name ?? ''}`"
+      :subtitle="viewingPack?.description || '提示词积木详情与快捷指令预览'"
+      size="lg"
+      @close="closeModals"
+    >
+      <template v-if="viewingPack" #header-actions>
+        <label class="st-cw-inline-check">
+          <input
+            type="checkbox"
+            class="st-cw-checkbox"
+            :checked="viewingPack.enabled"
+            @change="store.togglePackEnabled(viewingPack.id)"
+          />
+          <span class="st-cw-text-xs">{{ viewingPack.enabled ? '已启用' : '未启用' }}</span>
+        </label>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm"
+          @click="copyPackContent(viewingPack)"
+        >
+          {{ copiedPackId === viewingPack.id ? '已复制 ✓' : '📋 复制正文' }}
+        </button>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+          @click="openEditEditor(viewingPack)"
+        >
+          编辑积木
+        </button>
+      </template>
+
+      <template v-if="viewingPack">
+        <div class="st-cw-toolbar-row st-cw-justify-between st-cw-toolbar-row--wrap st-cw-mb-sm">
+          <div class="st-cw-card-badges">
+            <span class="st-cw-badge">{{ viewingPack.category }}</span>
+            <span class="st-cw-badge st-cw-badge--accent">
+              注入：{{ placementLabel(viewingPack.placement) }}
+            </span>
+            <span class="st-cw-badge">角色：{{ viewingPack.role }}</span>
+            <span class="st-cw-badge">权重 {{ viewingPack.order }}</span>
+            <span class="st-cw-badge">{{ viewingPack.content.length }} 字</span>
+          </div>
+
+          <div
+            v-if="isBuiltinPackOutdatedOrCustomized(viewingPack) && viewingOfficialTemplate"
+            class="st-cw-toolbar-row"
+          >
+            <button
+              type="button"
+              class="st-cw-filter-pill"
+              :class="{ 'st-cw-filter-pill--active': viewingOfficialTab === 'current' }"
+              @click="viewingOfficialTab = 'current'"
+            >
+              当前生效版本
+            </button>
+            <button
+              type="button"
+              class="st-cw-filter-pill"
+              :class="{ 'st-cw-filter-pill--active': viewingOfficialTab === 'official' }"
+              @click="viewingOfficialTab = 'official'"
+            >
+              最新官方原版
+            </button>
+            <TwoStepConfirm
+              label="🔄 重置为官方版"
+              confirm-label="确认重置"
+              variant="warn"
+              @confirm="handleResetBuiltin(viewingPack.id)"
+            />
+          </div>
+        </div>
+
+        <pre class="st-cw-reader-prose">{{
+          viewingOfficialTab === 'official' && viewingOfficialTemplate
+            ? viewingOfficialTemplate.content
+            : viewingPack.content || '（正文为空）'
+        }}</pre>
+
+        <div
+          v-if="(viewingOfficialTab === 'official' && viewingOfficialTemplate ? viewingOfficialTemplate.quickPrompts : viewingPack.quickPrompts).length > 0"
+          class="st-cw-card st-cw-mt-sm"
+        >
+          <strong class="st-cw-text-xs">附带快捷指令</strong>
+          <div class="st-cw-stack-xs">
+            <div
+              v-for="qp in (viewingOfficialTab === 'official' && viewingOfficialTemplate ? viewingOfficialTemplate.quickPrompts : viewingPack.quickPrompts)"
+              :key="qp.id"
+              class="st-cw-pack-capsule-preview"
+            >
+              <div class="st-cw-toolbar-row">
+                <strong>{{ qp.label }}</strong>
+                <span class="st-cw-badge" :class="qp.action === 'send' ? 'st-cw-badge--warn' : 'st-cw-badge--accent'">
+                  {{ qp.action === 'send' ? '⚡ 立即发送' : '✎ 填入输入框' }}
+                </span>
+              </div>
+              <p class="st-cw-card-desc">{{ qp.prompt }}</p>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <template v-if="viewingPack" #footer>
+        <div class="st-cw-toolbar-row st-cw-justify-between st-cw-w-full">
+          <div class="st-cw-toolbar-row">
+            <TwoStepConfirm
+              v-if="isBuiltinPackId(viewingPack.id)"
+              label="重置为默认模板"
+              confirm-label="确认重置"
+              variant="warn"
+              @confirm="handleResetBuiltin(viewingPack.id)"
+            />
+            <TwoStepConfirm
+              label="删除此积木"
+              confirm-label="确认删除"
+              variant="danger"
+              @confirm="
+                store.deletePromptPack(viewingPack.id);
+                closeModals();
+              "
+            />
+          </div>
+          <button type="button" class="st-cw-btn st-cw-btn--sm" @click="closeModals">关闭</button>
+        </div>
+      </template>
+    </WideModal>
+
+    <!-- Centered Wide Modal: Pack Editor -->
+    <WideModal
+      :open="Boolean(editingPack)"
+      title="🧱 编辑提示词积木"
+      subtitle="启用后将按注入位置与排序权重拼入对话请求。"
+      size="xl"
+      :close-on-backdrop="false"
+      @close="closeModals"
+    >
+      <template #header-actions>
+        <button type="button" class="st-cw-btn st-cw-btn--sm" @click="closeModals">取消</button>
+        <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--primary" @click="submitEditor">
+          保存积木
+        </button>
+      </template>
+
+      <template v-if="editingPack">
+        <div v-if="feedbackMessage" class="st-cw-banner st-cw-mb-sm" :class="`st-cw-banner--${feedbackMessage.type}`">
           <span>{{ feedbackMessage.text }}</span>
         </div>
 
@@ -291,7 +606,7 @@ function toggleOfficialPreview(packId: string): void {
                 id="st_cw_pack_content"
                 v-model="editingPack.content"
                 class="st-cw-textarea"
-                rows="8"
+                rows="12"
                 placeholder="输入该提示词积木的系统/指导指令…"
               />
             </div>
@@ -299,19 +614,19 @@ function toggleOfficialPreview(packId: string): void {
         </div>
 
         <!-- Quick-Prompt Capsules Editor -->
-        <div class="st-cw-card">
+        <div class="st-cw-card st-cw-mt-sm">
           <div class="st-cw-toolbar-row st-cw-justify-between">
             <div>
-              <strong>快捷提示词胶囊 ({{ editingPack.quickPrompts.length }})</strong>
-              <p class="st-cw-card-desc">积木启用时，这些胶囊会显示在聊天输入框上方。</p>
+              <strong>附带快捷指令 ({{ editingPack.quickPrompts.length }})</strong>
+              <p class="st-cw-card-desc">积木启用时提供给快捷指令栏；点击默认「填入输入框」，可在快捷栏管理窗中自由固定、隐藏或排序。</p>
             </div>
             <button type="button" class="st-cw-btn st-cw-btn--sm" @click="addCapsuleToDraft">
-              + 添加胶囊
+              + 添加快捷指令
             </button>
           </div>
 
           <div v-if="editingPack.quickPrompts.length === 0" class="st-cw-card-desc">
-            暂未配置快捷胶囊，点击“+ 添加胶囊”自由定制常用指令按钮。
+            暂未配置附带快捷指令。
           </div>
 
           <div
@@ -320,7 +635,7 @@ function toggleOfficialPreview(packId: string): void {
             class="st-cw-capsule-editor-item"
           >
             <div class="st-cw-toolbar-row st-cw-justify-between">
-              <span class="st-cw-badge">胶囊 #{{ idx + 1 }}</span>
+              <span class="st-cw-badge">快捷指令 #{{ idx + 1 }}</span>
               <div class="st-cw-toolbar-row">
                 <button
                   type="button"
@@ -355,8 +670,8 @@ function toggleOfficialPreview(packId: string): void {
               <div class="st-cw-field">
                 <label>点击行为</label>
                 <select v-model="capsule.action" class="st-cw-select">
-                  <option value="fill">填入输入框</option>
-                  <option value="send">立即发送</option>
+                  <option value="fill">✎ 填入输入框（推荐）</option>
+                  <option value="send">⚡ 立即发送</option>
                 </select>
               </div>
 
@@ -372,202 +687,7 @@ function toggleOfficialPreview(packId: string): void {
             </div>
           </div>
         </div>
-      </div>
-    </template>
-
-    <!-- Pack List View -->
-    <template v-else>
-      <PanelToolbar
-        title="🧱 提示词积木"
-        description="管理可复用的写卡指令积木与快捷胶囊；启用的积木会按注入位置拼入每次对话请求。"
-      >
-        <template #actions>
-          <span class="st-cw-badge">
-            已启用 {{ store.enabledPacks.value.length }}/{{ store.config.promptPacks.length }}
-          </span>
-        </template>
-
-        <div class="st-cw-toolbar-row">
-          <button type="button" class="st-cw-btn st-cw-btn--sm st-cw-btn--primary" @click="openCreateEditor">
-            + 新建积木
-          </button>
-          <button type="button" class="st-cw-btn st-cw-btn--sm" @click="triggerImportClick">
-            导入 JSON
-          </button>
-          <button type="button" class="st-cw-btn st-cw-btn--sm" @click="handleExportAll">
-            导出全部
-          </button>
-          <input
-            ref="fileInputEl"
-            type="file"
-            accept=".json,application/json"
-            class="st-cw-sr-only"
-            @change="handleImportFile"
-          />
-        </div>
-
-        <div class="st-cw-toolbar-row">
-          <input
-            v-model="searchQuery"
-            class="st-cw-input st-cw-flex-1"
-            type="search"
-            placeholder="搜索积木名称、分类或正文…"
-          />
-          <select
-            v-model="placementFilter"
-            class="st-cw-select st-cw-select--auto"
-            aria-label="按注入位置筛选"
-          >
-            <option value="all">全部位置</option>
-            <option value="before_history">历史前</option>
-            <option value="after_history">历史后</option>
-            <option value="post_user">用户输入后</option>
-          </select>
-        </div>
-      </PanelToolbar>
-
-      <div class="st-cw-panel-scroll">
-        <div v-if="feedbackMessage" class="st-cw-banner" :class="`st-cw-banner--${feedbackMessage.type}`">
-          <span>{{ feedbackMessage.text }}</span>
-        </div>
-
-        <div v-if="filteredPacks.length === 0" class="st-cw-empty-state">
-          <h3>没有匹配的提示词积木</h3>
-          <p>可清除筛选条件，或点击上方「+ 新建积木」创建自定义指令包。</p>
-        </div>
-
-        <article
-          v-for="(pack, idx) in filteredPacks"
-          :key="pack.id"
-          class="st-cw-card"
-          :class="{ 'st-cw-card--active': pack.enabled }"
-        >
-          <div class="st-cw-card-head">
-            <label class="st-cw-card-title-row st-cw-clickable">
-              <input
-                type="checkbox"
-                class="st-cw-checkbox"
-                :checked="pack.enabled"
-                @change="store.togglePackEnabled(pack.id)"
-              />
-              <span class="st-cw-card-title">{{ pack.name }}</span>
-            </label>
-
-            <div class="st-cw-toolbar-row">
-              <button
-                type="button"
-                class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-                title="上移排序"
-                :disabled="idx === 0"
-                @click="store.movePromptPackOrder(pack.id, 'up')"
-              >
-                ↑
-              </button>
-              <button
-                type="button"
-                class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-                title="下移排序"
-                :disabled="idx === filteredPacks.length - 1"
-                @click="store.movePromptPackOrder(pack.id, 'down')"
-              >
-                ↓
-              </button>
-              <button type="button" class="st-cw-btn st-cw-btn--sm" @click="openEditEditor(pack)">
-                编辑
-              </button>
-            </div>
-          </div>
-
-          <p v-if="pack.description" class="st-cw-card-desc">{{ pack.description }}</p>
-
-          <div class="st-cw-card-badges">
-            <span class="st-cw-badge">{{ pack.category }}</span>
-            <span class="st-cw-badge st-cw-badge--accent" :title="`技术槽位：${pack.placement}`">
-              {{ placementLabel(pack.placement) }}
-            </span>
-            <span class="st-cw-badge">{{ pack.role }}</span>
-            <span class="st-cw-badge">权重 {{ pack.order }}</span>
-            <span class="st-cw-badge st-cw-badge--success">胶囊 {{ pack.quickPrompts.length }}</span>
-            <span v-if="isBuiltinPackId(pack.id)" class="st-cw-badge st-cw-badge--warn">内置模板</span>
-            <span
-              v-if="isBuiltinPackOutdatedOrCustomized(pack)"
-              class="st-cw-badge st-cw-badge--accent"
-              title="你的定制内容已 100% 保留；可查看最新官方版或按需一键同步重置"
-            >
-              已定制 / 可对照官方新版
-            </span>
-          </div>
-
-          <div
-            v-if="previewOfficialPackId === pack.id && getBuiltinPromptPackById(pack.id)"
-            class="st-cw-official-preview"
-          >
-            <div class="st-cw-toolbar-row st-cw-justify-between st-cw-mb-sm">
-              <strong>
-                📄 最新官方版：{{ getBuiltinPromptPackById(pack.id)!.name }}
-                <small class="st-cw-card-desc">
-                  ({{ placementLabel(getBuiltinPromptPackById(pack.id)!.placement) }} · 权重
-                  {{ getBuiltinPromptPackById(pack.id)!.order }} · 胶囊
-                  {{ getBuiltinPromptPackById(pack.id)!.quickPrompts.length }})
-                </small>
-              </strong>
-              <div class="st-cw-toolbar-row">
-                <TwoStepConfirm
-                  label="🔄 同步重置为官方版"
-                  confirm-label="确认重置"
-                  variant="warn"
-                  @confirm="handleResetBuiltin(pack.id)"
-                />
-                <button
-                  type="button"
-                  class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-                  @click="previewOfficialPackId = null"
-                >
-                  收起
-                </button>
-              </div>
-            </div>
-            <pre class="st-cw-preview-item-body">{{ getBuiltinPromptPackById(pack.id)!.content }}</pre>
-          </div>
-
-          <div class="st-cw-toolbar-row st-cw-justify-end">
-            <button
-              v-if="isBuiltinPackOutdatedOrCustomized(pack)"
-              type="button"
-              class="st-cw-btn st-cw-btn--sm"
-              @click="toggleOfficialPreview(pack.id)"
-            >
-              {{ previewOfficialPackId === pack.id ? '收起官方版' : '📄 查看官方版' }}
-            </button>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-              @click="handleExportSingle(pack)"
-            >
-              导出
-            </button>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-              @click="store.duplicatePromptPack(pack.id)"
-            >
-              复制
-            </button>
-            <TwoStepConfirm
-              v-if="isBuiltinPackId(pack.id)"
-              label="重置默认"
-              confirm-label="确认重置"
-              variant="warn"
-              @confirm="handleResetBuiltin(pack.id)"
-            />
-            <TwoStepConfirm
-              label="删除"
-              confirm-label="确认删除"
-              @confirm="store.deletePromptPack(pack.id)"
-            />
-          </div>
-        </article>
-      </div>
-    </template>
+      </template>
+    </WideModal>
   </section>
 </template>

@@ -35,6 +35,23 @@ onMounted(() => {
 
 const currentBoundAvatar = computed(() => props.store.activeThread.value.boundCard?.avatar ?? null);
 
+const isCurrentThreadBlankUnbound = computed(
+  () => !currentBoundAvatar.value && props.store.activeThread.value.messages.length === 0,
+);
+
+const threadCountByAvatar = computed(() => {
+  const map = new Map<string, number>();
+  for (const t of props.store.threadsIndex.threads) {
+    if (!t.boundCardAvatar) continue;
+    map.set(t.boundCardAvatar, (map.get(t.boundCardAvatar) ?? 0) + 1);
+  }
+  return map;
+});
+
+function getCardThreadCount(avatar: string): number {
+  return threadCountByAvatar.value.get(avatar) ?? 0;
+}
+
 const filteredCharacters = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
   if (!q) return characters.value.slice(0, 120);
@@ -157,32 +174,79 @@ async function handleUnbind(): Promise<void> {
           <span>{{ errorMsg }}</span>
         </div>
 
+        <div v-if="activeMode === 'existing'" class="st-cw-banner st-cw-banner--info">
+          <span>
+            💡 工作台里的写卡对话完全独立保存（同一角色卡支持多个写卡对话），绝不会修改或干扰酒馆正常的 RP 聊天存档。
+          </span>
+        </div>
+
         <!-- Quick-bind currently active host character -->
         <div
           v-if="activeMode === 'existing' && store.activeHostCharacter.value"
-          class="st-cw-banner st-cw-banner--info"
+          class="st-cw-picker-host-bar"
         >
           <div>
             <strong>酒馆当前打开的角色：</strong>{{ store.activeHostCharacter.value.name }}
             <span class="st-cw-mono-hint">({{ store.activeHostCharacter.value.avatar }})</span>
+            <span class="st-cw-badge st-cw-ml-xs">
+              {{
+                getCardThreadCount(store.activeHostCharacter.value.avatar) > 0
+                  ? `已有 ${getCardThreadCount(store.activeHostCharacter.value.avatar)} 个写卡对话`
+                  : '尚未建写卡对话'
+              }}
+            </span>
           </div>
           <div class="st-cw-toolbar-row">
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-              :disabled="isSubmitting || store.activeHostCharacter.value.avatar === currentBoundAvatar"
-              @click="handleBindCurrentThread(store.activeHostCharacter.value!)"
-            >
-              在当前对话绑定
-            </button>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm"
-              :disabled="isSubmitting"
-              @click="handleSwitchCardThread(store.activeHostCharacter.value!)"
-            >
-              打开该卡的写卡对话
-            </button>
+            <template v-if="store.activeHostCharacter.value.avatar === currentBoundAvatar">
+              <button type="button" class="st-cw-btn st-cw-btn--sm" disabled>
+                当前对话已绑定
+              </button>
+            </template>
+            <template v-else-if="isCurrentThreadBlankUnbound">
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                :disabled="isSubmitting"
+                title="将当前空白写卡对话绑定到这张角色卡"
+                @click="handleBindCurrentThread(store.activeHostCharacter.value!)"
+              >
+                绑定此卡开始写卡
+              </button>
+              <button
+                v-if="getCardThreadCount(store.activeHostCharacter.value.avatar) > 0"
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                :disabled="isSubmitting"
+                title="切换到工作台内该卡最近一次写卡对话"
+                @click="handleSwitchCardThread(store.activeHostCharacter.value!)"
+              >
+                打开已有写卡对话 ({{ getCardThreadCount(store.activeHostCharacter.value.avatar) }})
+              </button>
+            </template>
+            <template v-else>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                :disabled="isSubmitting"
+                title="保留当前写卡聊天记录，仅将目标角色卡改绑为这张卡"
+                @click="handleBindCurrentThread(store.activeHostCharacter.value!)"
+              >
+                在当前对话改绑
+              </button>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                :disabled="isSubmitting"
+                title="切到或新建该卡在工作台里的专属写卡对话，不混入当前聊天记录"
+                @click="handleSwitchCardThread(store.activeHostCharacter.value!)"
+              >
+                {{
+                  getCardThreadCount(store.activeHostCharacter.value.avatar) > 0
+                    ? '切到该卡写卡对话'
+                    : '新建该卡专属对话'
+                }}
+              </button>
+            </template>
           </div>
         </div>
 
@@ -206,7 +270,19 @@ async function handleUnbind(): Promise<void> {
               :class="{ 'st-cw-picker-item--active': ch.avatar === currentBoundAvatar }"
             >
               <div class="st-cw-picker-info">
-                <div class="st-cw-card-title">{{ ch.name }}</div>
+                <div class="st-cw-card-title-row">
+                  <span class="st-cw-card-title">{{ ch.name }}</span>
+                  <span
+                    class="st-cw-badge"
+                    :class="getCardThreadCount(ch.avatar) > 0 ? 'st-cw-badge--accent' : ''"
+                  >
+                    {{
+                      getCardThreadCount(ch.avatar) > 0
+                        ? `已有 ${getCardThreadCount(ch.avatar)} 个写卡对话`
+                        : '尚未写卡'
+                    }}
+                  </span>
+                </div>
                 <div class="st-cw-card-desc">
                   <span class="st-cw-mono-hint">{{ ch.avatar }}</span>
                   <span v-if="ch.creator"> · 作者：{{ ch.creator }}</span>
@@ -216,24 +292,54 @@ async function handleUnbind(): Promise<void> {
                 </div>
               </div>
 
-              <!-- Strictly 2 actions per Phase 6 §2 -->
+              <!-- Clarified actions based on current thread state -->
               <div class="st-cw-toolbar-row st-cw-shrink-0">
-                <button
-                  type="button"
-                  class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
-                  :disabled="isSubmitting || ch.avatar === currentBoundAvatar"
-                  @click="handleBindCurrentThread(ch)"
-                >
-                  {{ ch.avatar === currentBoundAvatar ? '当前已绑定' : '在当前对话绑定' }}
-                </button>
-                <button
-                  type="button"
-                  class="st-cw-btn st-cw-btn--sm"
-                  :disabled="isSubmitting"
-                  @click="handleSwitchCardThread(ch)"
-                >
-                  打开该卡的写卡对话
-                </button>
+                <template v-if="ch.avatar === currentBoundAvatar">
+                  <button type="button" class="st-cw-btn st-cw-btn--sm" disabled>
+                    当前对话已绑定
+                  </button>
+                </template>
+                <template v-else-if="isCurrentThreadBlankUnbound">
+                  <button
+                    type="button"
+                    class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                    :disabled="isSubmitting"
+                    title="将当前空白写卡对话绑定到这张角色卡"
+                    @click="handleBindCurrentThread(ch)"
+                  >
+                    绑定此卡开始写卡
+                  </button>
+                  <button
+                    v-if="getCardThreadCount(ch.avatar) > 0"
+                    type="button"
+                    class="st-cw-btn st-cw-btn--sm"
+                    :disabled="isSubmitting"
+                    title="切换到工作台内该卡最近一次写卡对话"
+                    @click="handleSwitchCardThread(ch)"
+                  >
+                    打开已有对话 ({{ getCardThreadCount(ch.avatar) }})
+                  </button>
+                </template>
+                <template v-else>
+                  <button
+                    type="button"
+                    class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                    :disabled="isSubmitting"
+                    title="保留当前写卡聊天记录，仅将目标角色卡改绑为这张卡"
+                    @click="handleBindCurrentThread(ch)"
+                  >
+                    在当前对话改绑
+                  </button>
+                  <button
+                    type="button"
+                    class="st-cw-btn st-cw-btn--sm"
+                    :disabled="isSubmitting"
+                    title="切到或新建该卡在工作台里的专属写卡对话，不混入当前聊天记录"
+                    @click="handleSwitchCardThread(ch)"
+                  >
+                    {{ getCardThreadCount(ch.avatar) > 0 ? '切到该卡写卡对话' : '新建该卡专属对话' }}
+                  </button>
+                </template>
               </div>
             </div>
           </div>

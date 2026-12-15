@@ -37,13 +37,13 @@ const BUILTIN_PACK_TEMPLATES: readonly PromptPack[] = [
         id: 'qp_doc_extract',
         label: '📑 分轨拆解参考资料',
         prompt: '请先调 <cw_read> 查阅 doc_extract 手册，对我提供的参考资料按世界观/人物因果/开局时间线三轨拆卡，并用三态证据标定待确认项。',
-        action: 'send',
+        action: 'fill',
       },
       {
         id: 'qp_consistency',
         label: '🔍 设定逻辑体检',
         prompt: '请审视目前讨论的角色与世界观设定，指出可能存在的逻辑矛盾、动静混淆或扁平点，并给出具体强化方案。',
-        action: 'send',
+        action: 'fill',
       },
     ],
     builtin: true,
@@ -97,13 +97,13 @@ const BUILTIN_PACK_TEMPLATES: readonly PromptPack[] = [
         id: 'qp_wb_split',
         label: '📚 全槽位拆分为世界书',
         prompt: '请将上方敲定的设定拆分为 SillyTavern 主世界书条目方案（含 position 0~7 槽位、整十数 order、蓝绿灯策略、主次词逻辑、sticky 与双防递归配置）。',
-        action: 'send',
+        action: 'fill',
       },
       {
         id: 'qp_wb_keywords',
         label: '🎯 校准绿灯关键词与防递归',
         prompt: '请先查阅当前主世界书条目，排查死键、伪蓝灯泛词、漏开 selective 或误填 scanDepth:0 的隐患，并在改卡模式下给出修复提案。',
-        action: 'send',
+        action: 'fill',
       },
       {
         id: 'qp_wb_compress',
@@ -273,7 +273,7 @@ const BUILTIN_PACK_TEMPLATES: readonly PromptPack[] = [
         id: 'qp_mvu_migrate_legacy',
         label: '🔄 老卡 [InitVar] 迁移',
         prompt: '请先查阅当前角色卡的 `[InitVar]` 条目与现有脚本/正则，将旧版变量结构平滑迁移为现代 MVU_ZOD 四条目标准体系（Schema 脚本 + YAML [InitVar] + 状态列表 + 更新规则 + 输出格式 + 必要局部正则），并在改卡模式下输出 `<cw_patch>` 提案。',
-        action: 'send',
+        action: 'fill',
       },
       {
         id: 'qp_mvu_fix_paths',
@@ -451,7 +451,7 @@ const BUILTIN_PACK_TEMPLATES: readonly PromptPack[] = [
         id: 'qp_micro_ui_audit',
         label: '🛡️ 排查定界符与数据岛安全',
         prompt: '请先查阅当前卡级局部正则与相关世界书条目，排查泛用标签撞车、未用 text/plain 数据岛、vh 高度或 $1 吞字风险并给出最小修复提案。',
-        action: 'send',
+        action: 'fill',
       },
     ],
     builtin: true,
@@ -484,7 +484,7 @@ const BUILTIN_PACK_TEMPLATES: readonly PromptPack[] = [
         id: 'qp_full_review_run',
         label: '🔎 启动全卡六维深度审阅',
         prompt: '请先通过 <cw_read> 批量读取当前绑定卡的关键世界书条目、开场白、卡级脚本与局部正则原文，按六大维度分级汇报排查结论（每条标明 uid/名称并引用原句）。',
-        action: 'send',
+        action: 'fill',
       },
       {
         id: 'qp_full_review_patch',
@@ -512,7 +512,7 @@ const BUILTIN_PACK_TEMPLATES: readonly PromptPack[] = [
         id: 'qp_copy_block',
         label: '📦 整理为代码块',
         prompt: '请将刚才定稿的内容整理为干净、可直接复制使用的代码块，并附简短改动说明。',
-        action: 'send',
+        action: 'fill',
       },
     ],
     builtin: true,
@@ -565,15 +565,30 @@ export function getBuiltinPromptPackById(id: string): PromptPack | null {
   return found ? clonePack(found) : null;
 }
 
-// Snapshots of factory settings in 90af09e, 9aa877f and ca892e5.
+// Snapshots of factory settings in 90af09e, 9aa877f, ca892e5, and v0.5.0/v0.6.0 (pre-fill-default).
 // Keep capsule order, but ignore property order and the user's enable/sort preferences.
 const LEGACY_FACTORY_SIGNATURES: Readonly<Record<string, readonly string[]>> = {
-  builtin_card_architect: ['b6ac0eeb7a6a608004d113b6b0c123047411137c15dd249176a9ae43decfb3c4'],
-  builtin_worldbook_spec: ['de4e50e05a10b467fbac08f86787569ae44914963f237d7ba673a93f1fa2405b'],
+  builtin_card_architect: [
+    'b6ac0eeb7a6a608004d113b6b0c123047411137c15dd249176a9ae43decfb3c4',
+    '9e58deb7719ead266500b5858587146543048919b68e27c1313f607f9251365a',
+  ],
+  builtin_worldbook_spec: [
+    'de4e50e05a10b467fbac08f86787569ae44914963f237d7ba673a93f1fa2405b',
+    'db5107189f468c14c00ecac379f76f008e64d5389e4d7a402a2b8b97716d6c31',
+  ],
   builtin_mvu_widget_spec: ['d90657fed3f01ef5c5b3d2165448fabd6b6f1be842b1e69100e6fd3520b8cd1c'],
-  builtin_output_format_guard: ['32a8024858886c0557aa96ae708ffd9603722e71f98f3ea1beee44f2c1b5ef4c'],
-  builtin_mvu_zod_workflow: ['7f8c839b7d9bf846cfde32909817b5cee06511abf7d8b37f6b351e78df0f6e79', 'e3ff444407f6f981e238ee6be1d242e72097a4293b58583870e2c6e0a235eef3'],
+  builtin_output_format_guard: [
+    '32a8024858886c0557aa96ae708ffd9603722e71f98f3ea1beee44f2c1b5ef4c',
+    '8a8a3e29f54d5ea6ebc4bc7e5cea3a03811d16498c8877054e6ee102da9ff7b9',
+  ],
+  builtin_mvu_zod_workflow: [
+    '7f8c839b7d9bf846cfde32909817b5cee06511abf7d8b37f6b351e78df0f6e79',
+    'e3ff444407f6f981e238ee6be1d242e72097a4293b58583870e2c6e0a235eef3',
+    '3584be950421bf57431cc2022687f1b1c5d6ee5cf736ae1e75fb70b40fcbfeec',
+  ],
   builtin_status_bar_studio: ['cf4c689789e2c5e72c6671332a0b96c824988e41c5eae27212d2f216be60b1e5'],
+  builtin_micro_ui_studio: ['6ff06f8948d5ea11c990943620670c280a91cae37d1f43659232f35ee9627a17'],
+  builtin_full_card_review: ['8aa06ae385277bd1b92640cfbf1c9328220596789d33210cddc61511a4e6fb4d'],
 };
 
 function templateFields(pack: PromptPack): string {

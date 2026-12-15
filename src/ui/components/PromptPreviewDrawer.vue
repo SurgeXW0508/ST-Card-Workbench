@@ -19,6 +19,36 @@ const previewStage = ref<PromptPreviewStage>('processed');
 const pendingFullCompatConfirm = ref(false);
 const expandedItems = reactive<Record<number, boolean>>({});
 
+type DrawerSectionKey = 'drawer_sources' | 'drawer_compat' | 'drawer_preview';
+
+const DEFAULT_SECTION_COLLAPSED: Record<DrawerSectionKey, boolean> = {
+  drawer_sources: false,
+  drawer_compat: true,
+  drawer_preview: true,
+};
+
+function isDrawerSectionOpen(key: DrawerSectionKey): boolean {
+  const stored = props.store.uiPrefs.collapsedSections[key];
+  if (typeof stored === 'boolean') {
+    return !stored;
+  }
+  return !DEFAULT_SECTION_COLLAPSED[key];
+}
+
+function handleDrawerSectionToggle(key: DrawerSectionKey, event: Event): void {
+  const el = event.target as HTMLDetailsElement | null;
+  if (!el) return;
+  const nextCollapsed = !el.open;
+  if (props.store.uiPrefs.collapsedSections[key] !== nextCollapsed) {
+    props.store.setSectionCollapsed(key, nextCollapsed);
+  }
+}
+
+function openPreviewDirectly(): void {
+  isDrawerOpen.value = true;
+  props.store.setSectionCollapsed('drawer_preview', false);
+}
+
 const COMPAT_LABELS: Record<CompatLevel, string> = {
   isolated: '隔离',
   standard: '标准',
@@ -166,49 +196,63 @@ function sourceBadgeClass(badge: string): string {
 
 <template>
   <div class="st-cw-summary-wrap">
-    <!-- Strictly 4 summary pills per Phase 6 §4.2 -->
-    <button
-      type="button"
-      class="st-cw-summary-bar"
-      :aria-expanded="isDrawerOpen"
-      @click="isDrawerOpen = !isDrawerOpen"
-    >
-      <div class="st-cw-summary-pills">
-        <span
-          class="st-cw-badge"
-          :class="store.missingNamedPreset.value ? 'st-cw-badge--warn' : 'st-cw-badge--accent'"
-          :title="store.resolvedPresetName.value ? `当前预设：${store.resolvedPresetName.value}` : '预设条目复用状态'"
-        >
-          {{ presetSummaryLabel }}
-        </span>
-        <span class="st-cw-badge st-cw-badge--success" title="当前启用的提示词积木数">
-          积木 {{ store.enabledPacks.value.length }}
-        </span>
-        <span
-          class="st-cw-badge"
-          :class="store.activeCompatLevel.value === 'full' ? 'st-cw-badge--warn' : ''"
-          title="本对话宿主兼容级别（隔离 / 标准 / 完整）"
-        >
-          兼容：{{ compatSummaryLabel }}
-        </span>
-        <span
-          class="st-cw-badge"
-          :class="{
-            'st-cw-badge--danger': store.assembledPreview.value.metrics.isOverLimit,
-            'st-cw-badge--warn': store.assembledPreview.value.metrics.isNearLimit,
-          }"
-          title="预计输入 Token / 可用输入预算（超 90% 标黄，超限拦截）"
-        >
-          {{ tokenSummaryLabel }}
-        </span>
-      </div>
-      <span class="st-cw-badge">{{ isDrawerOpen ? '收起 ▲' : '展开 ▼' }}</span>
-    </button>
+    <!-- Strictly 4 summary pills per Phase 6 §4.2 + direct Preview jump -->
+    <div class="st-cw-summary-bar-row">
+      <button
+        type="button"
+        class="st-cw-summary-bar"
+        :aria-expanded="isDrawerOpen"
+        @click="isDrawerOpen = !isDrawerOpen"
+      >
+        <div class="st-cw-summary-pills">
+          <span
+            class="st-cw-badge"
+            :class="store.missingNamedPreset.value ? 'st-cw-badge--warn' : 'st-cw-badge--accent'"
+            :title="store.resolvedPresetName.value ? `当前预设：${store.resolvedPresetName.value}` : '预设条目复用状态'"
+          >
+            {{ presetSummaryLabel }}
+          </span>
+          <span class="st-cw-badge st-cw-badge--success" title="当前启用的提示词积木数">
+            积木 {{ store.enabledPacks.value.length }}
+          </span>
+          <span
+            class="st-cw-badge"
+            :class="store.activeCompatLevel.value === 'full' ? 'st-cw-badge--warn' : ''"
+            title="本对话宿主兼容级别（隔离 / 标准 / 完整）"
+          >
+            兼容：{{ compatSummaryLabel }}
+          </span>
+          <span
+            class="st-cw-badge"
+            :class="{
+              'st-cw-badge--danger': store.assembledPreview.value.metrics.isOverLimit,
+              'st-cw-badge--warn': store.assembledPreview.value.metrics.isNearLimit,
+            }"
+            title="预计输入 Token / 可用输入预算（超 90% 标黄，超限拦截）"
+          >
+            {{ tokenSummaryLabel }}
+          </span>
+        </div>
+        <span class="st-cw-badge">{{ isDrawerOpen ? '收起 ▲' : '展开 ▼' }}</span>
+      </button>
+      <button
+        type="button"
+        class="st-cw-btn st-cw-btn--sm st-cw-summary-preview-btn"
+        title="直接展开发送前提示词预览"
+        @click="openPreviewDirectly"
+      >
+        👁 预览
+      </button>
+    </div>
 
-    <!-- 3 Collapsible Sections per Phase 6 §4.2 -->
+    <!-- 3 Collapsible Sections per Phase 6 §4.2 (persisted via uiPrefs.collapsedSections) -->
     <div v-if="isDrawerOpen" class="st-cw-summary-drawer">
       <!-- Section 1: 提示词来源 -->
-      <details class="st-cw-drawer-section" open>
+      <details
+        class="st-cw-drawer-section"
+        :open="isDrawerSectionOpen('drawer_sources')"
+        @toggle="handleDrawerSectionToggle('drawer_sources', $event)"
+      >
         <summary class="st-cw-drawer-section-summary">
           <span>1. 提示词来源</span>
           <span class="st-cw-text-xs st-cw-text-muted">
@@ -267,7 +311,11 @@ function sourceBadgeClass(badge: string): string {
       </details>
 
       <!-- Section 2: 本对话兼容级别 -->
-      <details class="st-cw-drawer-section">
+      <details
+        class="st-cw-drawer-section"
+        :open="isDrawerSectionOpen('drawer_compat')"
+        @toggle="handleDrawerSectionToggle('drawer_compat', $event)"
+      >
         <summary class="st-cw-drawer-section-summary">
           <span>2. 本对话兼容级别</span>
           <span class="st-cw-text-xs st-cw-text-muted">当前：{{ compatSummaryLabel }}</span>
@@ -339,7 +387,11 @@ function sourceBadgeClass(badge: string): string {
       </details>
 
       <!-- Section 3: 发送预览 -->
-      <details class="st-cw-drawer-section">
+      <details
+        class="st-cw-drawer-section"
+        :open="isDrawerSectionOpen('drawer_preview')"
+        @toggle="handleDrawerSectionToggle('drawer_preview', $event)"
+      >
         <summary class="st-cw-drawer-section-summary">
           <span>3. 发送预览 ({{ store.assembledPreview.value.items.length }} 段)</span>
           <span class="st-cw-text-xs st-cw-text-muted">

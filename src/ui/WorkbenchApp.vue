@@ -140,6 +140,9 @@ function handleViewportChange(ev?: MediaQueryListEvent): void {
 function handleKeydown(ev: KeyboardEvent): void {
   if (ev.key !== 'Escape') return;
   if (props.store.isMinimizedPill.value) return;
+  if (typeof document !== 'undefined' && document.querySelector('dialog.st-cw-wide-dialog[open]')) {
+    return;
+  }
   if (showCardPicker.value) {
     showCardPicker.value = false;
     return;
@@ -225,6 +228,17 @@ onBeforeUnmount(() => {
 const isDualPane = computed(
   () => !isMobileViewport.value && props.store.layoutMode.value === 'full',
 );
+
+const isRightPaneCollapsed = computed(
+  () => isDualPane.value && props.store.uiPrefs.collapsedPane === 'right',
+);
+
+function toggleFocusDiscussionMode(): void {
+  if (!isDualPane.value) return;
+  props.store.updateUiPrefs({
+    collapsedPane: isRightPaneCollapsed.value ? 'none' : 'right',
+  });
+}
 
 // Lazy activation + v-show keep-alive for Assets/Diff/Preview/Audition tabs
 const hasOpenedAssetsPane = ref(false);
@@ -484,6 +498,9 @@ function openTab(tab: WorkbenchTab, configSub?: ConfigSubTab): void {
   }
   if (isDualPane.value) {
     if (tab !== 'chat') {
+      if (props.store.uiPrefs.collapsedPane === 'right') {
+        props.store.updateUiPrefs({ collapsedPane: 'none' });
+      }
       activeRightTab.value = tab;
     }
   } else {
@@ -698,6 +715,22 @@ const boundCardLabel = computed(() => {
             @click="store.setMinimizedPill(true)"
           >
             ↩ 返回试演
+          </button>
+
+          <button
+            v-if="isDualPane"
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :class="{ 'st-cw-btn--primary': isRightPaneCollapsed }"
+            :aria-pressed="isRightPaneCollapsed"
+            :title="
+              isRightPaneCollapsed
+                ? '恢复右侧资产、提案、预览、试演与设置面板'
+                : '一键折叠右侧面板，让对话区全屏铺开专注讨论'
+            "
+            @click="toggleFocusDiscussionMode"
+          >
+            {{ isRightPaneCollapsed ? '◫ 展开工作区' : '◧ 专注对话' }}
           </button>
 
           <ActionMenu

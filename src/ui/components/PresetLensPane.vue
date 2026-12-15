@@ -18,6 +18,8 @@ type PresetFilterKind = 'all' | 'selected' | 'original_enabled' | 'macro_or_ejs'
 const searchQuery = ref('');
 const activeFilter = ref<PresetFilterKind>('all');
 const expandedPreview = reactive<Record<string, boolean>>({});
+/** Explicit user open/close overrides keyed by `<presetName>::<groupId>` */
+const groupOpenOverrides = reactive<Record<string, boolean>>({});
 
 const macroStatusByEntryId = computed(() => {
   const map = new Map<string, string>();
@@ -72,6 +74,50 @@ const filteredGroups = computed(() => {
   return out;
 });
 
+function groupKey(groupId: string): string {
+  return `${props.store.resolvedPresetName.value || '__none__'}::${groupId}`;
+}
+
+/**
+ * Default fold rule (user preference):
+ * - Searching or filtering by "已选" auto-expands matching groups.
+ * - Explicit user toggle overrides take priority.
+ * - Otherwise: groups with >= 1 selected entry expand by default; unselected groups collapse by default.
+ */
+function isGroupExpanded(bucket: { group: PresetEntryGroup; selectedInGroup: number }): boolean {
+  if (searchQuery.value.trim().length > 0 || activeFilter.value === 'selected') {
+    return true;
+  }
+  const key = groupKey(bucket.group.id);
+  const override = groupOpenOverrides[key];
+  if (typeof override === 'boolean') {
+    return override;
+  }
+  return bucket.selectedInGroup > 0;
+}
+
+function handleGroupToggleEvent(groupId: string, event: Event): void {
+  if (searchQuery.value.trim().length > 0 || activeFilter.value === 'selected') {
+    return;
+  }
+  const el = event.target as HTMLDetailsElement | null;
+  if (!el) return;
+  groupOpenOverrides[groupKey(groupId)] = el.open;
+}
+
+const allGroupsExpanded = computed(
+  () =>
+    filteredGroups.value.length > 0 &&
+    filteredGroups.value.every((bucket) => isGroupExpanded(bucket)),
+);
+
+function toggleAllGroups(): void {
+  const expand = !allGroupsExpanded.value;
+  for (const bucket of filteredGroups.value) {
+    groupOpenOverrides[groupKey(bucket.group.id)] = expand;
+  }
+}
+
 function handleToggleGroup(group: PresetEntryGroup): void {
   if (group.selectableIds.length === 0) return;
   const nextIds = computeGroupToggleSelection(
@@ -109,7 +155,7 @@ function getMacroBadgeLabel(item: PresetGroupItem): string | null {
   <section class="st-cw-panel">
     <PanelToolbar
       title="预设条目"
-      description="从酒馆预设按组挑选要复用的提示词条目（只读投影，绝不修改磁盘预设；模型与参数始终跟随当前连接）。"
+      description="从酒馆预设按组挑选要复用的提示词条目（完全隔离 · 只读投影，绝不修改磁盘上的原酒馆预设）。"
     >
       <div v-if="store.missingNamedPreset.value" class="st-cw-banner st-cw-banner--warn">
         <span>
@@ -166,8 +212,8 @@ function getMacroBadgeLabel(item: PresetGroupItem): string | null {
         </div>
       </div>
 
-      <div class="st-cw-toolbar-row st-cw-justify-between">
-        <div class="st-cw-toolbar-row">
+      <div class="st-cw-toolbar-row st-cw-justify-between st-cw-toolbar-row--wrap">
+        <div class="st-cw-toolbar-row st-cw-toolbar-row--wrap">
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
@@ -193,9 +239,20 @@ function getMacroBadgeLabel(item: PresetGroupItem): string | null {
           </button>
         </div>
 
-        <span class="st-cw-badge st-cw-badge--accent">
-          已选 {{ store.retainedPresetEntryCount.value }} / {{ store.selectablePresetEntryCount.value }}
-        </span>
+        <div class="st-cw-toolbar-row">
+          <button
+            v-if="filteredGroups.length > 0"
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+            :aria-expanded="allGroupsExpanded"
+            @click="toggleAllGroups"
+          >
+            {{ allGroupsExpanded ? '全部折叠' : '全部展开' }}
+          </button>
+          <span class="st-cw-badge st-cw-badge--accent">
+            已选 {{ store.retainedPresetEntryCount.value }} / {{ store.selectablePresetEntryCount.value }}
+          </span>
+        </div>
       </div>
 
       <div class="st-cw-wi-filters" role="group" aria-label="预设条目筛选">
@@ -264,21 +321,28 @@ function getMacroBadgeLabel(item: PresetGroupItem): string | null {
         v-for="bucket in filteredGroups"
         :key="bucket.group.id"
         class="st-cw-preset-group"
-        open
+        :class="{ 'st-cw-preset-group--has-selected': bucket.selectedInGroup > 0 }"
+        :open="isGroupExpanded(bucket)"
+        @toggle="handleGroupToggleEvent(bucket.group.id, $event)"
       >
         <summary class="st-cw-preset-group-head">
-          <label class="st-cw-inline-check" @click.stop>
-            <input
-              type="checkbox"
-              class="st-cw-checkbox"
-              :disabled="bucket.group.selectableIds.length === 0"
-              :checked="bucket.tristate === 'checked'"
-              :indeterminate.prop="bucket.tristate === 'indeterminate'"
-              @change="handleToggleGroup(bucket.group)"
-            />
-            <strong class="st-cw-preset-group-title">{{ bucket.group.title }}</strong>
-          </label>
-          <span class="st-cw-badge">
+          <div class="st-cw-preset-group-left">
+            <label class="st-cw-inline-check" @click.stop>
+              <input
+                type="checkbox"
+                class="st-cw-checkbox"
+                :disabled="bucket.group.selectableIds.length === 0"
+                :checked="bucket.tristate === 'checked'"
+                :indeterminate.prop="bucket.tristate === 'indeterminate'"
+                @change="handleToggleGroup(bucket.group)"
+              />
+              <strong class="st-cw-preset-group-title">{{ bucket.group.title }}</strong>
+            </label>
+          </div>
+          <span
+            class="st-cw-badge"
+            :class="bucket.selectedInGroup > 0 ? 'st-cw-badge--accent' : ''"
+          >
             {{ bucket.selectedInGroup }} / {{ bucket.group.selectableIds.length }}
           </span>
         </summary>
@@ -287,14 +351,17 @@ function getMacroBadgeLabel(item: PresetGroupItem): string | null {
           <article
             v-for="item in bucket.visibleItems"
             :key="item.entry.id"
-            class="st-cw-card"
+            class="st-cw-card st-cw-preset-item"
             :class="{
-              'st-cw-card--active': item.isSelectable && store.selectedPresetPromptIds.value.has(item.entry.id),
+              'st-cw-card--active st-cw-preset-item--selected':
+                item.isSelectable && store.selectedPresetPromptIds.value.has(item.entry.id),
+              'st-cw-preset-item--unselected':
+                item.isSelectable && !store.selectedPresetPromptIds.value.has(item.entry.id),
               'st-cw-card--muted': !item.isSelectable,
             }"
           >
             <div class="st-cw-card-head">
-              <label class="st-cw-inline-check st-cw-card-title-row">
+              <label class="st-cw-inline-check st-cw-card-title-row st-cw-clickable">
                 <input
                   type="checkbox"
                   class="st-cw-checkbox"
@@ -303,6 +370,12 @@ function getMacroBadgeLabel(item: PresetGroupItem): string | null {
                   @change="store.togglePresetPrompt(item.entry.id)"
                 />
                 <span class="st-cw-card-title">{{ item.entry.name }}</span>
+                <span
+                  v-if="item.isSelectable && store.selectedPresetPromptIds.value.has(item.entry.id)"
+                  class="st-cw-badge st-cw-badge--accent"
+                >
+                  ✓ 已启用
+                </span>
               </label>
 
               <button

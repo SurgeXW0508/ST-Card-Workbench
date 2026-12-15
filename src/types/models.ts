@@ -13,6 +13,21 @@ export interface QuickPromptCapsule {
   action: QuickPromptAction;
 }
 
+export interface CustomQuickPrompt extends QuickPromptCapsule {
+  /** Optional short note/category for grouping in the Quick Prompt Manager */
+  category?: string;
+  updatedAt: number;
+}
+
+export interface QuickPromptBarPrefs {
+  /** Ordered quick-prompt keys (`pack:<packId>:<capsuleId>` or `custom:<id>`) */
+  order?: string[];
+  /** Keys hidden from the chat quick-prompt bar (preserves underlying pack capsules) */
+  hiddenKeys?: string[];
+  /** Max visible capsules shown directly in the bar before overflowing to "更多" (`null` = unlimited) */
+  maxVisible?: number | null;
+}
+
 export interface PromptPack {
   id: string;
   name: string;
@@ -213,6 +228,10 @@ export interface WorkbenchConfigDocument {
   contextBudget?: ContextBudgetSettings;
   /** Phase 5A optional toggle to mount `confirmed` Scratchpad items into Slot 4 */
   mountConfirmedScratchpad?: boolean;
+  /** Phase 6 polish optional standalone user-authored quick prompts */
+  customQuickPrompts?: CustomQuickPrompt[];
+  /** Phase 6 polish optional quick-prompt bar pinning, hiding, ordering, and maxVisible cap */
+  quickPromptPrefs?: QuickPromptBarPrefs;
 }
 
 export interface WorkbenchHostSettings {

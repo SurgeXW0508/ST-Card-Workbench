@@ -3,8 +3,10 @@ import type {
   CardSnapshotDocument,
   CardSnapshotIndex,
   CardSnapshotMeta,
+  CustomQuickPrompt,
   PresetLensProfile,
   PromptPack,
+  QuickPromptBarPrefs,
   ScratchpadItem,
   SnapshotBackupBundle,
   StorageMode,
@@ -72,6 +74,41 @@ function cloneScratchpad(item: ScratchpadItem): ScratchpadItem {
 
 function cloneBlueprint(bp: AuthoringBlueprint): AuthoringBlueprint {
   return { ...bp };
+}
+
+function cloneCustomQuickPrompt(qp: CustomQuickPrompt): CustomQuickPrompt {
+  return {
+    id: qp.id,
+    label: qp.label,
+    prompt: qp.prompt,
+    action: qp.action === 'send' ? 'send' : 'fill',
+    ...(typeof qp.category === 'string' && qp.category.trim() ? { category: qp.category.trim() } : {}),
+    updatedAt: typeof qp.updatedAt === 'number' && Number.isFinite(qp.updatedAt) ? qp.updatedAt : Date.now(),
+  };
+}
+
+function normalizeQuickPromptPrefs(raw: unknown): QuickPromptBarPrefs | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const out: QuickPromptBarPrefs = {};
+  if (Array.isArray(rec.order)) {
+    const order = Array.from(
+      new Set(rec.order.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)),
+    );
+    if (order.length > 0) out.order = order;
+  }
+  if (Array.isArray(rec.hiddenKeys)) {
+    const hiddenKeys = Array.from(
+      new Set(rec.hiddenKeys.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)),
+    );
+    if (hiddenKeys.length > 0) out.hiddenKeys = hiddenKeys;
+  }
+  if (rec.maxVisible === null) {
+    out.maxVisible = null;
+  } else if (typeof rec.maxVisible === 'number' && Number.isFinite(rec.maxVisible) && rec.maxVisible > 0) {
+    out.maxVisible = Math.floor(rec.maxVisible);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function cloneThread(thread: ThreadDocument): ThreadDocument {
@@ -398,6 +435,25 @@ export function mergeWorkbenchData(
     incoming.config.mountConfirmedScratchpad ?? existingConfig?.mountConfirmedScratchpad;
   if (typeof mountConfirmed === 'boolean') {
     mergedConfig.mountConfirmedScratchpad = mountConfirmed;
+  }
+
+  // Phase 6 polish: Union merge standalone CustomQuickPrompts by ID (newer updatedAt wins)
+  const hasExistingCustomQp = Array.isArray(existingConfig?.customQuickPrompts);
+  const hasIncomingCustomQp = Array.isArray(incoming.config.customQuickPrompts);
+  if (hasExistingCustomQp || hasIncomingCustomQp) {
+    mergedConfig.customQuickPrompts = mergeById(
+      existingConfig?.customQuickPrompts ?? [],
+      incoming.config.customQuickPrompts ?? [],
+      cloneCustomQuickPrompt,
+    );
+  }
+
+  // Phase 6 polish: Carry quickPromptPrefs (incoming takes precedence if defined, else existing)
+  const qpPrefs = normalizeQuickPromptPrefs(
+    incoming.config.quickPromptPrefs ?? existingConfig?.quickPromptPrefs,
+  );
+  if (qpPrefs) {
+    mergedConfig.quickPromptPrefs = qpPrefs;
   }
 
   const mergedIndex: ThreadsIndexDocument = {

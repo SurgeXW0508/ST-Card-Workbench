@@ -12,6 +12,7 @@ import type {
   ContextBudgetSettings,
   ContextOverflowAction,
   ContextOverflowState,
+  CustomQuickPrompt,
   DockedWidthPreset,
   LastSentPromptSnapshot,
   MvuCdnPreference,
@@ -22,6 +23,8 @@ import type {
   PromptPack,
   PromptPipelineResult,
   PromptPipelineScenario,
+  QuickPromptAction,
+  QuickPromptBarPrefs,
   QuickPromptCapsule,
   RawWorldbookData,
   RawWorldbookEntry,
@@ -188,8 +191,20 @@ import {
 } from '@/services/storage';
 
 export interface ActiveQuickPromptChip extends QuickPromptCapsule {
+  key: string;
+  source: 'pack' | 'custom';
   packId: string;
   packName: string;
+  hidden: boolean;
+  category?: string;
+}
+
+export function makePackQuickPromptKey(packId: string, capsuleId: string): string {
+  return `pack:${packId}:${capsuleId}`;
+}
+
+export function makeCustomQuickPromptKey(id: string): string {
+  return `custom:${id}`;
 }
 
 export interface QuickFillRequest {
@@ -461,6 +476,8 @@ function createDefaultConfig(mode: StorageMode): WorkbenchConfigDocument {
     manualOverrides: {},
     contextBudget: { ...DEFAULT_CONTEXT_BUDGET },
     mountConfirmedScratchpad: false,
+    customQuickPrompts: [],
+    quickPromptPrefs: {},
   };
 }
 
@@ -744,20 +761,201 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       .sort((a, b) => a.order - b.order),
   );
 
-  const activeQuickPrompts = computed<ActiveQuickPromptChip[]>(() => {
-    const chips: ActiveQuickPromptChip[] = [];
+  const allQuickPrompts = computed<ActiveQuickPromptChip[]>(() => {
+    const prefs = config.quickPromptPrefs ?? {};
+    const hiddenSet = new Set<string>(prefs.hiddenKeys ?? []);
+    const rawList: ActiveQuickPromptChip[] = [];
+
+    for (const item of config.customQuickPrompts ?? []) {
+      if (!item.label.trim() || !item.prompt.trim()) continue;
+      const key = makeCustomQuickPromptKey(item.id);
+      rawList.push({
+        id: item.id,
+        label: item.label,
+        prompt: item.prompt,
+        action: item.action === 'send' ? 'send' : 'fill',
+        category: item.category,
+        key,
+        source: 'custom',
+        packId: '__custom__',
+        packName: item.category?.trim() ? `自定义 · ${item.category.trim()}` : '自定义',
+        hidden: hiddenSet.has(key),
+      });
+    }
+
     for (const pack of enabledPacks.value) {
       for (const capsule of pack.quickPrompts) {
         if (!capsule.label.trim() || !capsule.prompt.trim()) continue;
-        chips.push({
+        const key = makePackQuickPromptKey(pack.id, capsule.id);
+        rawList.push({
           ...capsule,
+          key,
+          source: 'pack',
           packId: pack.id,
           packName: pack.name,
+          hidden: hiddenSet.has(key),
         });
       }
     }
-    return chips;
+
+    const orderList = prefs.order ?? [];
+    if (orderList.length === 0) {
+      return rawList;
+    }
+
+    const rankMap = new Map<string, number>();
+    orderList.forEach((k, idx) => {
+      if (!rankMap.has(k)) rankMap.set(k, idx);
+    });
+
+    return rawList
+      .map((chip, naturalIdx) => ({ chip, naturalIdx }))
+      .sort((a, b) => {
+        const ra = rankMap.get(a.chip.key);
+        const rb = rankMap.get(b.chip.key);
+        if (ra !== undefined && rb !== undefined) return ra - rb;
+        if (ra !== undefined) return -1;
+        if (rb !== undefined) return 1;
+        return a.naturalIdx - b.naturalIdx;
+      })
+      .map((entry) => entry.chip);
   });
+
+  const activeQuickPrompts = computed<ActiveQuickPromptChip[]>(() =>
+    allQuickPrompts.value.filter((chip) => !chip.hidden),
+  );
+
+  const quickPromptMaxVisible = computed<number | null>(() => {
+    const val = config.quickPromptPrefs?.maxVisible;
+    return typeof val === 'number' && Number.isFinite(val) && val > 0 ? Math.floor(val) : null;
+  });
+
+  function ensureQuickPromptPrefs(): QuickPromptBarPrefs {
+    if (!config.quickPromptPrefs || typeof config.quickPromptPrefs !== 'object') {
+      config.quickPromptPrefs = {};
+    }
+    return config.quickPromptPrefs;
+  }
+
+  function saveCustomQuickPrompt(input: {
+    id?: string;
+    label: string;
+    prompt: string;
+    action?: QuickPromptAction;
+    category?: string;
+  }): CustomQuickPrompt | null {
+    if (!canMutate()) return null;
+    const label = input.label.trim();
+    const prompt = input.prompt;
+    if (!label || !prompt.trim()) return null;
+
+    if (!Array.isArray(config.customQuickPrompts)) {
+      config.customQuickPrompts = [];
+    }
+    const now = Date.now();
+    const existingIdx = input.id
+      ? config.customQuickPrompts.findIndex((q) => q.id === input.id)
+      : -1;
+
+    const item: CustomQuickPrompt = {
+      id: input.id?.trim() || createId('cqp'),
+      label,
+      prompt,
+      action: input.action === 'send' ? 'send' : 'fill',
+      ...(input.category?.trim() ? { category: input.category.trim() } : {}),
+      updatedAt: now,
+    };
+
+    if (existingIdx >= 0) {
+      config.customQuickPrompts.splice(existingIdx, 1, item);
+    } else {
+      config.customQuickPrompts.unshift(item);
+      const prefs = ensureQuickPromptPrefs();
+      const key = makeCustomQuickPromptKey(item.id);
+      if (Array.isArray(prefs.hiddenKeys) && prefs.hiddenKeys.includes(key)) {
+        prefs.hiddenKeys = prefs.hiddenKeys.filter((k) => k !== key);
+      }
+      if (Array.isArray(prefs.order) && prefs.order.length > 0 && !prefs.order.includes(key)) {
+        prefs.order = [key, ...prefs.order];
+      }
+    }
+
+    void enqueueConfigSave();
+    return item;
+  }
+
+  function deleteCustomQuickPrompt(id: string): void {
+    if (!canMutate() || !Array.isArray(config.customQuickPrompts)) return;
+    const idx = config.customQuickPrompts.findIndex((q) => q.id === id);
+    if (idx < 0) return;
+    config.customQuickPrompts.splice(idx, 1);
+    const key = makeCustomQuickPromptKey(id);
+    if (config.quickPromptPrefs) {
+      if (Array.isArray(config.quickPromptPrefs.order)) {
+        config.quickPromptPrefs.order = config.quickPromptPrefs.order.filter((k) => k !== key);
+      }
+      if (Array.isArray(config.quickPromptPrefs.hiddenKeys)) {
+        config.quickPromptPrefs.hiddenKeys = config.quickPromptPrefs.hiddenKeys.filter(
+          (k) => k !== key,
+        );
+      }
+    }
+    void enqueueConfigSave();
+  }
+
+  function setQuickPromptHidden(key: string, hidden: boolean): void {
+    if (!canMutate() || !key.trim()) return;
+    const prefs = ensureQuickPromptPrefs();
+    const set = new Set<string>(prefs.hiddenKeys ?? []);
+    if (hidden) {
+      set.add(key);
+    } else {
+      set.delete(key);
+    }
+    prefs.hiddenKeys = Array.from(set);
+    void enqueueConfigSave();
+  }
+
+  function setQuickPromptOrder(orderedKeys: string[]): void {
+    if (!canMutate()) return;
+    const prefs = ensureQuickPromptPrefs();
+    const cleaned = Array.from(
+      new Set(orderedKeys.filter((k) => typeof k === 'string' && k.trim().length > 0)),
+    );
+    prefs.order = cleaned;
+    void enqueueConfigSave();
+  }
+
+  function setQuickPromptMaxVisible(maxVisible: number | null): void {
+    if (!canMutate()) return;
+    const prefs = ensureQuickPromptPrefs();
+    prefs.maxVisible =
+      typeof maxVisible === 'number' && Number.isFinite(maxVisible) && maxVisible > 0
+        ? Math.floor(maxVisible)
+        : null;
+    void enqueueConfigSave();
+  }
+
+  function resetQuickPromptBarPrefs(): void {
+    if (!canMutate()) return;
+    config.quickPromptPrefs = {};
+    void enqueueConfigSave();
+  }
+
+  function setPackCapsuleAction(
+    packId: string,
+    capsuleId: string,
+    action: QuickPromptAction,
+  ): void {
+    if (!canMutate()) return;
+    const pack = config.promptPacks.find((p) => p.id === packId);
+    if (!pack) return;
+    const capsule = pack.quickPrompts.find((c) => c.id === capsuleId);
+    if (!capsule || capsule.action === action) return;
+    capsule.action = action === 'send' ? 'send' : 'fill';
+    pack.updatedAt = Date.now();
+    void enqueueConfigSave();
+  }
 
   const authoringMode = computed<AuthoringMode>(
     () => activeThread.value.authoringMode ?? 'brainstorm',
@@ -1531,6 +1729,31 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     }
     snap.contextBudget = normalizeContextBudget(config.contextBudget);
     snap.mountConfirmedScratchpad = Boolean(config.mountConfirmedScratchpad);
+    if (Array.isArray(config.customQuickPrompts) && config.customQuickPrompts.length > 0) {
+      snap.customQuickPrompts = config.customQuickPrompts.map((item) => ({ ...item }));
+    }
+    if (config.quickPromptPrefs) {
+      const cleanedPrefs: QuickPromptBarPrefs = {};
+      if (Array.isArray(config.quickPromptPrefs.order) && config.quickPromptPrefs.order.length > 0) {
+        cleanedPrefs.order = [...config.quickPromptPrefs.order];
+      }
+      if (
+        Array.isArray(config.quickPromptPrefs.hiddenKeys) &&
+        config.quickPromptPrefs.hiddenKeys.length > 0
+      ) {
+        cleanedPrefs.hiddenKeys = [...config.quickPromptPrefs.hiddenKeys];
+      }
+      if (
+        typeof config.quickPromptPrefs.maxVisible === 'number' &&
+        Number.isFinite(config.quickPromptPrefs.maxVisible) &&
+        config.quickPromptPrefs.maxVisible > 0
+      ) {
+        cleanedPrefs.maxVisible = Math.floor(config.quickPromptPrefs.maxVisible);
+      }
+      if (Object.keys(cleanedPrefs).length > 0) {
+        snap.quickPromptPrefs = cleanedPrefs;
+      }
+    }
     return snap;
   }
 
@@ -1941,6 +2164,39 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     config.contextBudget = normalizeContextBudget(loaded.contextBudget);
     config.mountConfirmedScratchpad = Boolean(loaded.mountConfirmedScratchpad);
+    config.customQuickPrompts = Array.isArray(loaded.customQuickPrompts)
+      ? loaded.customQuickPrompts
+          .filter((item) => item && typeof item.id === 'string' && typeof item.label === 'string')
+          .map((item) => ({
+            id: item.id,
+            label: item.label,
+            prompt: typeof item.prompt === 'string' ? item.prompt : '',
+            action: item.action === 'send' ? 'send' : 'fill',
+            ...(typeof item.category === 'string' && item.category.trim()
+              ? { category: item.category.trim() }
+              : {}),
+            updatedAt:
+              typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt)
+                ? item.updatedAt
+                : Date.now(),
+          }))
+      : [];
+    config.quickPromptPrefs =
+      loaded.quickPromptPrefs && typeof loaded.quickPromptPrefs === 'object'
+        ? {
+            ...(Array.isArray(loaded.quickPromptPrefs.order)
+              ? { order: [...loaded.quickPromptPrefs.order] }
+              : {}),
+            ...(Array.isArray(loaded.quickPromptPrefs.hiddenKeys)
+              ? { hiddenKeys: [...loaded.quickPromptPrefs.hiddenKeys] }
+              : {}),
+            ...(typeof loaded.quickPromptPrefs.maxVisible === 'number' &&
+            Number.isFinite(loaded.quickPromptPrefs.maxVisible) &&
+            loaded.quickPromptPrefs.maxVisible > 0
+              ? { maxVisible: Math.floor(loaded.quickPromptPrefs.maxVisible) }
+              : {}),
+          }
+        : {};
   }
 
   // --- Data Maid Pointer Self-Healing (§2.5 item 4) ---
@@ -5097,7 +5353,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     selectedPresetPromptIds,
     retainedPresetEntryCount,
     enabledPacks,
+    allQuickPrompts,
     activeQuickPrompts,
+    quickPromptMaxVisible,
     authoringMode,
     activeCompatLevel,
     stagingDiffItems,
@@ -5174,6 +5432,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     setActiveThreadCompatLevel,
     updateUiPrefs,
     setSectionCollapsed,
+    saveCustomQuickPrompt,
+    deleteCustomQuickPrompt,
+    setQuickPromptHidden,
+    setQuickPromptOrder,
+    setQuickPromptMaxVisible,
+    resetQuickPromptBarPrefs,
+    setPackCapsuleAction,
     resolveContextOverflow,
     clearPendingContextOverflow,
     saveManualOverride,

@@ -23,6 +23,7 @@ import PromptPacksPane from '@/ui/components/PromptPacksPane.vue';
 import PromptPreviewDrawer from '@/ui/components/PromptPreviewDrawer.vue';
 import QuickPromptManagerModal from '@/ui/components/QuickPromptManagerModal.vue';
 import ScratchpadPane from '@/ui/components/ScratchpadPane.vue';
+import StagingDiffPane from '@/ui/components/StagingDiffPane.vue';
 
 function createMemoryStorage(): WorkbenchStorageProvider {
   const files = new Map<string, string>();
@@ -254,7 +255,7 @@ describe('Phase 6 UX Polish: Built-in Fill Default, Quick Prompts, Drawer, Prese
     await store.dispose();
   });
 
-  it('persists PromptPreviewDrawer section collapse state across close/reopen and supports direct preview button', async () => {
+  it('persists PromptPreviewDrawer section collapse state across close/reopen without redundant preview button', async () => {
     const { store } = makeTestStore();
     await store.initialize();
 
@@ -263,6 +264,8 @@ describe('Phase 6 UX Polish: Built-in Fill Default, Quick Prompts, Drawer, Prese
     const app = createApp(PromptPreviewDrawer, { store });
     app.mount(mountEl);
     await flushUi();
+
+    expect(mountEl.querySelector('.st-cw-summary-preview-btn')).toBeNull();
 
     // Open drawer -> Section 1 starts open by default
     const summaryBtn = mountEl.querySelector('.st-cw-summary-bar') as HTMLButtonElement;
@@ -274,27 +277,19 @@ describe('Phase 6 UX Polish: Built-in Fill Default, Quick Prompts, Drawer, Prese
     expect((sections[0] as HTMLDetailsElement).open).toBe(true);
     expect((sections[2] as HTMLDetailsElement).open).toBe(false);
 
-    // User collapses Section 1 ("提示词来源")
+    // User collapses Section 1 ("提示词来源") and expands Section 3 ("发送预览")
     (sections[0] as HTMLDetailsElement).open = false;
     sections[0].dispatchEvent(new Event('toggle'));
+    (sections[2] as HTMLDetailsElement).open = true;
+    sections[2].dispatchEvent(new Event('toggle'));
     await flushUi();
     expect(store.uiPrefs.collapsedSections['drawer_sources']).toBe(true);
+    expect(store.uiPrefs.collapsedSections['drawer_preview']).toBe(false);
 
-    // Close drawer, then reopen drawer -> Section 1 MUST stay collapsed!
+    // Close drawer, then reopen drawer -> Section 1 STAYS collapsed & Section 3 STAYS open!
     summaryBtn.click();
     await flushUi();
     summaryBtn.click();
-    await flushUi();
-
-    sections = mountEl.querySelectorAll('details.st-cw-drawer-section');
-    expect((sections[0] as HTMLDetailsElement).open).toBe(false);
-
-    // Close drawer, then click direct "👁 预览" button -> opens drawer & Section 3 while keeping Section 1 collapsed
-    summaryBtn.click();
-    await flushUi();
-    const previewBtn = mountEl.querySelector('.st-cw-summary-preview-btn') as HTMLButtonElement;
-    expect(previewBtn).not.toBeNull();
-    previewBtn.click();
     await flushUi();
 
     sections = mountEl.querySelectorAll('details.st-cw-drawer-section');
@@ -486,6 +481,50 @@ describe('Phase 6 UX Polish: Built-in Fill Default, Quick Prompts, Drawer, Prese
     expect(compatEl.querySelector('.st-cw-budget-max-row')).not.toBeNull();
     expect(compatEl.querySelector('.st-cw-budget-grid--2col')).not.toBeNull();
     compatApp.unmount();
+
+    // 5. StagingDiffPane renders regex_add in 2-column fixed layout and moves long replaceString to diff box
+    store.activeThread.value.boundCard = { avatar: 'Alice.png', displayName: 'Alice' };
+    store.stageDiffItems([
+      {
+        id: 'rx_add_1',
+        targetAvatar: 'Alice.png',
+        op: {
+          kind: 'regex_add',
+          script: {
+            scriptName: '开局设置·旁白人称',
+            findRegex: '/\\[开局设置\\]/g',
+            replaceString: '```html\n<div>' + 'x'.repeat(2000) + '</div>\n```',
+            placement: [2],
+            markdownOnly: true,
+            promptOnly: false,
+            runOnEdit: true,
+            substituteRegex: 0,
+            trimStrings: [],
+          },
+        },
+        summary: '新增开局设置表单·卡级显示正则',
+        selected: true,
+        status: 'pending',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+    ]);
+    const diffEl = document.createElement('div');
+    document.body.appendChild(diffEl);
+    const diffApp = createApp(StagingDiffPane, { store });
+    diffApp.mount(diffEl);
+    await flushUi();
+
+    const metaTable = diffEl.querySelector('table.st-cw-meta-diff--add') as HTMLTableElement;
+    expect(metaTable).not.toBeNull();
+    // 2 columns only ("属性" | "设定值") — no redundant "原值" column for additions
+    expect(metaTable.querySelectorAll('thead th').length).toBe(2);
+    expect(metaTable.textContent).not.toContain('xxxx');
+    // Long replaceString is rendered inside the dedicated scrollable diff box instead of squishing the table
+    const diffBox = diffEl.querySelector('.st-cw-diff-box');
+    expect(diffBox).not.toBeNull();
+    expect(diffBox?.textContent).toContain('```html');
+    diffApp.unmount();
 
     await store.dispose();
   });

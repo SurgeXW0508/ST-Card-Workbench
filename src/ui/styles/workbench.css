@@ -274,6 +274,7 @@ dialog.st-cw-wide-dialog * {
   font-size: 13px;
   font-weight: 500;
   line-height: 1.3;
+  margin: 0;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -327,14 +328,19 @@ dialog.st-cw-wide-dialog * {
 }
 
 .st-cw-btn--sm {
-  padding: 4px 8px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 9px;
+  margin: 0;
   font-size: 12px;
+  line-height: 1;
 }
 
 .st-cw-input,
 .st-cw-select,
 .st-cw-textarea {
   width: 100%;
+  margin: 0;
   background: var(--st-cw-bg-elevated);
   border: 1px solid var(--st-cw-border);
   border-radius: var(--st-cw-radius-sm);
@@ -344,6 +350,13 @@ dialog.st-cw-wide-dialog * {
   padding: 7px 10px;
   outline: none;
   transition: border-color 0.15s ease;
+}
+
+.st-cw-select {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 26px 0 10px;
+  line-height: 30px;
 }
 
 .st-cw-input:focus,
@@ -781,8 +794,14 @@ dialog.st-cw-wide-dialog * {
 
 .st-cw-composer-input {
   flex: 1 1 auto;
-  min-height: 54px;
-  max-height: 180px;
+  min-height: 36px;
+  height: 36px;
+  max-height: 160px;
+  padding: 7px 10px;
+  line-height: 1.45;
+  resize: none;
+  overflow-y: hidden;
+  margin: 0;
 }
 
 .st-cw-composer-actions {
@@ -790,6 +809,13 @@ dialog.st-cw-wide-dialog * {
   flex-direction: column;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.st-cw-composer-send-btn {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 14px;
+  margin: 0;
 }
 
 /* Right Panes: Prompt Packs, Preset Lens, Scratchpad */
@@ -1134,6 +1160,7 @@ dialog.st-cw-wide-dialog * {
 
 .st-cw-meta-diff {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 12px;
   background: var(--st-cw-bg-elevated);
@@ -1142,18 +1169,36 @@ dialog.st-cw-wide-dialog * {
   overflow: hidden;
 }
 
+.st-cw-meta-col-key {
+  width: 112px;
+}
+
+.st-cw-meta-col-before {
+  width: 30%;
+}
+
 .st-cw-meta-diff th,
 .st-cw-meta-diff td {
-  padding: 5px 8px;
+  padding: 6px 10px;
   border-bottom: 1px solid var(--st-cw-border);
   text-align: left;
   vertical-align: top;
+  overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.st-cw-meta-diff th:first-child,
+.st-cw-meta-diff td:first-child {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--st-cw-text-secondary);
 }
 
 .st-cw-meta-diff th {
   color: var(--st-cw-text-muted);
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .st-cw-diff-cell-before {
@@ -2341,9 +2386,13 @@ dialog.st-cw-wide-dialog * {
 .st-cw-blueprint-select {
   flex: 1 1 140px;
   min-width: 110px;
-  max-width: 260px;
-  padding: 4px 8px;
+  max-width: 240px;
+  height: 28px;
+  min-height: 28px;
+  margin: 0;
+  padding: 0 26px 0 9px;
   font-size: 12px;
+  line-height: 26px;
 }
 
 .st-cw-pending-attachments {
@@ -3467,21 +3516,20 @@ dialog.st-cw-wide-dialog::backdrop {
   flex-shrink: 0;
 }
 
-/* Summary Bar + Direct Preview Button */
-.st-cw-summary-bar-row {
+/* Opening Extension Tools & MVU Advanced Disclosure */
+.st-cw-opening-subblock {
   display: flex;
-  align-items: stretch;
+  flex-direction: column;
   gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--st-cw-radius-sm);
+  border: 1px solid var(--st-cw-border);
+  background: var(--st-cw-surface-soft);
 }
 
-.st-cw-summary-bar-row .st-cw-summary-bar {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.st-cw-summary-preview-btn {
-  flex-shrink: 0;
-  white-space: nowrap;
+.st-cw-mvu-advanced {
+  padding-top: 6px;
+  border-top: 1px solid var(--st-cw-border);
 }
 
 /* Card Picker Host Bar */

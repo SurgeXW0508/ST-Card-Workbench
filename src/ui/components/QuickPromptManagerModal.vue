@@ -190,7 +190,7 @@ function handleClose(): void {
   <WideModal
     :open="open"
     title="⚡ 快捷指令栏管理"
-    subtitle="自由勾选固定/隐藏输入框上方的快捷指令、拖拽调整展示顺序、控制固定展示数量，或新增独立自定义指令。"
+    subtitle="固定或隐藏输入框上方的快捷指令，支持拖拽排序与新建自定义指令。"
     size="lg"
     :close-on-backdrop="!editingForm"
     @close="handleClose"
@@ -301,13 +301,13 @@ function handleClose(): void {
         />
       </div>
 
-      <p class="st-cw-card-desc">
-        提示：按住左侧 <strong>⋮⋮</strong> 可直接拖动排序（或点 ↑ / ↓ 微调）；取消勾选即可隐藏不再常用的默认条，不会改动原积木。
+      <p v-if="allItems.length > 0" class="st-cw-card-desc">
+        按住 <strong>⋮⋮</strong> 可拖动排序；取消勾选即可从快捷栏隐藏（不改原积木）。
       </p>
 
       <div v-if="allItems.length === 0" class="st-cw-empty-state st-cw-empty-state--compact">
-        <h3>当前没有可用的快捷指令</h3>
-        <p>可点击右上角「+ 新建自定义指令」，或在「设置 → 积木」启用带有快捷胶囊的提示词积木。</p>
+        <h3>暂无可用快捷指令</h3>
+        <p>点右上角「+ 新建自定义指令」，或在「设置 → 积木」启用积木即可显示。</p>
       </div>
 
       <div v-else class="st-cw-qp-list">

@@ -449,11 +449,11 @@ function sendAuditToChat(autoSend: boolean): void {
 
 <template>
   <div class="st-cw-zod-tree">
-    <!-- Top Bar: Built-in Specialized Prompt Pack Toggles & Quick Jumps -->
-    <div class="st-cw-card">
+    <!-- Top Bar: Mode Status, Quick Jumps & Specialized Pack Toggles -->
+    <div class="st-cw-card st-cw-compact-card">
       <div class="st-cw-toolbar-row st-cw-justify-between">
         <div class="st-cw-toolbar-row">
-          <strong>🧬 MVU (Zod) 工坊</strong>
+          <strong>🧬 MVU 变量工坊</strong>
           <span
             class="st-cw-badge"
             :class="
@@ -484,20 +484,22 @@ function sendAuditToChat(autoSend: boolean): void {
           type="button"
           class="st-cw-pack-chip"
           :class="{ 'st-cw-pack-chip--on': mvuPack.enabled }"
+          :title="`点击${mvuPack.enabled ? '关闭' : '启用'}专项积木：${mvuPack.name}`"
           @click="store.togglePackEnabled(mvuPack.id)"
         >
-          <span>{{ mvuPack.enabled ? '✓' : '○' }}</span>
-          <span>积木：{{ mvuPack.name }}</span>
+          <span>{{ mvuPack.enabled ? '✓' : '+' }}</span>
+          <span>MVU 工程积木</span>
         </button>
         <button
           v-if="studioPack"
           type="button"
           class="st-cw-pack-chip"
           :class="{ 'st-cw-pack-chip--on': studioPack.enabled }"
+          :title="`点击${studioPack.enabled ? '关闭' : '启用'}专项积木：${studioPack.name}`"
           @click="store.togglePackEnabled(studioPack.id)"
         >
-          <span>{{ studioPack.enabled ? '✓' : '○' }}</span>
-          <span>积木：{{ studioPack.name }}</span>
+          <span>{{ studioPack.enabled ? '✓' : '+' }}</span>
+          <span>状态栏美化积木</span>
         </button>
       </div>
     </div>
@@ -539,92 +541,33 @@ function sendAuditToChat(autoSend: boolean): void {
       </div>
     </div>
 
-    <!-- Official Remote-ESM MVU_ZOD Scaffold Card (Proposal-Only per §3.4) -->
+    <!-- Streamlined MVU_ZOD Scaffold Card (Proposal-Only, CDN/SHA tucked into Advanced) -->
     <div class="st-cw-card">
       <div class="st-cw-toolbar-row st-cw-justify-between">
-        <strong>🚀 官方远端 ESM 脚手架（零内置第三方产物）</strong>
+        <strong>🚀 MVU 脚手架</strong>
         <span
           class="st-cw-badge"
           :class="resolvedUrls.pinned ? 'st-cw-badge--accent' : 'st-cw-badge--success'"
         >
-          {{ resolvedUrls.pinned ? '已锁定 Commit SHA' : '浮动跟随官方最新' }}
+          {{ resolvedUrls.pinned ? '已锁定版本' : '跟随官方最新' }}
         </span>
       </div>
       <p class="st-cw-card-desc">
-        配齐 <code>MVU</code> 加载器、<code>registerMvuSchema(Schema)</code>、主世界书
-        <code>[InitVar]</code> 与状态列表、更新规则、<code>JSONPatch</code>
-        输出格式，以及卡级剥离/状态栏正则。统一生成提案，经你审阅勾选后再写入。
+        一键生成 MVU 脚本、世界书变量表与状态栏正则提案，经你审阅勾选后再写入。
       </p>
-
-      <div class="st-cw-form-grid">
-        <div class="st-cw-field">
-          <label>jsDelivr 镜像域名</label>
-          <select v-model="cdnHostValue" class="st-cw-select">
-            <option v-for="host in MVU_CDN_PRESETS" :key="host" :value="host">
-              {{ host }}
-            </option>
-          </select>
-        </div>
-        <div class="st-cw-field">
-          <label>或自定义 CDN 前缀（选填，留空使用默认镜像）</label>
-          <input
-            v-model="customPrefixValue"
-            class="st-cw-input"
-            type="text"
-            placeholder="例如：https://fastly.jsdelivr.net/gh"
-          />
-        </div>
-      </div>
-
-      <div class="st-cw-preview-item-body st-cw-text-2xs st-cw-max-h-sm">
-        <div>MVU: {{ resolvedUrls.mvuBundleUrl }}</div>
-        <div>ZOD: {{ resolvedUrls.mvuZodUtilUrl }}</div>
-      </div>
-
-      <div class="st-cw-toolbar-row st-cw-justify-between">
-        <div class="st-cw-toolbar-row">
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm"
-            :disabled="fetchingShas"
-            @click="handleFetchAndLockShas"
-          >
-            {{ fetchingShas ? '正在查询 GitHub…' : '📌 查询并锁定最新 Commit SHA' }}
-          </button>
-          <button
-            v-if="resolvedUrls.pinned"
-            type="button"
-            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-            @click="unlockFloatingVersion"
-          >
-            恢复浮动最新
-          </button>
-        </div>
-
-        <div class="st-cw-toolbar-row">
-          <label class="st-cw-inline-check">
-            <input v-model="includeWbInScaffold" type="checkbox" class="st-cw-checkbox" />
-            <span>含世界书条目</span>
-          </label>
-          <label class="st-cw-inline-check">
-            <input v-model="includeRegexInScaffold" type="checkbox" class="st-cw-checkbox" />
-            <span>含卡级正则</span>
-          </label>
-        </div>
-      </div>
 
       <div
         v-if="includeWbInScaffold && store.boundAsset.value?.primaryWorldbookStatus !== 'loaded'"
         class="st-cw-card-desc st-cw-text-warn"
       >
-        提示：当前卡未绑定主世界书，脚手架将先生成卡级脚本与局部正则；绑定主世界书后再次点击可幂等补齐现代四条目（保留旧 D1）。
+        当前未绑定主世界书：将先生成脚本与正则，绑定世界书后再次点击可补齐条目。
       </div>
 
       <div v-if="isSchemaDraftDirty" class="st-cw-banner st-cw-banner--warn">
         <span>{{ SCHEMA_DIRTY_SCAFFOLD_GUARD_MSG }}</span>
       </div>
 
-      <div class="st-cw-toolbar-row">
+      <div class="st-cw-toolbar-row st-cw-justify-between st-cw-toolbar-row--wrap">
         <button
           type="button"
           class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
@@ -638,14 +581,76 @@ function sendAuditToChat(autoSend: boolean): void {
         >
           生成脚手架并推入提案
         </button>
+
+        <div class="st-cw-toolbar-row">
+          <label class="st-cw-inline-check">
+            <input v-model="includeWbInScaffold" type="checkbox" class="st-cw-checkbox" />
+            <span>含世界书条目</span>
+          </label>
+          <label class="st-cw-inline-check">
+            <input v-model="includeRegexInScaffold" type="checkbox" class="st-cw-checkbox" />
+            <span>含卡级正则</span>
+          </label>
+        </div>
       </div>
+
+      <details class="st-cw-mvu-advanced">
+        <summary class="st-cw-details-summary--sm">
+          高级：CDN 镜像与版本锁定（{{ customPrefixValue.trim() ? '自定义源' : cdnHostValue }}）
+        </summary>
+        <div class="st-cw-stack-sm st-cw-mt-sm">
+          <div class="st-cw-form-grid">
+            <div class="st-cw-field">
+              <label>jsDelivr 镜像域名</label>
+              <select v-model="cdnHostValue" class="st-cw-select">
+                <option v-for="host in MVU_CDN_PRESETS" :key="host" :value="host">
+                  {{ host }}
+                </option>
+              </select>
+            </div>
+            <div class="st-cw-field">
+              <label>自定义 CDN 前缀（选填）</label>
+              <input
+                v-model="customPrefixValue"
+                class="st-cw-input"
+                type="text"
+                placeholder="例如：https://fastly.jsdelivr.net/gh"
+              />
+            </div>
+          </div>
+
+          <div class="st-cw-preview-item-body st-cw-text-2xs st-cw-max-h-sm">
+            <div>MVU: {{ resolvedUrls.mvuBundleUrl }}</div>
+            <div>ZOD: {{ resolvedUrls.mvuZodUtilUrl }}</div>
+          </div>
+
+          <div class="st-cw-toolbar-row">
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              :disabled="fetchingShas"
+              @click="handleFetchAndLockShas"
+            >
+              {{ fetchingShas ? '正在查询 GitHub…' : '📌 锁定最新 Commit SHA' }}
+            </button>
+            <button
+              v-if="resolvedUrls.pinned"
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+              @click="unlockFloatingVersion"
+            >
+              恢复浮动最新
+            </button>
+          </div>
+        </div>
+      </details>
     </div>
 
     <!-- Dual-View Arbitrary-Depth Zod Variable Tree / Source Editor -->
     <div class="st-cw-card">
       <div class="st-cw-toolbar-row st-cw-justify-between">
         <div class="st-cw-toolbar-row">
-          <strong>🌳 Zod 变量结构双视图</strong>
+          <strong>🌳 变量结构</strong>
           <span v-if="isSchemaDraftDirty" class="st-cw-badge st-cw-badge--warn">有未保存草稿</span>
           <span v-else-if="!mvuState.schemaScript && treeState.root" class="st-cw-badge">
             只读推断自 [InitVar]
@@ -673,15 +678,9 @@ function sendAuditToChat(autoSend: boolean): void {
         </div>
       </div>
 
-      <div
-        v-if="!treeState.root && !mvuState.schemaScript"
-        class="st-cw-empty-state st-cw-empty-state--compact"
-      >
-        <p>
-          尚未检测到 <code>registerMvuSchema(Schema)</code> 脚本或 <code>[InitVar]</code>
-          条目。可点击上方「生成脚手架并推入提案」快速起盘。
-        </p>
-      </div>
+      <p v-if="!treeState.root && !mvuState.schemaScript" class="st-cw-card-desc">
+        尚未配置 MVU 变量体系，点上方「生成脚手架并推入提案」即可快速起步。
+      </p>
 
       <template v-else>
         <div v-if="hasRawExprNodes" class="st-cw-banner st-cw-banner--info">
@@ -766,38 +765,39 @@ function sendAuditToChat(autoSend: boolean): void {
       </template>
     </div>
 
-    <!-- Compact Path Consistency Summary (Full check unified in Assets -> 检查) -->
-    <div class="st-cw-card">
-      <div class="st-cw-toolbar-row st-cw-justify-between">
+    <!-- Compact Path Consistency Strip (Full check unified in Assets -> 检查) -->
+    <div class="st-cw-card st-cw-compact-card">
+      <div class="st-cw-toolbar-row st-cw-justify-between st-cw-toolbar-row--wrap">
         <div class="st-cw-toolbar-row">
-          <strong>🩺 跨资产变量路径检查（零 Token）</strong>
-          <span v-if="auditResult" class="st-cw-badge">
-            已定义 {{ auditResult.definedPathCount }} · 引用 {{ auditResult.scannedReferenceCount }}
+          <strong>🩺 变量路径检查</strong>
+          <span v-if="auditResult?.schemaAvailable" class="st-cw-badge">
+            定义 {{ auditResult.definedPathCount }} · 引用 {{ auditResult.scannedReferenceCount }}
           </span>
+          <span v-else class="st-cw-text-xs st-cw-text-muted">配置变量后自动检查</span>
           <span v-if="auditResult && auditErrorCount > 0" class="st-cw-badge st-cw-badge--danger">
-            {{ auditErrorCount }} 处错误
+            {{ auditErrorCount }} 错误
           </span>
           <span
             v-else-if="auditResult && auditWarnCount > 0"
             class="st-cw-badge st-cw-badge--warn"
           >
-            {{ auditWarnCount }} 处警告
+            {{ auditWarnCount }} 警告
           </span>
           <span
             v-else-if="auditResult?.schemaAvailable"
             class="st-cw-badge st-cw-badge--success"
           >
-            路径一致
+            正常
           </span>
         </div>
 
         <div class="st-cw-toolbar-row">
           <button
             type="button"
-            class="st-cw-btn st-cw-btn--sm"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
             @click="emit('open-inspection')"
           >
-            前往「检查」页
+            检查页
           </button>
           <button
             type="button"
@@ -805,7 +805,7 @@ function sendAuditToChat(autoSend: boolean): void {
             :disabled="store.isGenerating.value"
             @click="runPathAudit"
           >
-            重新检查
+            重检
           </button>
           <button
             v-if="auditResult && (auditResult.findings.length > 0 || auditResult.ejsErrors.length > 0)"
@@ -813,33 +813,15 @@ function sendAuditToChat(autoSend: boolean): void {
             class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
             @click="sendAuditToChat(false)"
           >
-            填入对话让 AI 修复
-          </button>
-          <button
-            v-if="auditResult && (auditResult.findings.length > 0 || auditResult.ejsErrors.length > 0)"
-            type="button"
-            class="st-cw-btn st-cw-btn--sm"
-            :disabled="store.isGenerating.value || Boolean(store.boundAssetBlockReason.value)"
-            @click="sendAuditToChat(true)"
-          >
-            直接发给 AI 修复
+            填入对话修复
           </button>
         </div>
       </div>
 
-      <p v-if="!auditResult?.schemaAvailable" class="st-cw-card-desc">
-        当前未检测到可用的 Schema 或 [InitVar] 变量树，无法执行静态路径比对。
-      </p>
-
       <div
-        v-else-if="auditResult.findings.length === 0 && auditResult.ejsErrors.length === 0"
-        class="st-cw-card-desc st-cw-text-success"
+        v-if="auditResult?.schemaAvailable && (auditResult.findings.length > 0 || auditResult.ejsErrors.length > 0)"
+        class="st-cw-audit-list"
       >
-        已静态扫描主世界书、卡级局部正则、卡内脚本与 [InitVar]（共
-        {{ auditResult.scannedReferenceCount }} 处变量引用），未发现未定义死路径或 EJS 语法错误。
-      </div>
-
-      <div v-else class="st-cw-audit-list">
         <div
           v-for="(item, idx) in auditResult.findings"
           :key="`f_${idx}`"

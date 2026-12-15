@@ -54,16 +54,6 @@ const filteredBlueprints = computed(() => {
   );
 });
 
-const isGuideCollapsed = computed(
-  () => props.store.uiPrefs.collapsedSections['blueprints_guide'] === true,
-);
-
-function toggleGuide(event: Event): void {
-  const el = event.target as HTMLDetailsElement | null;
-  if (!el) return;
-  props.store.setSectionCollapsed('blueprints_guide', !el.open);
-}
-
 function setFeedback(type: 'info' | 'danger', text: string): void {
   feedbackMessage.value = { type, text };
   if (feedbackTimer !== null) {
@@ -428,17 +418,6 @@ function handleBlueprintMoreSelect(bp: AuthoringBlueprint, actionId: string): vo
       </div>
 
       <div :class="inModal ? 'st-cw-stack-sm' : 'st-cw-panel-scroll'">
-        <details
-          class="st-cw-guide-box"
-          :open="!isGuideCollapsed"
-          @toggle="toggleGuide"
-        >
-          <summary class="st-cw-guide-summary">配方是干嘛的？和「积木」有什么区别？</summary>
-          <p class="st-cw-guide-body">
-            <strong>积木</strong>是通用能力/流程模块（可多开）；<strong>配方</strong>是你个人沉淀的「卡型结构模板」（按对话单选挂载在历史后），比如某类世界书的模块切分、槽位与蓝绿灯分层习惯。出厂留白，既可手工新建，也可绑定一张满意的成熟卡后点「📦 从当前卡提炼草稿」一键抽取无角色名（<code v-pre>{{char}}</code>）骨架。
-          </p>
-        </details>
-
         <div
           v-if="feedbackMessage"
           class="st-cw-banner"
@@ -448,9 +427,9 @@ function handleBlueprintMoreSelect(bp: AuthoringBlueprint, actionId: string): vo
         </div>
 
         <div v-if="filteredBlueprints.length === 0" class="st-cw-empty-state st-cw-empty-state--compact">
-          <h3>{{ blueprints.length === 0 ? '经验配方库目前为空（出厂留白）' : '没有匹配的经验配方' }}</h3>
-          <p>
-            可点击上方「+ 新建配方」手工沉淀编写习惯，或在绑定成熟卡后点「📦 从当前卡提炼草稿」快速生成骨架，随后挂载到任意写卡对话。
+          <h3>{{ blueprints.length === 0 ? '经验配方库目前为空' : '没有匹配的配方' }}</h3>
+          <p v-if="blueprints.length === 0">
+            点「+ 新建配方」沉淀你的写卡骨架，或绑定成熟卡后点「📦 从当前卡提炼草稿」一键抽取。
           </p>
         </div>
 

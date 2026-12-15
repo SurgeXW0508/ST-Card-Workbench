@@ -266,9 +266,12 @@ function stageOpening(): void {
           </div>
         </div>
         <div class="st-cw-toolbar-row">
-          <label class="st-cw-advanced-toggle" title="显示内部文件名与只读遗留字段">
+          <label
+            class="st-cw-advanced-toggle"
+            title="展开角色卡服务端文件名，以及只读展示的性格、场景、示例对话、系统提示词等遗留/扩展字段"
+          >
             <input v-model="showAdvanced" type="checkbox" class="st-cw-checkbox" />
-            <span>高级</span>
+            <span>扩展与遗留字段</span>
           </label>
           <span class="st-cw-save-hint">自动快照 · 可回滚</span>
           <button
@@ -318,58 +321,76 @@ function stageOpening(): void {
       </div>
     </div>
 
-    <details class="st-cw-card">
-      <summary class="st-cw-details-summary">开场助手 · 初始变量与第 0 楼设置</summary>
-      <p class="st-cw-card-desc">为一个开场追加差异初始值，使用相对 stat_data 的路径。</p>
-      <div class="st-cw-toolbar-row">
-        <select v-model="openingIndex" class="st-cw-select st-cw-select--auto">
-          <option :value="-1">主开场</option>
-          <option v-for="(_, i) in cardDraft.alternate_greetings" :key="i" :value="i">
-            备选 {{ i + 1 }}
-          </option>
-        </select>
-        <input
-          v-model="overridePath"
-          class="st-cw-input st-cw-flex-1"
-          placeholder="/角色/好感度"
-          aria-label="初始变量路径"
-        />
-        <input
-          v-model="overrideValue"
-          class="st-cw-input st-cw-flex-1"
-          placeholder="JSON 值，例如 20"
-          aria-label="开场变量值"
-        />
-        <button type="button" class="st-cw-btn st-cw-btn--sm" @click="appendOverride">
-          追加到草稿
-        </button>
+    <details class="st-cw-card st-cw-opening-tools">
+      <summary class="st-cw-details-summary">开场扩展工具（多开场初始变量 / 开局定制表单）</summary>
+
+      <div class="st-cw-opening-subblock">
+        <div class="st-cw-toolbar-row st-cw-justify-between">
+          <strong class="st-cw-text-xs">多开场差异初始变量（MVU）</strong>
+          <span class="st-cw-text-xs st-cw-text-muted">给指定开场追加独立初始值</span>
+        </div>
+        <div class="st-cw-toolbar-row st-cw-toolbar-row--wrap">
+          <select v-model="openingIndex" class="st-cw-select st-cw-select--auto">
+            <option :value="-1">主开场</option>
+            <option v-for="(_, i) in cardDraft.alternate_greetings" :key="i" :value="i">
+              备用开场 {{ i + 1 }}
+            </option>
+          </select>
+          <input
+            v-model="overridePath"
+            class="st-cw-input st-cw-flex-1"
+            placeholder="变量路径，如 /角色/好感度"
+            aria-label="初始变量路径"
+          />
+          <input
+            v-model="overrideValue"
+            class="st-cw-input st-cw-flex-1"
+            placeholder="初始值，如 20"
+            aria-label="开场变量值"
+          />
+          <button type="button" class="st-cw-btn st-cw-btn--sm" @click="appendOverride">
+            写入开场草稿
+          </button>
+        </div>
       </div>
-      <p class="st-cw-card-desc">
-        或新增 [开局设置] 备选开场和卡级表单正则。填写姓名、选择人称后生成首幕。真实提交需酒馆助手。
-      </p>
-      <button
-        type="button"
-        class="st-cw-btn st-cw-btn--sm"
-        :disabled="store.isGenerating.value || store.isWritingAsset.value"
-        @click="stageOpening"
-      >
-        生成开局设置提案 → 提案
-      </button>
+
+      <div class="st-cw-opening-subblock">
+        <div class="st-cw-toolbar-row st-cw-justify-between st-cw-toolbar-row--wrap">
+          <div>
+            <strong class="st-cw-text-xs">第 0 楼开局定制表单</strong>
+            <span class="st-cw-text-xs st-cw-text-muted st-cw-ml-xs">
+              玩家开局自选姓名与人称（需酒馆助手）
+            </span>
+          </div>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :disabled="store.isGenerating.value || store.isWritingAsset.value"
+            @click="stageOpening"
+          >
+            生成开局表单提案 →
+          </button>
+        </div>
+      </div>
+
       <p v-if="openingNote" class="st-cw-card-desc">{{ openingNote }}</p>
     </details>
 
     <!-- Alternate Greetings -->
     <div class="st-cw-card">
       <div class="st-cw-toolbar-row st-cw-justify-between">
-        <strong title="原始字段名：alternate_greetings">
-          额外开场白 ({{ cardDraft.alternate_greetings.length }})
-        </strong>
+        <div class="st-cw-toolbar-row">
+          <strong title="原始字段名：alternate_greetings">
+            备用开场白 ({{ cardDraft.alternate_greetings.length }})
+          </strong>
+          <span class="st-cw-text-xs st-cw-text-muted">第 0 楼可左右切换的多分支开场</span>
+        </div>
         <button type="button" class="st-cw-btn st-cw-btn--sm" @click="addAlternateGreeting">
-          + 添加额外开场白
+          + 添加备用开场
         </button>
       </div>
       <p v-if="cardDraft.alternate_greetings.length === 0" class="st-cw-card-desc">
-        暂无额外开场白。
+        暂无备用开场白。
       </p>
       <div
         v-for="(_, idx) in cardDraft.alternate_greetings"

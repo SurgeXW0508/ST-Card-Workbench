@@ -263,6 +263,22 @@ function getTextDiffPreview(item: StagingDiffItem): {
     return { before, after: '', lines: computeParagraphDiff(before, '') };
   }
 
+  if (op.kind === 'regex_add') {
+    const after = typeof op.script.replaceString === 'string' ? op.script.replaceString : '';
+    if (!after) return null;
+    return { before: '', after, lines: computeParagraphDiff('', after) };
+  }
+
+  if (op.kind === 'regex_update' && typeof op.patch.replaceString === 'string') {
+    const before =
+      typeof op.expectedBefore.replaceString === 'string' ? op.expectedBefore.replaceString : '';
+    return {
+      before,
+      after: op.patch.replaceString,
+      lines: computeParagraphDiff(before, op.patch.replaceString),
+    };
+  }
+
   return null;
 }
 
@@ -398,6 +414,14 @@ function formatMetaValue(field: string, value: unknown): string {
   return String(value);
 }
 
+function isPureAddMetadata(item: StagingDiffItem): boolean {
+  return (
+    item.op.kind === 'worldbook_add' ||
+    item.op.kind === 'regex_add' ||
+    item.op.kind === 'card_script_add'
+  );
+}
+
 function getMetadataChanges(item: StagingDiffItem): Array<{ field: string; before: string; after: string }> {
   const op = item.op;
   const rows: Array<{ field: string; before: string; after: string }> = [];
@@ -434,10 +458,12 @@ function getMetadataChanges(item: StagingDiffItem): Array<{ field: string; befor
     }
   } else if (op.kind === 'regex_add') {
     for (const [k, v] of Object.entries(op.script)) {
+      if (k === 'replaceString') continue;
       rows.push({ field: k, before: '（新增）', after: formatMetaValue(k, v) });
     }
   } else if (op.kind === 'regex_update') {
     for (const [k, v] of Object.entries(op.patch)) {
+      if (k === 'replaceString') continue;
       rows.push({
         field: k,
         before: formatMetaValue(k, op.expectedBefore[k]),
@@ -1141,18 +1167,29 @@ function getKindLabel(op: PatchOperation): string {
 
             <!-- Diff Preview -->
             <template v-else>
-              <table v-if="getMetadataChanges(item).length > 0" class="st-cw-meta-diff">
+              <table
+                v-if="getMetadataChanges(item).length > 0"
+                class="st-cw-meta-diff"
+                :class="{ 'st-cw-meta-diff--add': isPureAddMetadata(item) }"
+              >
+                <colgroup>
+                  <col class="st-cw-meta-col-key" />
+                  <col v-if="!isPureAddMetadata(item)" class="st-cw-meta-col-before" />
+                  <col />
+                </colgroup>
                 <thead>
                   <tr>
                     <th>属性</th>
-                    <th>原值</th>
-                    <th>改后</th>
+                    <th v-if="!isPureAddMetadata(item)">原值</th>
+                    <th>{{ isPureAddMetadata(item) ? '设定值' : '改后' }}</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr v-for="row in getMetadataChanges(item)" :key="row.field">
                     <td :title="`原始字段名：${row.field}`">{{ getMetaFieldLabel(row.field) }}</td>
-                    <td class="st-cw-diff-cell-before">{{ row.before }}</td>
+                    <td v-if="!isPureAddMetadata(item)" class="st-cw-diff-cell-before">
+                      {{ row.before }}
+                    </td>
                     <td class="st-cw-diff-cell-after">{{ row.after }}</td>
                   </tr>
                 </tbody>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import type { CompatLevel, StagingDiffItem, WorkbenchMessage } from '@/types';
 import { applyTextEdit, computeDiffShrinkWarning } from '@/domain/diffEngine';
 import { isReadResultFoldedInContext } from '@/domain/promptAssembler';
@@ -398,6 +398,31 @@ async function handleSend(): Promise<void> {
   scrollToBottom(true);
 }
 
+const COMPOSER_MIN_HEIGHT = 36;
+const COMPOSER_MAX_HEIGHT = 160;
+
+function syncComposerHeight(): void {
+  const el = composerEl.value;
+  if (!el) return;
+  el.style.height = 'auto';
+  const next = Math.min(COMPOSER_MAX_HEIGHT, Math.max(COMPOSER_MIN_HEIGHT, el.scrollHeight));
+  el.style.height = `${next}px`;
+  el.style.overflowY = el.scrollHeight > COMPOSER_MAX_HEIGHT ? 'auto' : 'hidden';
+}
+
+watch(
+  () => props.store.draftInput.value,
+  async () => {
+    await nextTick();
+    syncComposerHeight();
+  },
+  { immediate: true },
+);
+
+onMounted(() => {
+  syncComposerHeight();
+});
+
 function handleComposerKeydown(event: KeyboardEvent): void {
   if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
     event.preventDefault();
@@ -757,7 +782,7 @@ defineExpose({
             class="st-cw-btn st-cw-btn--sm"
             :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'brainstorm' }"
             :disabled="store.isGenerating.value"
-            title="讨论模式：仅按需查阅，不生成改卡提案"
+            title="讨论模式：AI 仅查阅设定与脑暴构思，不会输出改卡补丁"
             @click="store.setAuthoringMode('brainstorm')"
           >
             💭 讨论
@@ -767,7 +792,7 @@ defineExpose({
             class="st-cw-btn st-cw-btn--sm"
             :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'patch' }"
             :disabled="store.isGenerating.value"
-            title="改卡模式：生成结构化改卡提案进入「提案」审阅队列"
+            title="改卡模式：AI 可输出结构化改卡提案，进入右侧「提案」等你审阅确认后再写入"
             @click="store.setAuthoringMode('patch')"
           >
             🛠️ 改卡
@@ -795,8 +820,8 @@ defineExpose({
           </select>
           <button
             type="button"
-            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-            title="打开制卡经验配方管理窗口（了解用途、新建、从当前卡提炼或切换挂载）"
+            class="st-cw-btn st-cw-btn--sm"
+            title="管理制卡经验配方（新建、从当前卡提炼或切换挂载）"
             @click="showBlueprintManager = true"
           >
             管理
@@ -891,7 +916,7 @@ defineExpose({
           </button>
         </div>
         <span v-else class="st-cw-text-xs st-cw-text-muted">
-          快捷指令栏已清空，可点右侧「管理」重新固定或新建
+          暂无快捷指令
         </span>
 
         <div class="st-cw-capsules-controls">
@@ -899,15 +924,15 @@ defineExpose({
             v-if="overflowBarChips.length > 0"
             :items="overflowMenuItems"
             :trigger-label="`+${overflowBarChips.length} 更多 ▾`"
-            trigger-class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+            trigger-class="st-cw-btn st-cw-btn--sm"
             trigger-title="查看其余已启用的快捷指令"
             aria-label="更多快捷指令"
             @select="handleOverflowChipSelect"
           />
           <button
             type="button"
-            class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
-            title="管理快捷指令：自定义固定、隐藏默认项、拖拽排序与展示数量上限"
+            class="st-cw-btn st-cw-btn--sm"
+            title="管理快捷指令（固定/隐藏、拖拽排序、数量上限与新建）"
             @click="showQuickPromptManager = true"
           >
             ⚙ 管理
@@ -915,19 +940,20 @@ defineExpose({
         </div>
       </div>
 
-      <!-- Layer 3: Textarea + Send / Stop -->
+      <!-- Layer 3: Single-line Auto-Growing Textarea + Aligned Send / Stop -->
       <div class="st-cw-composer-row">
         <textarea
           ref="composerEl"
           v-model="store.draftInput.value"
           class="st-cw-textarea st-cw-composer-input"
-          rows="2"
+          rows="1"
           :disabled="store.threadReadError.value !== null"
           :placeholder="
             store.boundAsset.value && store.authoringMode.value === 'patch'
-              ? '输入改卡需求，模型将生成结构化提案供审阅写入…（Ctrl/Cmd + Enter 发送）'
-              : '输入角色灵感、世界观拆解要求或润色需求…（Ctrl/Cmd + Enter 发送）'
+              ? '输入改卡需求，生成提案供审阅…（Ctrl/Cmd + Enter 发送）'
+              : '输入角色灵感或修改需求…（Ctrl/Cmd + Enter 发送）'
           "
+          @input="syncComposerHeight"
           @keydown="handleComposerKeydown"
         />
 
@@ -935,7 +961,7 @@ defineExpose({
           <button
             v-if="store.isGenerating.value"
             type="button"
-            class="st-cw-btn st-cw-btn--danger"
+            class="st-cw-btn st-cw-btn--danger st-cw-composer-send-btn"
             @click="store.stopActiveGeneration()"
           >
             ■ 停止
@@ -943,7 +969,7 @@ defineExpose({
           <button
             v-else
             type="button"
-            class="st-cw-btn st-cw-btn--primary"
+            class="st-cw-btn st-cw-btn--primary st-cw-composer-send-btn"
             :disabled="
               isParsingAttachment ||
               (!store.draftInput.value.trim() && store.pendingAttachments.value.length === 0) ||
@@ -979,8 +1005,8 @@ defineExpose({
     <WideModal
       v-if="showBlueprintManager"
       :open="showBlueprintManager"
-      title="📐 制卡经验配方管理"
-      subtitle="沉淀你的卡型骨架、槽位分层与写作风格，按对话单选挂载在历史后作为参考框架。"
+      title="📐 制卡经验配方"
+      subtitle="按对话单选挂载的个人卡型骨架模板（与通用积木互补）。"
       size="lg"
       @close="showBlueprintManager = false"
     >

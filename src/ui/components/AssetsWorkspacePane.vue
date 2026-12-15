@@ -42,12 +42,17 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'open-card-picker'): void;
+  (e: 'open-standalone-wb-picker'): void;
   (e: 'open-diff'): void;
   (e: 'open-preview'): void;
   (e: 'open-audition'): void;
   (e: 'insert-to-chat', text: string): void;
   (e: 'send-to-chat', text: string): void;
 }>();
+
+const isStandaloneMode = computed(
+  () => props.store.threadProfileState.value.bindingKind === 'standalone_worldbook',
+);
 
 function runGuarded(action: () => void | Promise<void>, options?: GuardUnsavedOptions): void {
   if (props.guardUnsaved) {
@@ -110,7 +115,10 @@ const isCardDirty = computed(() => {
 });
 
 const isWbDirty = computed(() => {
-  if (!props.store.boundAsset.value || draft.editingWbUid === null) return false;
+  const hasActiveWb = isStandaloneMode.value
+    ? props.store.standaloneWorldbookAsset.value?.status === 'loaded'
+    : Boolean(props.store.boundAsset.value);
+  if (!hasActiveWb || draft.editingWbUid === null) return false;
   if (draft.editingWbUid === 'new') return true;
   if (!draft.wbBaselineEntry) return false;
   return (
@@ -184,12 +192,51 @@ watch(
   { immediate: true },
 );
 
+watch(
+  () => [
+    isStandaloneMode.value,
+    props.store.activeThread.value.id,
+    props.store.standaloneWorldbookAsset.value?.worldbookName,
+    props.store.standaloneWorldbookAsset.value?.worldbookFingerprint,
+  ],
+  ([standalone]) => {
+    if (standalone) {
+      if (draft.activeSubTab !== 'worldbook' && draft.activeSubTab !== 'snapshots') {
+        draft.activeSubTab = 'worldbook';
+      }
+      props.store.syncAssetEditorDraftWithStandaloneWorldbook(false);
+    }
+  },
+  { immediate: true },
+);
+
 // Consume quick-fill requests from Chat bubbles or Scratchpad notes
 watch(
   () => props.store.pendingQuickFill.value?.nonce,
   async () => {
     const req = props.store.consumeQuickFill();
-    if (!req || !props.store.boundAsset.value) return;
+    if (!req) return;
+
+    if (req.target === 'worldbook_new') {
+      const hasWbTarget = isStandaloneMode.value
+        ? props.store.standaloneWorldbookAsset.value?.status === 'loaded'
+        : Boolean(props.store.boundAsset.value);
+      if (!hasWbTarget) return;
+      draft.activeSubTab = 'worldbook';
+      await nextTick();
+      worldbookSectionRef.value?.requestCreateWorldbookEntry(
+        req.title || req.worldbookFields?.comment || '新世界书条目',
+        req.content,
+        req.worldbookFields,
+      );
+      feedback.value = {
+        type: 'info',
+        text: '已预填新世界书条目表单（含触发策略、关键词、位置、排序与时序字段），核对后点击保存。',
+      };
+      return;
+    }
+
+    if (!props.store.boundAsset.value) return;
 
     if (req.target === 'description') {
       draft.activeSubTab = 'card';
@@ -206,17 +253,6 @@ watch(
       feedback.value = {
         type: 'info',
         text: '已追加为新额外开场白草稿，检查后点击「保存角色卡修改」落盘。',
-      };
-    } else if (req.target === 'worldbook_new') {
-      draft.activeSubTab = 'worldbook';
-      await nextTick();
-      worldbookSectionRef.value?.requestCreateWorldbookEntry(
-        req.title || '新世界书条目',
-        req.content,
-      );
-      feedback.value = {
-        type: 'info',
-        text: '已预填新世界书条目表单，完善关键词与位置后点击保存。',
       };
     }
   },
@@ -237,9 +273,16 @@ const cardDisplayName = computed(() =>
     : props.store.activeThread.value.boundCard?.displayName ?? '',
 );
 
-const worldbookCount = computed(() =>
-  props.store.boundAsset.value ? getSortedWorldbookEntries(props.store.boundAsset.value).length : 0,
-);
+const worldbookCount = computed(() => {
+  if (isStandaloneMode.value) {
+    const wb =
+      props.store.standaloneWorldbookAsset.value?.status === 'loaded'
+        ? props.store.standaloneWorldbookAsset.value.worldbook
+        : null;
+    return wb?.entries ? Object.keys(wb.entries).length : 0;
+  }
+  return props.store.boundAsset.value ? getSortedWorldbookEntries(props.store.boundAsset.value).length : 0;
+});
 const cardRegexCount = computed(() =>
   props.store.boundAsset.value ? getCardScopedRegexes(props.store.boundAsset.value.card).length : 0,
 );
@@ -248,7 +291,11 @@ const cardScriptsCount = computed(() =>
     ? normalizeCardScriptsReadOnly(props.store.boundAsset.value.card).scripts.length
     : 0,
 );
-const snapshotCount = computed(() => props.store.cardSnapshotsIndex.value?.snapshots.length ?? 0);
+const snapshotCount = computed(() =>
+  isStandaloneMode.value
+    ? (props.store.standaloneWorldbookSnapshotsIndex.value?.snapshots.length ?? 0)
+    : (props.store.cardSnapshotsIndex.value?.snapshots.length ?? 0),
+);
 
 function resetScopeAfterManualRetry(
   scope: 'card' | 'worldbook' | 'regex' | 'scripts' | null,
@@ -277,6 +324,23 @@ async function runManualOps(
   feedback.value = null;
   pendingManualOps.value = ops;
   pendingManualScope.value = scope;
+  if (isStandaloneMode.value) {
+    const outcome = await props.store.applyManualStandaloneWorldbookOps(ops, {
+      ...options,
+      snapshotLabel: label,
+    });
+    if (outcome.status === 'ok') {
+      pendingManualOps.value = null;
+      pendingManualScope.value = null;
+      feedback.value = { type: 'info', text: '独立世界书已安全保存（已留存写前快照）。' };
+      return true;
+    }
+    if (outcome.status === 'error' || outcome.status === 'worldbook_missing') {
+      feedback.value = { type: 'danger', text: outcome.error };
+    }
+    return false;
+  }
+
   const outcome = await props.store.applyManualAssetOps(ops, {
     ...options,
     snapshotLabel: label,
@@ -291,10 +355,29 @@ async function runManualOps(
 }
 
 async function handleForceOverwriteManualConflicts(): Promise<void> {
+  if (isStandaloneMode.value) {
+    const outcome = props.store.lastStandaloneWriteOutcome.value;
+    if (!outcome || outcome.status !== 'conflict' || !pendingManualOps.value) return;
+    const ids = outcome.conflicts
+      .filter((c) => !c.nonOverridable && !c.pendingBinding)
+      .map((c) => c.diffId);
+    if (ids.length === 0) return;
+    const ok = await runManualOps(pendingManualOps.value, '强制覆盖冲突保存前', 'worldbook', {
+      forceOverwriteConflictIds: ids,
+    });
+    if (ok) {
+      resetScopeAfterManualRetry('worldbook');
+    }
+    return;
+  }
+
   const outcome = props.store.lastWriteOutcome.value;
   if (!outcome || outcome.status !== 'conflict' || !pendingManualOps.value) return;
   const scope = pendingManualScope.value ?? 'card';
-  const ids = outcome.conflicts.map((c) => c.diffId);
+  const ids = outcome.conflicts
+    .filter((c) => !c.nonOverridable && !c.pendingBinding)
+    .map((c) => c.diffId);
+  if (ids.length === 0) return;
   const ok = await runManualOps(pendingManualOps.value, '强制覆盖冲突保存前', scope, {
     forceOverwriteConflictIds: ids,
   });
@@ -346,6 +429,38 @@ function openCopyFormInSnapshots(): void {
 const assetNotices = computed<NoticeStackItem[]>(() => {
   const list: NoticeStackItem[] = [];
   const bound = props.store.activeThread.value.boundCard;
+
+  if (isStandaloneMode.value) {
+    if (props.store.standaloneWorldbookError.value) {
+      list.push({
+        id: 'standalone-wb-error',
+        level: 'danger',
+        priority: 1,
+        message: props.store.standaloneWorldbookError.value,
+      });
+    }
+    if (props.store.standaloneWorldbookLoading.value) {
+      list.push({
+        id: 'standalone-wb-loading',
+        level: 'info',
+        priority: 3,
+        message: '正在从服务端读取独立世界书…',
+      });
+    }
+    if (feedback.value) {
+      list.push({
+        id: 'asset-feedback',
+        level: feedback.value.type,
+        priority: 4,
+        message: feedback.value.text,
+        dismissible: true,
+        onDismiss: () => {
+          feedback.value = null;
+        },
+      });
+    }
+    return list;
+  }
 
   if (bound?.missing) {
     list.push({
@@ -443,9 +558,132 @@ defineExpose({
 
 <template>
   <section class="st-cw-panel">
-    <!-- Unbound State -->
+    <!-- Phase 7B: Standalone Worldbook Unbound EmptyState -->
     <EmptyState
-      v-if="!store.activeThread.value.boundCard"
+      v-if="isStandaloneMode && !store.activeThread.value.boundWorldbookName"
+      title="尚未绑定独立世界书"
+      description="当前会话处于「独立世界书」模式，无需绑定角色卡。请先选择一本已有酒馆世界书或新建一本独立世界书；也可以直接在对话区粘贴素材或「摘取酒馆素材」生成条目，待转提案时再选书。"
+      :is-dual-pane="isDualPane"
+    >
+      <template #actions>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--primary"
+          @click="emit('open-standalone-wb-picker')"
+        >
+          📚 选择或新建独立世界书
+        </button>
+      </template>
+    </EmptyState>
+
+    <!-- Phase 7B: Standalone Worldbook Bound Workspace (Only Worldbook + Snapshots) -->
+    <template v-else-if="isStandaloneMode">
+      <nav class="st-cw-subtabs" aria-label="独立世界书资产子面板">
+        <button
+          type="button"
+          class="st-cw-subtab"
+          :class="{ 'st-cw-subtab--active': activeSubTab === 'worldbook' }"
+          @click="activeSubTab = 'worldbook'"
+        >
+          📚 世界书 ({{ worldbookCount }})
+        </button>
+        <button
+          type="button"
+          class="st-cw-subtab"
+          :class="{ 'st-cw-subtab--active': activeSubTab === 'snapshots' }"
+          @click="activeSubTab = 'snapshots'"
+        >
+          🕒 快照 ({{ snapshotCount }})
+        </button>
+      </nav>
+
+      <div class="st-cw-panel-scroll">
+        <div v-if="assetNotices.length > 0" class="st-cw-asset-notices">
+          <NoticeStack :items="assetNotices" :max-visible="2" />
+        </div>
+
+        <div
+          v-if="pendingManualOps && store.lastStandaloneWriteOutcome.value?.status === 'conflict'"
+          class="st-cw-banner st-cw-banner--warn st-cw-banner--col st-cw-mb-sm"
+        >
+          <div>
+            <strong>检测到独立世界书保存冲突或写入待核对，已暂停写入：</strong>
+            <ul class="st-cw-conflict-list">
+              <li v-for="c in store.lastStandaloneWriteOutcome.value.conflicts" :key="c.diffId">
+                {{ c.summary }}：{{ c.reason }}
+              </li>
+            </ul>
+          </div>
+          <div class="st-cw-toolbar-row">
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              :disabled="store.isWritingAsset.value || store.isGenerating.value"
+              @click="handleRefreshLatest"
+            >
+              重新加载最新世界书
+            </button>
+            <TwoStepConfirm
+              v-if="
+                store.lastStandaloneWriteOutcome.value.conflicts.length > 0 &&
+                store.lastStandaloneWriteOutcome.value.conflicts.every((c) => !c.nonOverridable && !c.pendingBinding)
+              "
+              label="强制覆盖冲突项"
+              confirm-label="确认强制覆盖"
+              :disabled="store.isWritingAsset.value || store.isGenerating.value"
+              @confirm="handleForceOverwriteManualConflicts"
+            />
+          </div>
+        </div>
+
+        <div
+          v-else-if="pendingManualOps && store.lastStandaloneWriteOutcome.value?.status === 'snapshot_failed'"
+          class="st-cw-banner st-cw-banner--danger st-cw-banner--col st-cw-mb-sm"
+        >
+          <span>写前快照保存失败：{{ store.lastStandaloneWriteOutcome.value.error }}</span>
+          <div class="st-cw-toolbar-row">
+            <TwoStepConfirm
+              label="不留快照继续写入"
+              confirm-label="确认跳过快照"
+              :disabled="store.isWritingAsset.value || store.isGenerating.value"
+              @confirm="handleSkipSnapshotManualSave"
+            />
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              @click="store.clearLastStandaloneWriteOutcome()"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+
+        <WorldbookSection
+          v-if="activeSubTab === 'worldbook'"
+          ref="worldbookSectionRef"
+          :store="store"
+          :card-display-name="store.activeThread.value.boundWorldbookName || ''"
+          :run-guarded="runGuarded"
+          :run-manual-ops="runManualOps"
+          @open-diff="emit('open-diff')"
+          @open-standalone-wb-picker="emit('open-standalone-wb-picker')"
+          @feedback="(f) => (feedback = f)"
+        />
+
+        <SnapshotsSection
+          v-else
+          ref="snapshotsSectionRef"
+          :store="store"
+          :card-display-name="store.activeThread.value.boundWorldbookName || ''"
+          :run-guarded="runGuarded"
+          @feedback="(f) => (feedback = f)"
+        />
+      </div>
+    </template>
+
+    <!-- Character Card Unbound State -->
+    <EmptyState
+      v-else-if="!store.activeThread.value.boundCard"
       title="当前写卡对话处于自由脑暴态"
       description="尚未绑定目标角色卡。可先在{chat}自由构思，或随时选卡/新建卡；工作台对话独立存储，不会干扰酒馆正常的 RP 聊天存档。"
       :is-dual-pane="isDualPane"
@@ -575,6 +813,10 @@ defineExpose({
               2. 另存为新副本
             </button>
             <TwoStepConfirm
+              v-if="
+                store.lastWriteOutcome.value.conflicts.length > 0 &&
+                store.lastWriteOutcome.value.conflicts.every((c) => !c.nonOverridable && !c.pendingBinding)
+              "
               label="3. 强制覆盖冲突项"
               confirm-label="确认强制覆盖"
               :disabled="store.isWritingAsset.value || store.isGenerating.value"

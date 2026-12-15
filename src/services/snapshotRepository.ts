@@ -7,7 +7,10 @@ import type {
   SnapshotBackupBundle,
   SnapshotReason,
   SnapshotsManifestDocument,
+  SnapshotTargetScope,
+  StandaloneWorldbookState,
 } from '@/types';
+import { STANDALONE_WORLDBOOK_SNAPSHOT_PREFIX } from '@/types';
 import { mergeSnapshotBundles } from '@/domain/assetMerge';
 import { deepClone } from '@/domain/diffEngine';
 import {
@@ -23,6 +26,18 @@ import {
 } from './storage/types';
 
 export const MAX_ROLLING_SNAPSHOTS = 12;
+
+export function makeStandaloneWorldbookSnapshotKey(worldbookName: string): string {
+  return `${STANDALONE_WORLDBOOK_SNAPSHOT_PREFIX}${worldbookName}`;
+}
+
+export function parseStandaloneWorldbookSnapshotKey(avatarKey: string): string | null {
+  if (typeof avatarKey !== 'string' || !avatarKey.startsWith(STANDALONE_WORLDBOOK_SNAPSHOT_PREFIX)) {
+    return null;
+  }
+  const name = avatarKey.slice(STANDALONE_WORLDBOOK_SNAPSHOT_PREFIX.length).trim();
+  return name || null;
+}
 
 export interface CreateSnapshotOptions {
   reason: SnapshotReason;
@@ -109,13 +124,25 @@ export class SnapshotRepository {
     };
   }
 
-  private async upsertManifestEntry(cardKey: string, avatar: string, updatedAt: number): Promise<void> {
+  private async upsertManifestEntry(
+    cardKey: string,
+    avatar: string,
+    updatedAt: number,
+    meta?: { targetScope?: SnapshotTargetScope; worldbookName?: string },
+  ): Promise<void> {
     const manifest = await this.loadManifest();
+    const entry = {
+      cardKey,
+      avatar,
+      ...(meta?.targetScope ? { targetScope: meta.targetScope } : {}),
+      ...(meta?.worldbookName ? { worldbookName: meta.worldbookName } : {}),
+      updatedAt,
+    };
     const idx = manifest.cards.findIndex((c) => c.cardKey === cardKey);
     if (idx >= 0) {
-      manifest.cards[idx] = { cardKey, avatar, updatedAt };
+      manifest.cards[idx] = entry;
     } else {
-      manifest.cards.push({ cardKey, avatar, updatedAt });
+      manifest.cards.push(entry);
     }
     await this.storage.saveJson(SNAPSHOTS_MANIFEST_FILE_NAME, manifest);
   }
@@ -138,7 +165,7 @@ export class SnapshotRepository {
     const raw = await this.storage.loadJson<CardSnapshotIndex>(indexFile);
     if (!raw) return null;
 
-    if (raw.avatar !== avatar) {
+    if (raw.avatar !== avatar || raw.targetScope === 'standalone_worldbook') {
       throw new Error(
         `快照卡键冲突（cardKey=${cardKey}）：索引归属「${raw.avatar}」，与当前卡「${avatar}」不符，已中止操作以防止数据混淆`,
       );
@@ -148,6 +175,7 @@ export class SnapshotRepository {
       schemaVersion: 1,
       cardKey: raw.cardKey || cardKey,
       avatar: raw.avatar,
+      targetScope: 'character_card',
       baselineId: typeof raw.baselineId === 'string' ? raw.baselineId : null,
       snapshots: Array.isArray(raw.snapshots) ? raw.snapshots : [],
       updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
@@ -162,12 +190,249 @@ export class SnapshotRepository {
     const docFile = getSnapshotDocFileName(cardKey, snapshotId);
     const doc = await this.storage.loadJson<CardSnapshotDocument>(docFile);
     if (!doc) return null;
-    if (doc.avatar !== avatar) {
+    if (doc.avatar !== avatar || doc.targetScope === 'standalone_worldbook') {
       throw new Error(
-        `快照文档归属校验失败：期望「${avatar}」，实际「${doc.avatar}」`,
+        `快照文档归属校验失败：期望角色卡「${avatar}」，实际「${doc.avatar}」`,
       );
     }
     return doc;
+  }
+
+  // --- Phase 7B (§4.1): Native Standalone Worldbook Snapshots (`wb://<worldbookName>`, card: null) ---
+
+  public async loadStandaloneWorldbookIndex(
+    worldbookName: string,
+  ): Promise<CardSnapshotIndex | null> {
+    const cleanName = worldbookName.trim();
+    if (!cleanName) return null;
+    const avatarKey = makeStandaloneWorldbookSnapshotKey(cleanName);
+    const cardKey = deriveCardKey(avatarKey);
+    const raw = await this.storage.loadJson<CardSnapshotIndex>(getSnapshotIndexFileName(cardKey));
+    if (!raw) return null;
+
+    if (
+      raw.avatar !== avatarKey ||
+      raw.targetScope !== 'standalone_worldbook' ||
+      (raw.worldbookName && raw.worldbookName !== cleanName)
+    ) {
+      throw new Error(
+        `独立世界书快照键冲突（key=${cardKey}）：索引归属「${raw.avatar}」，与目标世界书「${cleanName}」不符，已中止操作`,
+      );
+    }
+
+    return {
+      schemaVersion: 1,
+      cardKey: raw.cardKey || cardKey,
+      avatar: avatarKey,
+      targetScope: 'standalone_worldbook',
+      worldbookName: cleanName,
+      baselineId: typeof raw.baselineId === 'string' ? raw.baselineId : null,
+      snapshots: Array.isArray(raw.snapshots) ? raw.snapshots : [],
+      updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
+    };
+  }
+
+  public async loadStandaloneWorldbookSnapshotDocument(
+    worldbookName: string,
+    snapshotId: string,
+  ): Promise<CardSnapshotDocument | null> {
+    const cleanName = worldbookName.trim();
+    if (!cleanName) return null;
+    const avatarKey = makeStandaloneWorldbookSnapshotKey(cleanName);
+    const cardKey = deriveCardKey(avatarKey);
+    const doc = await this.storage.loadJson<CardSnapshotDocument>(
+      getSnapshotDocFileName(cardKey, snapshotId),
+    );
+    if (!doc) return null;
+    if (
+      doc.avatar !== avatarKey ||
+      doc.targetScope !== 'standalone_worldbook' ||
+      doc.worldbookName !== cleanName ||
+      doc.card !== null
+    ) {
+      throw new Error(
+        `独立世界书快照归属校验失败：期望「${cleanName}」，实际「${doc.worldbookName || doc.avatar}」`,
+      );
+    }
+    return doc;
+  }
+
+  public ensureStandaloneWorldbookBaseline(
+    state: StandaloneWorldbookState,
+  ): Promise<CreateSnapshotResult | null> {
+    if (state.status !== 'loaded' || !state.worldbook || !state.worldbookName.trim()) {
+      return Promise.resolve(null);
+    }
+    return this.enqueueMutation(async () => {
+      const existing = await this.loadStandaloneWorldbookIndex(state.worldbookName);
+      if (existing && existing.baselineId) {
+        return null;
+      }
+      return this.createStandaloneWorldbookSnapshotUnlocked(state, {
+        reason: 'baseline',
+        isBaseline: true,
+        label: defaultSnapshotLabel('baseline'),
+      });
+    });
+  }
+
+  public createStandaloneWorldbookSnapshot(
+    state: StandaloneWorldbookState,
+    options: CreateSnapshotOptions,
+  ): Promise<CreateSnapshotResult> {
+    return this.enqueueMutation(() =>
+      this.createStandaloneWorldbookSnapshotUnlocked(state, options),
+    );
+  }
+
+  private async createStandaloneWorldbookSnapshotUnlocked(
+    state: StandaloneWorldbookState,
+    options: CreateSnapshotOptions,
+  ): Promise<CreateSnapshotResult> {
+    const wbName = state.worldbookName.trim();
+    if (!wbName || state.status !== 'loaded' || !state.worldbook) {
+      throw new Error('独立世界书尚未加载完成，无法创建快照');
+    }
+    const avatarKey = makeStandaloneWorldbookSnapshotKey(wbName);
+    const cardKey = deriveCardKey(avatarKey);
+    const freshIndex = (await this.loadStandaloneWorldbookIndex(wbName)) ?? {
+      schemaVersion: 1 as const,
+      cardKey,
+      avatar: avatarKey,
+      targetScope: 'standalone_worldbook' as const,
+      worldbookName: wbName,
+      baselineId: null,
+      snapshots: [],
+      updatedAt: Date.now(),
+    };
+
+    const worldbookCopy = deepClone(state.worldbook);
+    const contentHash = computeFingerprint({
+      targetScope: 'standalone_worldbook',
+      worldbookName: wbName,
+      worldbook: worldbookCopy,
+    });
+
+    const isBaseline = Boolean(
+      options.isBaseline || (options.reason === 'baseline' && !freshIndex.baselineId),
+    );
+
+    if (!isBaseline && freshIndex.snapshots.length > 0) {
+      const latest = [...freshIndex.snapshots].sort((a, b) => b.createdAt - a.createdAt)[0];
+      if (latest && latest.contentHash === contentHash) {
+        return {
+          status: 'deduplicated',
+          existingId: latest.id,
+          index: freshIndex,
+        };
+      }
+    }
+
+    const now = Date.now();
+    const snapId = generateSafeId(isBaseline ? 'wbase' : 'wsnap');
+    const label = options.label?.trim() || defaultSnapshotLabel(options.reason);
+
+    const doc: CardSnapshotDocument = {
+      schemaVersion: 1,
+      id: snapId,
+      cardKey,
+      avatar: avatarKey,
+      targetScope: 'standalone_worldbook',
+      worldbookName: wbName,
+      isBaseline,
+      label,
+      reason: options.reason,
+      createdAt: now,
+      contentHash,
+      card: null,
+      primaryWorldbookName: wbName,
+      worldbook: worldbookCopy,
+    };
+
+    const approxBytes = JSON.stringify(doc).length;
+    const wbCount = worldbookCopy.entries ? Object.keys(worldbookCopy.entries).length : 0;
+
+    const meta: CardSnapshotMeta = {
+      id: snapId,
+      cardKey,
+      targetScope: 'standalone_worldbook',
+      worldbookName: wbName,
+      isBaseline,
+      label,
+      reason: options.reason,
+      createdAt: now,
+      contentHash,
+      primaryWorldbookName: wbName,
+      worldbookEntryCount: wbCount,
+      approxBytes,
+    };
+
+    await this.storage.saveJson(getSnapshotDocFileName(cardKey, snapId), doc);
+
+    const allMetas = [...freshIndex.snapshots, meta];
+    const baselines = allMetas
+      .filter((m) => m.isBaseline)
+      .sort((a, b) => a.createdAt - b.createdAt);
+    const rolling = allMetas
+      .filter((m) => !m.isBaseline)
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    const keptRolling = rolling.slice(0, MAX_ROLLING_SNAPSHOTS);
+    const evictedRolling = rolling.slice(MAX_ROLLING_SNAPSHOTS);
+
+    const updatedIndex: CardSnapshotIndex = {
+      schemaVersion: 1,
+      cardKey,
+      avatar: avatarKey,
+      targetScope: 'standalone_worldbook',
+      worldbookName: wbName,
+      baselineId: baselines[0]?.id ?? freshIndex.baselineId,
+      snapshots: [...baselines, ...keptRolling],
+      updatedAt: now,
+    };
+
+    await this.storage.saveJson(getSnapshotIndexFileName(cardKey), updatedIndex);
+    await this.upsertManifestEntry(cardKey, avatarKey, now, {
+      targetScope: 'standalone_worldbook',
+      worldbookName: wbName,
+    });
+
+    for (const evicted of evictedRolling) {
+      await this.storage
+        .deleteFile(getSnapshotDocFileName(cardKey, evicted.id))
+        .catch(() => undefined);
+    }
+
+    return {
+      status: 'created',
+      snapshot: meta,
+      index: updatedIndex,
+    };
+  }
+
+  public deleteStandaloneWorldbookRollingSnapshot(
+    worldbookName: string,
+    snapshotId: string,
+  ): Promise<CardSnapshotIndex | null> {
+    return this.enqueueMutation(async () => {
+      const cleanName = worldbookName.trim();
+      const index = await this.loadStandaloneWorldbookIndex(cleanName);
+      if (!index) return null;
+
+      const target = index.snapshots.find((m) => m.id === snapshotId);
+      if (!target) return index;
+      if (target.isBaseline) {
+        throw new Error('初始基线快照（Initial Baseline）已锁定，不可删除');
+      }
+
+      const cardKey = deriveCardKey(makeStandaloneWorldbookSnapshotKey(cleanName));
+      index.snapshots = index.snapshots.filter((m) => m.id !== snapshotId);
+      index.updatedAt = Date.now();
+
+      await this.storage.saveJson(getSnapshotIndexFileName(cardKey), index);
+      await this.storage.deleteFile(getSnapshotDocFileName(cardKey, snapshotId)).catch(() => undefined);
+      return index;
+    });
   }
 
   /**
@@ -368,7 +633,7 @@ export class SnapshotRepository {
 
       for (const meta of oldIndex.snapshots) {
         const oldDoc = await this.loadSnapshotDocument(oldAvatar, meta.id);
-        if (!oldDoc) continue;
+        if (!oldDoc || !oldDoc.card || oldDoc.targetScope === 'standalone_worldbook') continue;
 
         const nextDoc: CardSnapshotDocument = {
           ...oldDoc,
@@ -527,6 +792,8 @@ export class SnapshotRepository {
         manifestCards.push({
           cardKey: index.cardKey,
           avatar: index.avatar,
+          ...(index.targetScope ? { targetScope: index.targetScope } : {}),
+          ...(index.worldbookName ? { worldbookName: index.worldbookName } : {}),
           updatedAt: index.updatedAt,
         });
       }

@@ -14,6 +14,9 @@ import type {
   ContextOverflowState,
   CustomQuickPrompt,
   DockedWidthPreset,
+  EphemeralTurnImage,
+  ImageAttachmentMeta,
+  LastSentImageHydrationInfo,
   LastSentPromptSnapshot,
   MvuCdnPreference,
   NormalizedCardScript,
@@ -34,7 +37,13 @@ import type {
   ScratchpadItem,
   ScratchpadStatus,
   StagingDiffItem,
+  StandaloneWorldbookState,
+  StandaloneWorldbookWriteOutcome,
   StorageMode,
+  TaskProfile,
+  TaskProfileBindingKind,
+  TaskProfileOutputParserId,
+  TaskProfileProtocolPolicy,
   ThreadDocument,
   ThreadsIndexDocument,
   ThreadSummary,
@@ -62,17 +71,38 @@ import {
 } from '@/domain/builtinPacks';
 import {
   buildResidentCardCatalog,
+  buildResidentStandaloneWorldbookCatalog,
   DEFAULT_CATALOG_MAX_CHARS,
   DEFAULT_MVU_SUMMARY_MAX_CHARS,
   getBuiltInProtocolGuide,
   getCardAlternateGreetings,
   getCardScopedRegexes,
   getCardTextField,
+  getStandaloneWorldbookProtocolGuide,
   getUnboundManualProtocolGuide,
 } from '@/domain/cardCatalogBuilder';
 import { DEFAULT_DIAGNOSTICS_MAX_CHARS } from '@/domain/liveFloorDiagnostics';
 import { ingestReferenceDocument, type FileLikeInput } from '@/domain/docIngest';
+import type { ParsedWorldbookEntryBlock } from '@/domain/outputParsers';
 import { DEFAULT_READ_MAX_CHARS } from '@/domain/protocolParser';
+import type { ResponseEnvelopeOptions } from '@/domain/responseEnvelope';
+import {
+  ALL_BUILTIN_PROFILE_IDS,
+  BUILTIN_CARD_PROFILE_ID,
+  cloneTaskProfile,
+  createBuiltinTaskProfiles,
+  exportSingleTaskProfileJson,
+  exportTaskProfilesLibraryJson,
+  getBuiltinTaskProfileById,
+  isBuiltinProfileId,
+  isProtectedBuiltinProfileId,
+  makeProfileQuickPromptKey,
+  parseImportedTaskProfilesJson,
+  reconcileBuiltinProfileSeeding,
+  resolveThreadProfileState,
+  validateTaskProfile,
+  type ThreadProfileResolution,
+} from '@/domain/taskProfiles';
 import {
   extractEditableTavernHelperState,
   getTopLevelScriptIds,
@@ -82,12 +112,16 @@ import {
   buildIncrementalCardScriptUpdateOp,
   buildIncrementalRegexUpdateOp,
   buildIncrementalWorldbookUpdateOp,
+  canRebaselineDiffItemAgainstCard,
+  canRebaselineDiffItemAgainstStandaloneWorldbook,
+  computeWorldbookDeleteEntryFingerprint,
   createCardScriptFormState,
   createRegexScriptFormState,
   createWorldbookEntryFormState,
   deepClone,
   depthPromptBaseline,
   evaluateSingleOpAgainstFresh,
+  evaluateSingleOpAgainstStandaloneWorldbook,
   findWorldbookEntryKey,
   type CardScriptFormState,
   type RegexScriptFormState,
@@ -112,13 +146,16 @@ import {
   estimateTokens,
   formatMessageWithAttachments,
   isReadResultFoldedInContext,
+  type ActiveTurnImageAnchorSpec,
 } from '@/domain/promptAssembler';
 import {
   computeContextBudgetMetrics,
+  createImageAnchorToken,
   DEFAULT_COMPAT_LEVEL,
   inspectOverflowRemediationInfo,
   runPromptPipelineAsync,
   runPromptPipelineSync,
+  stripImageAnchorToken,
   type PromptPipelineAdapters,
   type PromptPipelineInput,
 } from '@/domain/promptPipeline';
@@ -147,13 +184,16 @@ import {
 import {
   AssetWriteTransaction,
   type BindWorldbookParams,
+  type CreateStandaloneWorldbookOutcome,
   type SaveAsNewCardCopyOutcome,
 } from '@/services/assetWriteTransaction';
 import {
   ChatCompletionChannel,
   defaultChatCompletionChannel,
+  type ChannelImageHydrationRequest,
   type EffectiveMaxTokensInfo,
 } from '@/services/chatCompletionChannel';
+import { TurnImageCache } from '@/services/turnImageCache';
 import {
   continuationScope,
   GenerationRunner,
@@ -192,7 +232,7 @@ import {
 
 export interface ActiveQuickPromptChip extends QuickPromptCapsule {
   key: string;
-  source: 'pack' | 'custom';
+  source: 'pack' | 'custom' | 'profile';
   packId: string;
   packName: string;
   hidden: boolean;
@@ -211,6 +251,8 @@ export interface QuickFillRequest {
   target: 'description' | 'greeting_new' | 'worldbook_new';
   content: string;
   title?: string;
+  /** Phase 7B: standardized worldbook entry fields shared by local proposal staging & editor quick-fill */
+  worldbookFields?: Partial<RawWorldbookEntry> & { content: string };
   nonce: number;
 }
 
@@ -309,6 +351,14 @@ function createEmptyAssetEditorDraft(): AssetEditorDraftState {
   };
 }
 
+export interface ReleasedImageConfirmState {
+  actionKind: 'regenerate' | 'continue';
+  messageId: string;
+  rootUserMessageId: string;
+  imageCount: number;
+  fileNames: string[];
+}
+
 export interface WorkbenchStoreDeps {
   channel?: ChatCompletionChannel;
   presetSync?: HostPresetSync;
@@ -320,6 +370,10 @@ export interface WorkbenchStoreDeps {
   macroBridge?: HostMacroBridgeAdapter;
   regexBridge?: HostRegexBridgeAdapter;
   hookBridge?: HostHookBridgeAdapter;
+  /** Phase 7C: Optional global byte cap override for ephemeral TurnImageCache (tests) */
+  turnImageCacheMaxBytes?: number;
+  /** Phase 7C: Optional image transcode adapter override (tests; browser uses Canvas) */
+  imageTranscodeAdapter?: import('@/domain/imageIngest').ImageTranscodeAdapter;
 }
 
 const DOCKED_WIDTH_STORAGE_KEY = 'st_cw_docked_width_v1';
@@ -478,6 +532,8 @@ function createDefaultConfig(mode: StorageMode): WorkbenchConfigDocument {
     mountConfirmedScratchpad: false,
     customQuickPrompts: [],
     quickPromptPrefs: {},
+    taskProfiles: createBuiltinTaskProfiles(),
+    seededBuiltinProfileIds: [...ALL_BUILTIN_PROFILE_IDS],
   };
 }
 
@@ -539,12 +595,14 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     writeUiPrefs(uiPrefs);
   }
 
-  // Phase 6A: Unified pipeline telemetry & context overflow intercept state
+  // Phase 6A / Stage 7.0 P1-B: Unified pipeline telemetry, pre-flight invalidation & context overflow intercept
   const lastSentPromptSnapshot = ref<LastSentPromptSnapshot | null>(null);
   const pendingContextOverflow = ref<ContextOverflowState | null>(null);
   let preFlightGenerationSeq = 0;
   interface PendingOverflowContext {
     actionKind: 'send' | 'regenerate' | 'continue';
+    preFlightSeq: number;
+    isStillValid: () => boolean;
     basePipelineInput: PromptPipelineInput;
     pipelineResult: PromptPipelineResult;
     forceFoldReadResults: boolean;
@@ -553,6 +611,18 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     executeWithResult: (finalPipelineResult: PromptPipelineResult) => Promise<void>;
   }
   let pendingOverflowCtx: PendingOverflowContext | null = null;
+
+  interface ThreadComposerDraft {
+    text: string;
+    attachments: ReferenceDocAttachment[];
+    images: EphemeralTurnImage[];
+  }
+  const composerDraftsByThreadId = new Map<string, ThreadComposerDraft>();
+  // Phase 7C (§5.1): In-memory-only single-turn active dispatched image cache (never persisted)
+  const turnImageCache = new TurnImageCache(deps.turnImageCacheMaxBytes);
+  const turnImageCacheRevision = ref(0);
+  const activeImageIngestControllers = new Set<AbortController>();
+  const pendingReleasedImageConfirm = ref<ReleasedImageConfirmState | null>(null);
 
   const hostSettings = getHostWorkbenchSettings();
   const initialStorageMode = readLocalStorageMode(storagePrefDeps);
@@ -596,6 +666,11 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   const isParsingAttachment = ref(false);
   const attachmentError = ref<string | null>(null);
   let attachmentRevision = 0;
+  // Phase 7C: Composer unsent image drafts (strictly isolated from dispatched TurnImageCache)
+  const pendingImages = ref<EphemeralTurnImage[]>([]);
+  const isProcessingImages = ref(false);
+  const imageAttachError = ref<string | null>(null);
+  let imageDraftRevision = 0;
   const hostPresetRevision = ref(0);
 
   const isGenerating = ref(false);
@@ -614,6 +689,17 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   const activeHostCharacter = ref<{ avatar: string; name: string } | null>(null);
   const pendingQuickFill = ref<QuickFillRequest | null>(null);
   const assetEditorDraft = reactive<AssetEditorDraftState>(createEmptyAssetEditorDraft());
+  // --- Phase 7B Native Standalone Worldbook State (Zero fake RawCharacterCard) ---
+  const standaloneWorldbookAsset = ref<StandaloneWorldbookState | null>(null);
+  const standaloneWorldbookLoading = ref(false);
+  const standaloneWorldbookError = ref<string | null>(null);
+  const standaloneWorldbookSnapshotsIndex = ref<CardSnapshotIndex | null>(null);
+  const lastStandaloneWriteOutcome = ref<StandaloneWorldbookWriteOutcome | null>(null);
+  const unconfirmedStandaloneCreate = ref<{
+    worldbookName: string;
+    expectedFingerprint: string;
+    detail: string;
+  } | null>(null);
   // --- Phase 3 Card Scripts & MVU Session State ---
   const activeCharScriptReloadNotice = ref<string | null>(null);
   const unlockedProtectedScriptKeys = reactive(new Set<string>());
@@ -636,6 +722,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   let unsubscribeHostAssets: (() => void) | null = null;
   let unsubscribeHostChatEvents: (() => void) | null = null;
   let assetLoadSeq = 0;
+  let standaloneWbLoadSeq = 0;
   let writeTxWriting = false;
   const activeWriteSettlements = new Set<Promise<unknown>>();
 
@@ -755,6 +842,48 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     return count;
   });
 
+  const taskProfiles = computed<TaskProfile[]>(() =>
+    [...(config.taskProfiles ?? [])].sort((a, b) => (a.order ?? 100) - (b.order ?? 100)),
+  );
+
+  const threadProfileState = computed<ThreadProfileResolution>(() =>
+    resolveThreadProfileState({
+      thread: activeThread.value,
+      profiles: taskProfiles.value,
+      hasLoadedCard: Boolean(
+        boundAsset.value && boundAsset.value.avatar === activeThread.value.boundCard?.avatar,
+      ),
+      hasLoadedWorldbook: Boolean(
+        standaloneWorldbookAsset.value &&
+          standaloneWorldbookAsset.value.status === 'loaded' &&
+          standaloneWorldbookAsset.value.worldbookName === activeThread.value.boundWorldbookName,
+      ),
+      authoringMode: activeThread.value.authoringMode ?? 'brainstorm',
+    }),
+  );
+
+  const activeTaskProfile = computed<TaskProfile | null>(
+    () => threadProfileState.value.profile,
+  );
+
+  function getHostEnvelopeOptions(profile: TaskProfile | null = activeTaskProfile.value): ResponseEnvelopeOptions {
+    const hostCtx = hostAssetBridge.getLiveContext();
+    const reasoningCfg = hostCtx?.powerUserSettings?.reasoning;
+    const hostReasoningPrefix =
+      typeof reasoningCfg?.prefix === 'string' && reasoningCfg.prefix.trim()
+        ? reasoningCfg.prefix
+        : undefined;
+    const hostReasoningSuffix =
+      typeof reasoningCfg?.suffix === 'string' && reasoningCfg.suffix.trim()
+        ? reasoningCfg.suffix
+        : undefined;
+    return {
+      ...(hostReasoningPrefix ? { hostReasoningPrefix } : {}),
+      ...(hostReasoningSuffix ? { hostReasoningSuffix } : {}),
+      ...(profile?.outerContentTags?.length ? { outerContentTags: [...profile.outerContentTags] } : {}),
+    };
+  }
+
   const enabledPacks = computed<PromptPack[]>(() =>
     [...config.promptPacks]
       .filter((pack) => pack.enabled)
@@ -765,7 +894,25 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const prefs = config.quickPromptPrefs ?? {};
     const hiddenSet = new Set<string>(prefs.hiddenKeys ?? []);
     const rawList: ActiveQuickPromptChip[] = [];
+    const profState = threadProfileState.value;
 
+    // 1. Active TaskProfile's own quick prompt capsules (isolated by `profile:<profileId>:<capsuleId>`)
+    if (profState.profile && Array.isArray(profState.profile.quickPrompts)) {
+      for (const capsule of profState.profile.quickPrompts) {
+        if (!capsule.label.trim() || !capsule.prompt.trim()) continue;
+        const key = makeProfileQuickPromptKey(profState.profile.id, capsule.id);
+        rawList.push({
+          ...capsule,
+          key,
+          source: 'profile',
+          packId: profState.profile.id,
+          packName: `模式 · ${profState.profile.name}`,
+          hidden: hiddenSet.has(key),
+        });
+      }
+    }
+
+    // 2. Standalone user custom quick prompts (always available across modes)
     for (const item of config.customQuickPrompts ?? []) {
       if (!item.label.trim() || !item.prompt.trim()) continue;
       const key = makeCustomQuickPromptKey(item.id);
@@ -783,18 +930,21 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       });
     }
 
-    for (const pack of enabledPacks.value) {
-      for (const capsule of pack.quickPrompts) {
-        if (!capsule.label.trim() || !capsule.prompt.trim()) continue;
-        const key = makePackQuickPromptKey(pack.id, capsule.id);
-        rawList.push({
-          ...capsule,
-          key,
-          source: 'pack',
-          packId: pack.id,
-          packName: pack.name,
-          hidden: hiddenSet.has(key),
-        });
+    // 3. Global card-writing prompt pack capsules (strictly gated by `inheritGlobalCardContext`)
+    if (profState.inheritGlobalCardContext) {
+      for (const pack of enabledPacks.value) {
+        for (const capsule of pack.quickPrompts) {
+          if (!capsule.label.trim() || !capsule.prompt.trim()) continue;
+          const key = makePackQuickPromptKey(pack.id, capsule.id);
+          rawList.push({
+            ...capsule,
+            key,
+            source: 'pack',
+            packId: pack.id,
+            packName: pack.name,
+            hidden: hiddenSet.has(key),
+          });
+        }
       }
     }
 
@@ -977,6 +1127,67 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     void enqueueActiveThreadSave();
   }
 
+  const IMAGE_ONLY_FALLBACK_TEXT = '请查看我附加的图片。';
+
+  function cloneEphemeralImages(images: readonly EphemeralTurnImage[]): EphemeralTurnImage[] {
+    return images.map((img) => ({
+      meta: { ...img.meta },
+      dataUrl: img.dataUrl,
+    }));
+  }
+
+  function sumImageEstimatedTokens(images: readonly { meta: ImageAttachmentMeta }[]): number {
+    let total = 0;
+    for (const img of images) {
+      total += img.meta.estimatedTokens;
+    }
+    return total;
+  }
+
+  function findPipelineImageAnchorToken(pipelineResult: PromptPipelineResult): string | undefined {
+    for (const seg of pipelineResult.items) {
+      if (seg.imageAnchorToken) return seg.imageAnchorToken;
+    }
+    return undefined;
+  }
+
+  function sanitizePromptsForSnapshot(
+    prompts: readonly RolePrompt[],
+    anchorToken?: string,
+  ): RolePrompt[] {
+    return prompts.map((m) => ({
+      role: m.role,
+      content: stripImageAnchorToken(m.content, anchorToken),
+    }));
+  }
+
+  function buildChannelImageHydration(
+    anchorToken: string | undefined,
+    images: readonly EphemeralTurnImage[],
+  ): ChannelImageHydrationRequest | undefined {
+    if (!anchorToken || images.length === 0) return undefined;
+    const metas = images.map((img) => ({ ...img.meta }));
+    return {
+      anchorToken,
+      images: cloneEphemeralImages(images),
+      onHydrationResult: (res) => {
+        if (!lastSentPromptSnapshot.value) return;
+        const info: LastSentImageHydrationInfo = {
+          status: res.status,
+          ...(res.targetRole ? { targetRole: res.targetRole } : {}),
+          ...(typeof res.targetIndex === 'number' ? { targetIndex: res.targetIndex } : {}),
+          imageCount: metas.length,
+          images: metas.map((m) => ({ ...m })),
+          ...(res.failureReason ? { failureReason: res.failureReason } : {}),
+        };
+        lastSentPromptSnapshot.value = {
+          ...lastSentPromptSnapshot.value,
+          imageHydration: info,
+        };
+      },
+    };
+  }
+
   function createFullCompatHookCallbacks(
     pipelineResult: PromptPipelineResult,
   ): {
@@ -990,12 +1201,18 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return {};
     }
 
+    const anchorToken = findPipelineImageAnchorToken(pipelineResult);
+
     return {
       beforeBuildPayload: async (_messages, signal) => {
         const res = await hookBridge.runPromptReadyHook({
           segments: pipelineResult.items.map((seg) => ({
             role: seg.role,
-            content: seg.content,
+            content: seg.imageAnchorToken
+              ? seg.content.trim().length > 0
+                ? `${seg.content}\n${seg.imageAnchorToken}`
+                : seg.imageAnchorToken
+              : seg.content,
             segmentOrigin: seg.segmentOrigin,
           })),
           signal,
@@ -1003,11 +1220,29 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         if (!res.aborted && lastSentPromptSnapshot.value) {
           lastSentPromptSnapshot.value = {
             ...lastSentPromptSnapshot.value,
-            finalPrompts: res.messages.map((m) => ({ ...m })),
+            finalPrompts: sanitizePromptsForSnapshot(res.messages, anchorToken),
             hookApplied: res.applied,
             hookTimedOut: lastSentPromptSnapshot.value.hookTimedOut || res.timedOut,
             hookFallbackUsed: lastSentPromptSnapshot.value.hookFallbackUsed || res.fallbackUsed,
-            hookDiffs: res.diffs,
+            hookDiffs: res.diffs.map((d) => ({
+              ...d,
+              ...(d.before
+                ? {
+                    before: {
+                      role: d.before.role,
+                      content: stripImageAnchorToken(d.before.content, anchorToken),
+                    },
+                  }
+                : {}),
+              ...(d.after
+                ? {
+                    after: {
+                      role: d.after.role,
+                      content: stripImageAnchorToken(d.after.content, anchorToken),
+                    },
+                  }
+                : {}),
+            })),
             warnings: [...lastSentPromptSnapshot.value.warnings, ...res.warnings],
           };
         }
@@ -1065,22 +1300,35 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     overrides: Partial<PromptPipelineInput> = {},
   ): PromptPipelineInput {
     const tokenInfo = effectiveMaxTokensInfo.value;
+    const profState = threadProfileState.value;
+    const profile = profState.profile;
+    const inheritGlobal = profState.inheritGlobalCardContext;
+    const neutralCharScope = !profState.passBoundCardNameToHostBridges;
     return {
       scenario,
       compatLevel: activeCompatLevel.value,
-      boundCardName: getBoundCardDisplayName(),
+      boundCardName: neutralCharScope ? '' : getBoundCardDisplayName(),
+      neutralCharScope,
       hostMaxContext: tokenInfo.hostMaxContext,
       effectiveMaxOutputTokens: tokenInfo.effectiveMaxTokens,
       presetSnapshot: presetSnapshot.value,
       lensProfile: activeLensProfile.value,
-      promptPacks: config.promptPacks,
+      profileSystemPrompt: profile?.systemPrompt?.trim() ? profile.systemPrompt : undefined,
+      profileSystemPromptName: profile ? `模式 · ${profile.name}` : undefined,
+      protocolEnabled: profState.protocolEnabled,
+      promptPacks: inheritGlobal ? config.promptPacks : [],
       threadHistory: activeThread.value.messages,
       currentUserInput: '',
       currentAttachments: undefined,
-      protocolGuide: activeProtocolGuide.value || undefined,
-      confirmedScratchpad: confirmedScratchpadText.value || undefined,
-      residentCardCatalog: residentCatalogResult.value?.text,
-      activeBlueprint: activeBlueprint.value,
+      protocolGuide: profState.protocolEnabled ? (activeProtocolGuide.value || undefined) : undefined,
+      confirmedScratchpad: inheritGlobal ? (confirmedScratchpadText.value || undefined) : undefined,
+      residentCardCatalog:
+        profState.bindingKind === 'character_card'
+          ? residentCatalogResult.value?.text
+          : profState.bindingKind === 'standalone_worldbook'
+            ? residentStandaloneCatalogResult.value?.text
+            : undefined,
+      activeBlueprint: inheritGlobal ? activeBlueprint.value : null,
       retainRecentReadTurns: effectiveRetainReadTurns.value,
       ...overrides,
     };
@@ -1090,13 +1338,36 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     pipelineResult: PromptPipelineResult,
     extras?: Partial<LastSentPromptSnapshot>,
   ): void {
+    const anchorToken = findPipelineImageAnchorToken(pipelineResult);
+    const anchoredSeg = pipelineResult.items.find((i) => (i.attachedImagesMeta?.length ?? 0) > 0);
+    const initialHydration: LastSentImageHydrationInfo = anchoredSeg?.attachedImagesMeta?.length
+      ? {
+          status: 'none',
+          targetRole: anchoredSeg.role,
+          imageCount: anchoredSeg.attachedImagesMeta.length,
+          images: anchoredSeg.attachedImagesMeta.map((m) => ({ ...m })),
+        }
+      : {
+          status: 'none',
+          imageCount: 0,
+          images: [],
+        };
+
     lastSentPromptSnapshot.value = {
       timestamp: Date.now(),
       scenario: pipelineResult.scenario,
       compatLevel: pipelineResult.compatLevel,
-      rawItems: pipelineResult.rawItems.map((i) => ({ ...i })),
-      processedItems: pipelineResult.items.map((i) => ({ ...i, stageWarnings: [...i.stageWarnings] })),
-      finalPrompts: pipelineResult.orderedPrompts.map((m) => ({ ...m })),
+      rawItems: pipelineResult.rawItems.map((i) => {
+        const copy = { ...i };
+        delete copy.imageAnchorToken;
+        return copy;
+      }),
+      processedItems: pipelineResult.items.map((i) => {
+        const copy = { ...i, stageWarnings: [...i.stageWarnings] };
+        delete copy.imageAnchorToken;
+        return copy;
+      }),
+      finalPrompts: sanitizePromptsForSnapshot(pipelineResult.orderedPrompts, anchorToken),
       hookApplied: false,
       hookTimedOut: false,
       hookFallbackUsed: false,
@@ -1104,6 +1375,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       settingsMutatedKeys: [],
       warnings: pipelineResult.warnings.map((w) => ({ ...w })),
       metrics: { ...pipelineResult.metrics },
+      imageHydration: initialHydration,
       ...extras,
     };
   }
@@ -1111,6 +1383,133 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   function clearPendingContextOverflow(): void {
     pendingContextOverflow.value = null;
     pendingOverflowCtx = null;
+  }
+
+  function invalidatePreFlightGeneration(): void {
+    preFlightGenerationSeq++;
+    clearPendingContextOverflow();
+    pendingReleasedImageConfirm.value = null;
+  }
+
+  function abortActiveImageIngest(): void {
+    imageDraftRevision++;
+    for (const ctrl of activeImageIngestControllers) {
+      try {
+        ctrl.abort();
+      } catch {
+        // Ignore abort errors
+      }
+    }
+    activeImageIngestControllers.clear();
+    isProcessingImages.value = false;
+  }
+
+  function clearPendingImages(): void {
+    abortActiveImageIngest();
+    pendingImages.value = [];
+    imageAttachError.value = null;
+  }
+
+  function removePendingImage(imageId: string): void {
+    pendingImages.value = pendingImages.value.filter((img) => img.meta.id !== imageId);
+  }
+
+  function hasLiveTurnImagesForMessage(messageId: string): boolean {
+    void turnImageCacheRevision.value;
+    const tid = activeThread.value?.id;
+    if (!tid || !messageId) return false;
+    return turnImageCache.hasTurnImages(tid, messageId);
+  }
+
+  function getTurnImageCacheStats() {
+    void turnImageCacheRevision.value;
+    return turnImageCache.getStats();
+  }
+
+  async function ingestPendingImages(files: FileList | readonly File[]): Promise<void> {
+    const fileList = Array.from(files);
+    if (!fileList.length || !canMutate() || threadReadError.value || isLoading.value || isWritingAsset.value) {
+      return;
+    }
+    if (isProcessingImages.value) {
+      imageAttachError.value = '上一批图片正在压缩转码，请完成后再添加。';
+      return;
+    }
+    const revision = ++imageDraftRevision;
+    const originThreadId = activeThread.value.id;
+    const originStorage = storage;
+    const controller = new AbortController();
+    activeImageIngestControllers.add(controller);
+    imageAttachError.value = null;
+    isProcessingImages.value = true;
+
+    const isStillCurrent = () =>
+      !disposed &&
+      !controller.signal.aborted &&
+      revision === imageDraftRevision &&
+      activeThread.value.id === originThreadId &&
+      storage === originStorage;
+
+    try {
+      // Lazy-loaded image ingestion module (§6.1) — never bundled into thin launcher or eager core
+      const mod = await import('@/domain/imageIngest');
+      if (!isStillCurrent()) return;
+
+      const result = await mod.ingestImageFiles(fileList, {
+        existingCount: pendingImages.value.length,
+        signal: controller.signal,
+        transcodeAdapter: deps.imageTranscodeAdapter,
+      });
+      if (!isStillCurrent() || result.aborted) return;
+
+      if (result.images.length > 0) {
+        pendingImages.value = [...pendingImages.value, ...result.images];
+      }
+      if (result.errors.length > 0) {
+        imageAttachError.value = result.errors.join('；');
+      }
+    } catch (err) {
+      if (isStillCurrent()) {
+        imageAttachError.value = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      activeImageIngestControllers.delete(controller);
+      if (revision === imageDraftRevision) {
+        isProcessingImages.value = false;
+      }
+    }
+  }
+
+  function saveActiveThreadComposerDraft(): void {
+    const tid = activeThread.value?.id;
+    if (!tid) return;
+    const text = draftInput.value;
+    const atts = pendingAttachments.value.map((a) => ({ ...a }));
+    const imgs = cloneEphemeralImages(pendingImages.value);
+    if (text || atts.length > 0 || imgs.length > 0) {
+      composerDraftsByThreadId.set(tid, { text, attachments: atts, images: imgs });
+    } else {
+      composerDraftsByThreadId.delete(tid);
+    }
+  }
+
+  function restoreThreadComposerDraft(threadId: string): void {
+    attachmentRevision++;
+    attachmentError.value = null;
+    isParsingAttachment.value = false;
+    abortActiveImageIngest();
+    imageAttachError.value = null;
+    const saved = composerDraftsByThreadId.get(threadId);
+    draftInput.value = saved?.text ?? '';
+    pendingAttachments.value = saved ? saved.attachments.map((a) => ({ ...a })) : [];
+    pendingImages.value = saved ? cloneEphemeralImages(saved.images) : [];
+  }
+
+  function clearAllComposerDrafts(): void {
+    composerDraftsByThreadId.clear();
+    draftInput.value = '';
+    clearPendingAttachments();
+    clearPendingImages();
   }
 
   const stagingDiffItems = computed<StagingDiffItem[]>(
@@ -1155,11 +1554,32 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       : null,
   );
 
-  const activeProtocolGuide = computed(() =>
-    boundAsset.value
-      ? getBuiltInProtocolGuide(authoringMode.value)
-      : getUnboundManualProtocolGuide(),
+  const residentStandaloneCatalogResult = computed(() =>
+    standaloneWorldbookAsset.value && standaloneWorldbookAsset.value.status === 'loaded'
+      ? buildResidentStandaloneWorldbookCatalog(standaloneWorldbookAsset.value, {
+          maxChars: contextBudget.value.catalogMaxChars,
+          unlimited: contextBudget.value.unlimitedPassThrough,
+        })
+      : null,
   );
+
+  const activeProtocolGuide = computed(() => {
+    const state = threadProfileState.value;
+    if (!state.protocolEnabled) return '';
+    if (state.effectiveProtocolPolicy === 'card_full' && boundAsset.value) {
+      return getBuiltInProtocolGuide(authoringMode.value);
+    }
+    if (
+      state.effectiveProtocolPolicy === 'worldbook_only' &&
+      standaloneWorldbookAsset.value?.status === 'loaded'
+    ) {
+      return getStandaloneWorldbookProtocolGuide(authoringMode.value);
+    }
+    if (state.effectiveProtocolPolicy === 'manuals_only' || state.effectiveProtocolPolicy === 'worldbook_only') {
+      return getUnboundManualProtocolGuide();
+    }
+    return '';
+  });
 
   const confirmedScratchpadText = computed<string>(() => {
     if (!config.mountConfirmedScratchpad) return '';
@@ -1206,15 +1626,34 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
    */
   const boundAssetBlockReason = computed<string | null>(() => {
     const avatar = activeThread.value.boundCard?.avatar;
-    if (!avatar) return null;
-    if (assetLoading.value) {
-      return '正在加载绑定角色卡资产，请稍候完成后再发送。';
+    if (avatar) {
+      if (assetLoading.value) {
+        return '正在加载绑定角色卡资产，请稍候完成后再发送。';
+      }
+      if (activeThread.value.boundCard?.missing) {
+        return '目标角色卡在服务端已不存在，已禁止带卡对话发送。请先从快照另存恢复、重新绑定现有卡或解绑转为自由脑暴会话。';
+      }
+      if (!boundAsset.value || boundAsset.value.avatar !== avatar) {
+        return '绑定角色卡资产尚未加载就绪，已禁止带卡对话发送。请先点击刷新重试或解除绑卡。';
+      }
+      return null;
     }
-    if (activeThread.value.boundCard?.missing) {
-      return '目标角色卡在服务端已不存在，已禁止带卡对话发送。请先从快照另存恢复、重新绑定现有卡或解绑转为自由脑暴会话。';
-    }
-    if (!boundAsset.value || boundAsset.value.avatar !== avatar) {
-      return '绑定角色卡资产尚未加载就绪，已禁止带卡对话发送。请先点击刷新重试或解除绑卡。';
+
+    const wbName = activeThread.value.boundWorldbookName?.trim();
+    if (wbName) {
+      if (standaloneWorldbookLoading.value) {
+        return `正在加载独立世界书「${wbName}」，请稍候完成后再发送。`;
+      }
+      if (standaloneWorldbookAsset.value?.status === 'missing') {
+        return `绑定的独立世界书「${wbName}」在服务端已不存在（已保留原书名）。请刷新重试、重新选书、重建同名书或解绑。`;
+      }
+      if (
+        !standaloneWorldbookAsset.value ||
+        standaloneWorldbookAsset.value.worldbookName !== wbName ||
+        standaloneWorldbookAsset.value.status !== 'loaded'
+      ) {
+        return `独立世界书「${wbName}」尚未加载就绪，请先点击刷新重试或重新选书。`;
+      }
     }
     return null;
   });
@@ -1222,7 +1661,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   const TYPING_PLACEHOLDER_SENTINEL = '__ST_CW_TYPING_TURN_PLACEHOLDER__';
 
   const hasDraftOrAttachments = computed<boolean>(
-    () => draftInput.value.trim().length > 0 || pendingAttachments.value.length > 0,
+    () =>
+      draftInput.value.trim().length > 0 ||
+      pendingAttachments.value.length > 0 ||
+      pendingImages.value.length > 0,
   );
 
   // Layer 1 preview pipeline: caches S1 + S2 (macros) + S3 (regex) independent of per-keystroke composer edits.
@@ -1244,20 +1686,39 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return base;
     }
 
-    const liveTurnText = formatMessageWithAttachments(draftInput.value, pendingAttachments.value);
+    const rawLiveTurnText = formatMessageWithAttachments(
+      draftInput.value,
+      pendingAttachments.value,
+      undefined,
+      false,
+      threadProfileState.value.protocolEnabled,
+    );
+    const hasPendingImgs = pendingImages.value.length > 0;
+    const liveTurnText =
+      rawLiveTurnText.trim().length > 0
+        ? rawLiveTurnText
+        : hasPendingImgs
+          ? IMAGE_ONLY_FALLBACK_TEXT
+          : '';
     const onlyAttachments =
-      draftInput.value.trim().length === 0 && pendingAttachments.value.length > 0;
+      draftInput.value.trim().length === 0 && !hasPendingImgs && pendingAttachments.value.length > 0;
     const liveOrigin = onlyAttachments ? ('attachment' as const) : ('user_input' as const);
     const liveTokens = estimateTokens(liveTurnText);
+    const liveImagesMeta = hasPendingImgs
+      ? pendingImages.value.map((img) => ({ ...img.meta }))
+      : undefined;
+    const liveImageTokens = hasPendingImgs ? sumImageEstimatedTokens(pendingImages.value) : 0;
 
     const updatedRawItems = base.rawItems.map((item) =>
       item.source === 'user_input'
         ? {
             ...item,
             segmentOrigin: liveOrigin,
+            sourceName: hasPendingImgs ? '当前用户输入（含附图）' : '当前用户输入',
             content: liveTurnText,
             charCount: liveTurnText.length,
             estimatedTokens: liveTokens,
+            ...(liveImagesMeta ? { attachedImagesMeta: liveImagesMeta } : {}),
           }
         : item,
     );
@@ -1267,10 +1728,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         ? {
             ...seg,
             segmentOrigin: liveOrigin,
+            sourceName: hasPendingImgs ? '当前用户输入（含附图）' : '当前用户输入',
             rawContent: liveTurnText,
             content: liveTurnText,
             charCount: liveTurnText.length,
             estimatedTokens: liveTokens,
+            ...(liveImagesMeta ? { attachedImagesMeta: liveImagesMeta } : {}),
           }
         : seg,
     );
@@ -1282,10 +1745,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     }
 
     const totalChars = orderedPrompts.reduce((sum, m) => sum + m.content.length, 0);
-    const estimatedTokensTotal = orderedPrompts.reduce(
-      (sum, m) => sum + estimateTokens(m.content),
-      0,
-    );
+    const estimatedTokensTotal =
+      orderedPrompts.reduce((sum, m) => sum + estimateTokens(m.content), 0) + liveImageTokens;
     const metrics = computeContextBudgetMetrics({
       totalChars,
       estimatedTokens: estimatedTokensTotal,
@@ -1293,6 +1754,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       tokenCountSource: 'estimated',
       hostMaxContext: base.metrics.hostMaxContext,
       effectiveMaxOutputTokens: base.metrics.effectiveMaxOutputTokens,
+      imageEstimatedTokens: liveImageTokens,
     });
 
     return {
@@ -1365,7 +1827,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function isWorldbookDraftDirty(): boolean {
-    if (!boundAsset.value || assetEditorDraft.editingWbUid === null) return false;
+    const hasActiveWb = Boolean(
+      boundAsset.value || standaloneWorldbookAsset.value?.status === 'loaded',
+    );
+    if (!hasActiveWb || assetEditorDraft.editingWbUid === null) return false;
     if (assetEditorDraft.editingWbUid === 'new') return true;
     if (!assetEditorDraft.wbBaselineEntry) return false;
     return (
@@ -1448,7 +1913,57 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     assetEditorDraft.wbBaselineEntry = null;
     assetEditorDraft.wbInitialForm = deepClone(freshForm);
     assetEditorDraft.wbDraftForm = freshForm;
-    assetEditorDraft.wbOwnerName = boundAsset.value?.primaryWorldbookName ?? '';
+    assetEditorDraft.wbOwnerName =
+      boundAsset.value?.primaryWorldbookName ??
+      standaloneWorldbookAsset.value?.worldbookName ??
+      '';
+    recomputeHasUnsavedAssetDrafts();
+  }
+
+  function syncAssetEditorDraftWithStandaloneWorldbook(force = false): void {
+    const wbState = standaloneWorldbookAsset.value;
+    if (!wbState || wbState.status !== 'loaded' || !wbState.worldbook) {
+      if (force || !isWorldbookDraftDirty()) {
+        assetEditorDraft.editingWbUid = null;
+        assetEditorDraft.wbBaselineEntry = null;
+        assetEditorDraft.wbOwnerName = wbState?.worldbookName ?? '';
+        recomputeHasUnsavedAssetDrafts();
+      }
+      return;
+    }
+
+    const ownerKey = `${activeThread.value.id}::wb://${wbState.worldbookName}`;
+    if (force || assetEditorDraft.ownerKey !== ownerKey) {
+      assetEditorDraft.ownerKey = ownerKey;
+      assetEditorDraft.activeSubTab = 'worldbook';
+      assetEditorDraft.wbOwnerName = wbState.worldbookName;
+      assetEditorDraft.editingWbUid = null;
+      assetEditorDraft.wbBaselineEntry = null;
+      const freshForm = createWorldbookEntryFormState();
+      assetEditorDraft.wbInitialForm = deepClone(freshForm);
+      assetEditorDraft.wbDraftForm = freshForm;
+      recomputeHasUnsavedAssetDrafts();
+      return;
+    }
+
+    if (typeof assetEditorDraft.editingWbUid === 'number' && !isWorldbookDraftDirty()) {
+      const entryKey =
+        assetEditorDraft.wbOwnerName === wbState.worldbookName
+          ? findWorldbookEntryKey(wbState.worldbook, assetEditorDraft.editingWbUid)
+          : null;
+      if (entryKey) {
+        const freshEntry = wbState.worldbook.entries[entryKey];
+        const nextForm = createWorldbookEntryFormState(freshEntry);
+        assetEditorDraft.wbBaselineEntry = deepClone(freshEntry);
+        assetEditorDraft.wbInitialForm = deepClone(nextForm);
+        assetEditorDraft.wbDraftForm = nextForm;
+      } else {
+        assetEditorDraft.editingWbUid = null;
+        assetEditorDraft.wbBaselineEntry = null;
+      }
+    } else if (assetEditorDraft.editingWbUid === null) {
+      assetEditorDraft.wbOwnerName = wbState.worldbookName;
+    }
     recomputeHasUnsavedAssetDrafts();
   }
 
@@ -1623,11 +2138,18 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
    */
   function clearBoundAssetProjection(): void {
     assetLoadSeq++;
+    standaloneWbLoadSeq++;
     boundAsset.value = null;
     cardSnapshotsIndex.value = null;
     assetLoading.value = false;
     assetError.value = null;
     lastWriteOutcome.value = null;
+    standaloneWorldbookAsset.value = null;
+    standaloneWorldbookLoading.value = false;
+    standaloneWorldbookError.value = null;
+    standaloneWorldbookSnapshotsIndex.value = null;
+    lastStandaloneWriteOutcome.value = null;
+    unconfirmedStandaloneCreate.value = null;
     activeCharScriptReloadNotice.value = null;
     hasUnsavedAssetDrafts.value = false;
     resetAssetEditorDraft();
@@ -1754,6 +2276,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         snap.quickPromptPrefs = cleanedPrefs;
       }
     }
+    if (Array.isArray(config.taskProfiles)) {
+      snap.taskProfiles = config.taskProfiles.map(cloneTaskProfile);
+    }
+    if (Array.isArray(config.seededBuiltinProfileIds)) {
+      snap.seededBuiltinProfileIds = [...config.seededBuiltinProfileIds];
+    }
     return snap;
   }
 
@@ -1779,6 +2307,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (thread.boundCard?.avatar) {
       summary.boundCardAvatar = thread.boundCard.avatar;
       summary.boundCardName = thread.boundCard.displayName;
+    }
+    if (typeof thread.profileId === 'string' && thread.profileId.trim()) {
+      summary.profileId = thread.profileId.trim();
+    }
+    if (typeof thread.boundWorldbookName === 'string' && thread.boundWorldbookName.trim()) {
+      summary.boundWorldbookName = thread.boundWorldbookName.trim();
     }
 
     const nextList = indexDoc.threads
@@ -2197,6 +2731,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
               : {}),
           }
         : {};
+    const seededProfiles = reconcileBuiltinProfileSeeding(
+      Array.isArray(loaded.taskProfiles) ? loaded.taskProfiles : undefined,
+      loaded.seededBuiltinProfileIds,
+    );
+    config.taskProfiles = seededProfiles.profiles;
+    config.seededBuiltinProfileIds = seededProfiles.seededIds;
   }
 
   // --- Data Maid Pointer Self-Healing (§2.5 item 4) ---
@@ -2228,8 +2768,15 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   function adoptCreatedBook(thread: ThreadDocument, source: StagingDiffItem, asset: BoundAssetState): void {
     if (!source.sourceMessageId || !asset.primaryWorldbookName || source.targetAvatar !== asset.avatar) return;
     const message = thread.messages.find(m => m.id === source.sourceMessageId);
-    const before = continuationScope({ avatar: asset.avatar, primaryWorldbookName: '' }, 'patch');
-    if (message?.continuationScope === before) message.continuationScope = continuationScope(asset, 'patch');
+    const profId = thread.profileId?.trim() || BUILTIN_CARD_PROFILE_ID;
+    const before = continuationScope({ avatar: asset.avatar, primaryWorldbookName: '' }, 'patch', profId);
+    if (message?.continuationScope === before) {
+      message.continuationScope = continuationScope(
+        { avatar: asset.avatar, primaryWorldbookName: asset.primaryWorldbookName },
+        'patch',
+        profId,
+      );
+    }
     for (const sibling of thread.stagingDiff ?? []) {
       if (sibling.sourceMessageId === source.sourceMessageId && sibling.targetAvatar === asset.avatar &&
           sibling.op.kind === 'worldbook_add' && sibling.op.worldbookName === '' && !sibling.op.pendingBinding) {
@@ -2528,6 +3075,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
           boundAsset.value.externalModified = true;
           boundAsset.value.externalModifiedReason = `主世界书「${name}」已在外部修改，建议点击刷新`;
         }
+        if (
+          standaloneWorldbookAsset.value &&
+          standaloneWorldbookAsset.value.worldbookName === name
+        ) {
+          standaloneWorldbookAsset.value.externalModified = true;
+          standaloneWorldbookAsset.value.externalModifiedReason = `独立世界书「${name}」已在外部修改，建议点击刷新`;
+        }
       },
     });
   }
@@ -2655,10 +3209,15 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       if (loaded.status === 'ok') {
         // P1-2: Synchronously clear old asset projection in the exact tick activeThread switches
         clearBoundAssetProjection();
-        if (activeThread.value.id !== loaded.thread.id) clearPendingAttachments();
+        if (activeThread.value.id !== loaded.thread.id) {
+          restoreThreadComposerDraft(loaded.thread.id);
+        }
         activeThread.value = loaded.thread;
         threadsIndex.activeThreadId = loaded.thread.id;
         await loadBoundAssetForActiveThread();
+        if (activeThread.value.id === loaded.thread.id && loaded.thread.boundWorldbookName) {
+          await loadStandaloneWorldbookForActiveThread();
+        }
         return;
       }
 
@@ -2671,7 +3230,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   async function loadFromCurrentStorage(): Promise<void> {
-    clearPendingAttachments();
+    invalidatePreFlightGeneration();
+    clearAllComposerDrafts();
     isLoading.value = true;
     coreReadError.value = null;
     threadReadError.value = null;
@@ -2913,14 +3473,15 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   async function exitForeignLiveAudition(
     options: { deleteTestChat?: boolean } = {},
   ): Promise<AuditionActionOutcome> {
-    const foreign = foreignActiveAudition.value;
-    if (!foreign) {
+    const foreignAvatar =
+      foreignActiveAudition.value?.avatar ?? auditionReturnBookmark.value?.targetAvatar ?? '';
+    if (!foreignAvatar) {
       return { ok: false, error: '当前没有其他角色的活跃试演需要退出。' };
     }
     const res = await runAuditionOperation(
       (targetAvatar) =>
         hostAuditionBridge.exitAuditionToOrigin(targetAvatar, auditionReturnBookmark.value, options),
-      { targetAvatarOverride: foreign.avatar },
+      { targetAvatarOverride: foreignAvatar },
     );
     if (res.ok && !disposed) {
       isMinimizedPill.value = false;
@@ -3177,6 +3738,338 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     return { ok: true, importedCount: parsed.packs.length };
   }
 
+  // --- Phase 7A Task Profiles CRUD, JSON Import/Export & Thread Profile Repair ---
+
+  function countThreadsUsingProfile(profileId: string): number {
+    const ids = new Set<string>();
+    for (const summary of threadsIndex.threads) {
+      const effective = summary.profileId?.trim() || BUILTIN_CARD_PROFILE_ID;
+      if (effective === profileId) {
+        ids.add(summary.id);
+      }
+    }
+    if (activeThread.value?.id) {
+      const activeEffective = activeThread.value.profileId?.trim() || BUILTIN_CARD_PROFILE_ID;
+      if (activeEffective === profileId) {
+        ids.add(activeThread.value.id);
+      }
+    }
+    return ids.size;
+  }
+
+  function saveTaskProfile(
+    draft: Partial<TaskProfile> & {
+      name: string;
+      bindingKind: TaskProfileBindingKind;
+      protocolPolicy: TaskProfileProtocolPolicy;
+      outputParserId: TaskProfileOutputParserId;
+    },
+  ): { ok: true; profile: TaskProfile } | { ok: false; errors: string[] } {
+    if (!canMutate()) {
+      return { ok: false, errors: ['工作台处于只读错误态，禁止修改模式配置。'] };
+    }
+    const existingList = config.taskProfiles ?? [];
+    const existingIdx = draft.id ? existingList.findIndex((p) => p.id === draft.id) : -1;
+    const existing = existingIdx >= 0 ? existingList[existingIdx] : null;
+
+    if (existing && existing.bindingKind !== draft.bindingKind) {
+      return {
+        ok: false,
+        errors: [
+          `已存在的模式「${existing.name}」不允许修改绑定类型（原为 ${existing.bindingKind}，请求改为 ${draft.bindingKind}）。请克隆或新建模式。`,
+        ],
+      };
+    }
+
+    const candidate: Record<string, unknown> = {
+      ...draft,
+      id: existing ? existing.id : draft.id?.trim() || createId('prof'),
+      order:
+        typeof draft.order === 'number' && Number.isFinite(draft.order)
+          ? draft.order
+          : existing
+            ? existing.order
+            : (existingList.reduce((max, p) => Math.max(max, p.order ?? 100), 100) + 10),
+      updatedAt: Date.now(),
+    };
+    const validated = validateTaskProfile(candidate, 'profile');
+    if (validated.errors.length > 0 || !validated.profile) {
+      return { ok: false, errors: validated.errors };
+    }
+
+    const finalProfile = cloneTaskProfile({
+      ...validated.profile,
+      builtin: isBuiltinProfileId(validated.profile.id) ? true : undefined,
+      updatedAt: Date.now(),
+    });
+
+    if (!Array.isArray(config.taskProfiles)) {
+      config.taskProfiles = [];
+    }
+    if (existingIdx >= 0) {
+      config.taskProfiles.splice(existingIdx, 1, finalProfile);
+    } else {
+      config.taskProfiles.push(finalProfile);
+      if (isBuiltinProfileId(finalProfile.id)) {
+        const seeded = new Set(config.seededBuiltinProfileIds ?? []);
+        seeded.add(finalProfile.id);
+        config.seededBuiltinProfileIds = Array.from(seeded);
+      }
+    }
+    config.taskProfiles.sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+    void enqueueConfigSave();
+    return { ok: true, profile: finalProfile };
+  }
+
+  function cloneTaskProfileById(profileId: string): TaskProfile | null {
+    if (!canMutate()) return null;
+    const source = (config.taskProfiles ?? []).find((p) => p.id === profileId);
+    if (!source) return null;
+    const nextOrder =
+      (config.taskProfiles ?? []).reduce((max, p) => Math.max(max, p.order ?? 100), 100) + 10;
+    const copy: TaskProfile = {
+      ...cloneTaskProfile(source),
+      id: createId('prof'),
+      name: `${source.name} (副本)`,
+      builtin: undefined,
+      order: nextOrder,
+      updatedAt: Date.now(),
+    };
+    if (!Array.isArray(config.taskProfiles)) {
+      config.taskProfiles = [];
+    }
+    config.taskProfiles.push(copy);
+    void enqueueConfigSave();
+    return copy;
+  }
+
+  function deleteTaskProfile(profileId: string): { ok: boolean; error?: string; affectedThreadCount?: number } {
+    if (!canMutate()) {
+      return { ok: false, error: '工作台处于只读错误态，禁止删除模式。' };
+    }
+    if (isProtectedBuiltinProfileId(profileId)) {
+      return { ok: false, error: '默认「角色卡创作」模式受保护，不可删除。' };
+    }
+    const list = config.taskProfiles ?? [];
+    const idx = list.findIndex((p) => p.id === profileId);
+    if (idx < 0) {
+      return { ok: false, error: '未找到目标模式。' };
+    }
+    const affectedThreadCount = countThreadsUsingProfile(profileId);
+    list.splice(idx, 1);
+    if (isBuiltinProfileId(profileId)) {
+      const seeded = new Set(config.seededBuiltinProfileIds ?? []);
+      seeded.add(profileId);
+      config.seededBuiltinProfileIds = Array.from(seeded);
+    }
+    const keyPrefix = `profile:${profileId}:`;
+    if (config.quickPromptPrefs) {
+      if (Array.isArray(config.quickPromptPrefs.order)) {
+        config.quickPromptPrefs.order = config.quickPromptPrefs.order.filter(
+          (k) => !k.startsWith(keyPrefix),
+        );
+      }
+      if (Array.isArray(config.quickPromptPrefs.hiddenKeys)) {
+        config.quickPromptPrefs.hiddenKeys = config.quickPromptPrefs.hiddenKeys.filter(
+          (k) => !k.startsWith(keyPrefix),
+        );
+      }
+    }
+    void enqueueConfigSave();
+    return { ok: true, affectedThreadCount };
+  }
+
+  function resetBuiltinTaskProfile(profileId: string): boolean {
+    if (!canMutate()) return false;
+    const builtin = getBuiltinTaskProfileById(profileId);
+    if (!builtin) return false;
+    if (!Array.isArray(config.taskProfiles)) {
+      config.taskProfiles = [];
+    }
+    const restored: TaskProfile = {
+      ...builtin,
+      updatedAt: Date.now(),
+    };
+    const idx = config.taskProfiles.findIndex((p) => p.id === profileId);
+    if (idx >= 0) {
+      config.taskProfiles.splice(idx, 1, restored);
+    } else {
+      config.taskProfiles.push(restored);
+      config.taskProfiles.sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+    }
+    const seeded = new Set(config.seededBuiltinProfileIds ?? []);
+    seeded.add(profileId);
+    config.seededBuiltinProfileIds = Array.from(seeded);
+    void enqueueConfigSave();
+    return true;
+  }
+
+  function exportSingleTaskProfile(profileId: string): string | null {
+    const profile = (config.taskProfiles ?? []).find((p) => p.id === profileId);
+    if (!profile) return null;
+    return exportSingleTaskProfileJson(profile);
+  }
+
+  function exportAllTaskProfiles(): string {
+    return exportTaskProfilesLibraryJson(taskProfiles.value);
+  }
+
+  function importTaskProfilesFromJson(
+    jsonText: string,
+  ): { ok: true; importedCount: number; updatedCount: number } | { ok: false; errors: string[] } {
+    if (!canMutate()) {
+      return { ok: false, errors: ['工作台处于只读错误态，禁止导入模式配置。'] };
+    }
+    const parsed = parseImportedTaskProfilesJson(jsonText);
+    if (!parsed.ok) {
+      return parsed;
+    }
+
+    const existingMap = new Map<string, TaskProfile>();
+    for (const p of config.taskProfiles ?? []) {
+      existingMap.set(p.id, p);
+    }
+
+    // Fail-closed cross-bindingKind collision check before mutating anything (§2.3)
+    const collisionErrors: string[] = [];
+    for (const incoming of parsed.profiles) {
+      const existing = existingMap.get(incoming.id);
+      if (existing && existing.bindingKind !== incoming.bindingKind) {
+        collisionErrors.push(
+          `模式 ID「${incoming.id}」与本地已有模式「${existing.name}」冲突且 bindingKind 不同（本地：${existing.bindingKind}，导入：${incoming.bindingKind}）。已拒绝覆盖，请修改导入 JSON 的 id 后重新导入。`,
+        );
+      }
+    }
+    if (collisionErrors.length > 0) {
+      return { ok: false, errors: collisionErrors };
+    }
+
+    if (!Array.isArray(config.taskProfiles)) {
+      config.taskProfiles = [];
+    }
+    let importedCount = 0;
+    let updatedCount = 0;
+    const seededSet = new Set(config.seededBuiltinProfileIds ?? []);
+    const now = Date.now();
+
+    for (const incoming of parsed.profiles) {
+      const normalized = cloneTaskProfile({
+        ...incoming,
+        builtin: isBuiltinProfileId(incoming.id) ? true : undefined,
+        updatedAt: now,
+      });
+      const existingIdx = config.taskProfiles.findIndex((p) => p.id === incoming.id);
+      if (existingIdx >= 0) {
+        config.taskProfiles.splice(existingIdx, 1, normalized);
+        updatedCount += 1;
+      } else {
+        config.taskProfiles.push(normalized);
+        importedCount += 1;
+      }
+      if (isBuiltinProfileId(incoming.id)) {
+        seededSet.add(incoming.id);
+      }
+    }
+
+    config.seededBuiltinProfileIds = Array.from(seededSet);
+    config.taskProfiles.sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+    void enqueueConfigSave();
+    return { ok: true, importedCount, updatedCount };
+  }
+
+  async function repairThreadBindProfile(profileId: string): Promise<{ ok: boolean; error?: string }> {
+    if (!canMutate() || threadReadError.value !== null || blockIfGenerating('修复会话模式') || blockIfWritingAsset('修复会话模式')) {
+      return { ok: false, error: '当前状态不允许修改会话模式。' };
+    }
+    const target = (config.taskProfiles ?? []).find((p) => p.id === profileId);
+    if (!target) {
+      return { ok: false, error: `未找到目标模式「${profileId}」。` };
+    }
+    const hasCard = Boolean(activeThread.value.boundCard?.avatar?.trim());
+    const hasWb = Boolean(activeThread.value.boundWorldbookName?.trim());
+    if (hasCard && target.bindingKind !== 'character_card') {
+      return { ok: false, error: '该会话已绑定角色卡，只能绑定「角色卡创作」类型的模式。' };
+    }
+    if (hasWb && target.bindingKind !== 'standalone_worldbook') {
+      return { ok: false, error: '该会话已绑定独立世界书，只能绑定「独立世界书」类型的模式。' };
+    }
+    invalidatePreFlightGeneration();
+    activeThread.value.profileId = target.id;
+    activeThread.value.updatedAt = Date.now();
+    await enqueueActiveThreadSave(true);
+    return { ok: true };
+  }
+
+  async function repairThreadCreateMatchingProfile(
+    customName?: string,
+  ): Promise<{ ok: boolean; profile?: TaskProfile; error?: string }> {
+    if (!canMutate() || threadReadError.value !== null || blockIfGenerating('新建匹配模式') || blockIfWritingAsset('新建匹配模式')) {
+      return { ok: false, error: '当前状态不允许创建并绑定模式。' };
+    }
+    const kind = threadProfileState.value.inferredBindingKind;
+    const defaultPolicy: TaskProfileProtocolPolicy =
+      kind === 'character_card'
+        ? 'card_full'
+        : kind === 'standalone_worldbook'
+          ? 'worldbook_only'
+          : 'none';
+    const defaultParser: TaskProfileOutputParserId =
+      kind === 'standalone_worldbook'
+        ? 'worldbook_toolbox'
+        : kind === 'unbound'
+          ? 'labeled_sections'
+          : 'none';
+    const defaultLabel =
+      kind === 'character_card'
+        ? '恢复的角色卡模式'
+        : kind === 'standalone_worldbook'
+          ? '恢复的独立世界书模式'
+          : '恢复的纯局外模式';
+
+    const saved = saveTaskProfile({
+      name: customName?.trim() || defaultLabel,
+      bindingKind: kind,
+      protocolPolicy: defaultPolicy,
+      outputParserId: defaultParser,
+      inheritGlobalCardContext: kind === 'character_card',
+      systemPrompt: '',
+      quickPrompts: [],
+    });
+    if (!saved.ok) {
+      return { ok: false, error: saved.errors.join('；') };
+    }
+    const bound = await repairThreadBindProfile(saved.profile.id);
+    if (!bound.ok) {
+      return { ok: false, error: bound.error };
+    }
+    return { ok: true, profile: saved.profile };
+  }
+
+  async function repairThreadClearBindingConflict(
+    keepBinding: 'card' | 'worldbook' | 'none',
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!canMutate() || threadReadError.value !== null || blockIfGenerating('清理绑定冲突') || blockIfWritingAsset('清理绑定冲突')) {
+      return { ok: false, error: '当前状态不允许清理绑定冲突。' };
+    }
+    invalidatePreFlightGeneration();
+    if (keepBinding === 'card') {
+      activeThread.value.boundWorldbookName = null;
+    } else if (keepBinding === 'worldbook') {
+      clearBoundAssetProjection();
+      activeThread.value.boundCard = null;
+    } else {
+      clearBoundAssetProjection();
+      activeThread.value.boundCard = null;
+      activeThread.value.boundWorldbookName = null;
+    }
+    activeThread.value.updatedAt = Date.now();
+    await enqueueActiveThreadSave(true);
+    if (activeThread.value.boundCard?.avatar) {
+      await loadBoundAssetForActiveThread({ ensureBaseline: true });
+    }
+    return { ok: true };
+  }
+
   // --- Phase 2 Card Binding, One-Thread-One-Card & Asset Operations ---
 
   function listHostCharactersLight(): CharacterListItem[] {
@@ -3199,8 +4092,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     displayName?: string,
   ): Promise<void> {
     if (!canMutate() || threadReadError.value !== null || blockIfWritingAsset('绑定角色卡')) return;
+    if (threadProfileState.value.status !== 'ok' || threadProfileState.value.bindingKind !== 'character_card') {
+      threadActionError.value = '当前会话模式不支持绑定角色卡。';
+      return;
+    }
     if (!avatar.trim()) return;
 
+    invalidatePreFlightGeneration();
     await generationRunner.stopAndWait();
     if (disposed || blockIfWritingAsset('绑定角色卡')) return;
 
@@ -3247,6 +4145,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (!canMutate() || threadReadError.value !== null) {
       return { ok: false, error: '当前处于只读态或对话加载失败，无法新建角色卡' };
     }
+    if (threadProfileState.value.status !== 'ok' || threadProfileState.value.bindingKind !== 'character_card') {
+      return { ok: false, error: '当前会话模式不支持新建并绑定角色卡' };
+    }
     if (isGenerating.value) {
       return { ok: false, error: '正在生成回复，请等待生成结束或先停止后再新建角色卡' };
     }
@@ -3258,6 +4159,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return { ok: false, error: '请输入角色名称' };
     }
 
+    invalidatePreFlightGeneration();
     return trackAssetWrite(async () => {
       try {
         const created = await writeTx.runExclusive(async () => {
@@ -3343,6 +4245,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return;
     }
 
+    invalidatePreFlightGeneration();
     await generationRunner.stopAndWait();
     await persistenceQueue.flushAll();
     if (disposed || blockIfWritingAsset('切换目标角色卡')) return;
@@ -3356,6 +4259,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return;
     }
 
+    saveActiveThreadComposerDraft();
     const fresh = createDefaultThread();
     const label = displayName?.trim() || avatar;
     fresh.title = `${label} 写卡`;
@@ -3381,6 +4285,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   async function unbindActiveThreadCard(): Promise<void> {
     if (!canMutate() || threadReadError.value !== null || blockIfWritingAsset('解除角色卡绑定')) return;
+    invalidatePreFlightGeneration();
     await generationRunner.stopAndWait();
     if (disposed || blockIfWritingAsset('解除角色卡绑定')) return;
     backfillPendingDiffTargetAvatar(
@@ -3424,6 +4329,837 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     }
 
     await loadBoundAssetForActiveThread({ ensureBaseline: true });
+    if (activeThread.value.boundWorldbookName) {
+      await loadStandaloneWorldbookForActiveThread({ ensureBaseline: true });
+    }
+  }
+
+  // --- Phase 7B Native Standalone Worldbook State, Snapshots, Local Proposals & Read-Only Excerpts ---
+
+  function isStillViewingStandaloneOrigin(
+    originThread: ThreadDocument,
+    originWbName: string,
+    originStorage: WorkbenchStorageProvider,
+  ): boolean {
+    return (
+      !disposed &&
+      storage === originStorage &&
+      activeThread.value === originThread &&
+      activeThread.value.boundWorldbookName === originWbName
+    );
+  }
+
+  async function loadStandaloneSnapshotsForWorldbook(
+    worldbookName: string,
+    expectedThreadId?: string,
+    repo: SnapshotRepository = snapshotRepo,
+  ): Promise<void> {
+    try {
+      const idx = await repo.loadStandaloneWorldbookIndex(worldbookName);
+      if (
+        !disposed &&
+        repo === snapshotRepo &&
+        activeThread.value.boundWorldbookName === worldbookName &&
+        (!expectedThreadId || activeThread.value.id === expectedThreadId)
+      ) {
+        standaloneWorldbookSnapshotsIndex.value = idx;
+      }
+    } catch (err) {
+      if (
+        !disposed &&
+        repo === snapshotRepo &&
+        activeThread.value.boundWorldbookName === worldbookName
+      ) {
+        standaloneWorldbookError.value = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
+
+  function recheckStagingDiffAgainstStandaloneWorldbook(
+    wbState: StandaloneWorldbookState | null,
+    targetThread: ThreadDocument = activeThread.value,
+    targetQueue: PersistenceQueue = persistenceQueue,
+    targetStorage: WorkbenchStorageProvider = storage,
+    options?: { allowDuringDispose?: boolean; immediate?: boolean; skipSave?: boolean },
+  ): Promise<void> {
+    const list = targetThread.stagingDiff;
+    if (!wbState || wbState.status !== 'loaded' || !wbState.worldbook || !Array.isArray(list) || list.length === 0) {
+      return Promise.resolve();
+    }
+
+    let changed = false;
+    for (const item of list) {
+      if (item.status === 'applied') continue;
+      const conflict = evaluateSingleOpAgainstStandaloneWorldbook(
+        item,
+        wbState.worldbook,
+        wbState.worldbookName,
+      );
+      if (conflict) {
+        if (item.status !== 'conflict' || item.conflictReason !== conflict.reason) {
+          item.status = 'conflict';
+          item.conflictReason = conflict.reason;
+          changed = true;
+        }
+      } else if (
+        item.status === 'conflict' &&
+        !item.conflictReason?.startsWith(UNCONFIRMED_READBACK_PREFIX)
+      ) {
+        item.status = 'pending';
+        item.conflictReason = undefined;
+        changed = true;
+      }
+    }
+
+    if (changed && !options?.skipSave) {
+      if (
+        !options?.allowDuringDispose &&
+        targetThread === activeThread.value &&
+        targetStorage === storage
+      ) {
+        return enqueueActiveThreadSave(options?.immediate ?? false);
+      }
+      return persistOriginThread(
+        targetThread,
+        targetStorage,
+        targetQueue,
+        options?.immediate ?? false,
+        { allowDuringDispose: options?.allowDuringDispose },
+      );
+    }
+
+    return Promise.resolve();
+  }
+
+  async function loadStandaloneWorldbookForActiveThread(
+    options: { ensureBaseline?: boolean } = {},
+  ): Promise<void> {
+    const originThread = activeThread.value;
+    const originThreadId = originThread.id;
+    const wbName = originThread.boundWorldbookName?.trim() || '';
+    if (!wbName) {
+      standaloneWbLoadSeq++;
+      standaloneWorldbookAsset.value = null;
+      standaloneWorldbookSnapshotsIndex.value = null;
+      standaloneWorldbookLoading.value = false;
+      standaloneWorldbookError.value = null;
+      return;
+    }
+
+    const seq = ++standaloneWbLoadSeq;
+    const originRepo = snapshotRepo;
+    const originStorage = storage;
+    standaloneWorldbookLoading.value = true;
+    standaloneWorldbookError.value = null;
+
+    const isStillCurrent = () =>
+      !disposed &&
+      seq === standaloneWbLoadSeq &&
+      storage === originStorage &&
+      activeThread.value.id === originThreadId &&
+      activeThread.value.boundWorldbookName === wbName;
+
+    try {
+      const fresh = await hostAssetBridge.readFreshStandaloneWorldbook(wbName);
+      if (!isStillCurrent()) return;
+
+      standaloneWorldbookAsset.value = fresh;
+      if (fresh.status === 'loaded') {
+        unconfirmedStandaloneCreate.value = null;
+        syncAssetEditorDraftWithStandaloneWorldbook(false);
+        if (options.ensureBaseline !== false) {
+          try {
+            await originRepo.ensureStandaloneWorldbookBaseline(fresh);
+          } catch (snapErr) {
+            if (isStillCurrent()) {
+              standaloneWorldbookError.value = `创建独立世界书初始基线快照失败：${snapErr instanceof Error ? snapErr.message : String(snapErr)}`;
+            }
+          }
+        }
+        if (!isStillCurrent()) return;
+        await loadStandaloneSnapshotsForWorldbook(wbName, originThreadId, originRepo);
+        if (!isStillCurrent()) return;
+        await recheckStagingDiffAgainstStandaloneWorldbook(fresh);
+      } else {
+        // Missing book protection (§4.1): PRESERVE `boundWorldbookName` so user sees retry/rebind/recreate.
+        syncAssetEditorDraftWithStandaloneWorldbook(false);
+        await loadStandaloneSnapshotsForWorldbook(wbName, originThreadId, originRepo);
+      }
+    } catch (err) {
+      if (!isStillCurrent()) return;
+      standaloneWorldbookAsset.value = null;
+      standaloneWorldbookError.value = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (!disposed && seq === standaloneWbLoadSeq) {
+        standaloneWorldbookLoading.value = false;
+      }
+    }
+  }
+
+  async function bindActiveThreadToStandaloneWorldbook(worldbookName: string): Promise<void> {
+    if (!canMutate() || threadReadError.value !== null || blockIfWritingAsset('绑定独立世界书')) return;
+    if (
+      threadProfileState.value.status !== 'ok' ||
+      threadProfileState.value.bindingKind !== 'standalone_worldbook'
+    ) {
+      threadActionError.value = '当前会话模式不支持绑定独立世界书。';
+      return;
+    }
+    const cleanName = worldbookName.trim();
+    if (!cleanName) return;
+
+    invalidatePreFlightGeneration();
+    await generationRunner.stopAndWait();
+    if (disposed || blockIfWritingAsset('绑定独立世界书')) return;
+
+    const targetThreadId = activeThread.value.id;
+    clearBoundAssetProjection();
+    activeThread.value.boundWorldbookName = cleanName;
+    standaloneWorldbookLoading.value = true;
+    if (
+      activeThread.value.title === '新写卡对话' ||
+      /^新.+对话$/.test(activeThread.value.title)
+    ) {
+      activeThread.value.title = `${cleanName} 世界书`;
+    }
+    activeThread.value.updatedAt = Date.now();
+    try {
+      await enqueueActiveThreadSave(true);
+    } finally {
+      if (
+        !disposed &&
+        activeThread.value.id === targetThreadId &&
+        activeThread.value.boundWorldbookName === cleanName
+      ) {
+        await loadStandaloneWorldbookForActiveThread({ ensureBaseline: true });
+      }
+    }
+  }
+
+  async function createAndBindStandaloneWorldbook(params: {
+    name: string;
+    initialData?: RawWorldbookData;
+    autoSanitize?: boolean;
+  }): Promise<CreateStandaloneWorldbookOutcome> {
+    const originThread = activeThread.value;
+    const originStorage = storage;
+    const originQueue = persistenceQueue;
+
+    if (!canMutate() || threadReadError.value !== null) {
+      return { status: 'error', error: '当前处于只读态或对话加载失败，无法新建独立世界书' };
+    }
+    if (
+      threadProfileState.value.status !== 'ok' ||
+      threadProfileState.value.bindingKind !== 'standalone_worldbook'
+    ) {
+      return { status: 'error', error: '当前会话模式不支持新建独立世界书' };
+    }
+    if (isGenerating.value) {
+      return { status: 'error', error: '正在生成回复，请等待生成结束或先停止后再新建独立世界书' };
+    }
+    if (isWritingAsset.value) {
+      return { status: 'error', error: '正在写入宿主资产或切换存储，请等待完成后重试' };
+    }
+    if (unconfirmedStandaloneCreate.value) {
+      return {
+        status: 'unconfirmed',
+        worldbookName: unconfirmedStandaloneCreate.value.worldbookName,
+        expectedFingerprint: unconfirmedStandaloneCreate.value.expectedFingerprint,
+        error: unconfirmedStandaloneCreate.value.detail,
+      };
+    }
+
+    invalidatePreFlightGeneration();
+    return trackAssetWrite(async () => {
+      const outcome = await writeTx.createStandaloneWorldbook({
+        worldbookName: params.name,
+        initialData: params.initialData,
+        autoSanitize: params.autoSanitize,
+      });
+
+      if (outcome.status === 'unconfirmed') {
+        if (!disposed && storage === originStorage && activeThread.value === originThread) {
+          unconfirmedStandaloneCreate.value = {
+            worldbookName: outcome.worldbookName,
+            expectedFingerprint: outcome.expectedFingerprint,
+            detail: outcome.error,
+          };
+          standaloneWorldbookError.value = outcome.error;
+        }
+        return outcome;
+      }
+
+      if (outcome.status !== 'ok') {
+        return outcome;
+      }
+
+      const createdName = outcome.freshWorldbook.worldbookName;
+      const prevBoundWb = originThread.boundWorldbookName;
+      const prevTitle = originThread.title;
+      originThread.boundWorldbookName = createdName;
+      if (originThread.title === '新写卡对话' || /^新.+对话$/.test(originThread.title)) {
+        originThread.title = `${createdName} 世界书`;
+      }
+      originThread.updatedAt = Date.now();
+      try {
+        await persistOriginThread(originThread, originStorage, originQueue, true, {
+          allowDuringDispose: true,
+        });
+        const queueStatus = originQueue.getStatusSnapshot();
+        const threadFile = getThreadFileName(originThread.id);
+        if (queueStatus.status === 'error' || queueStatus.dirtyKeys.includes(threadFile)) {
+          throw new Error(queueStatus.lastError ?? '线程绑定落盘失败');
+        }
+      } catch (saveErr) {
+        originThread.boundWorldbookName = prevBoundWb;
+        originThread.title = prevTitle;
+        const detail = `${UNCONFIRMED_READBACK_PREFIX}：独立世界书「${createdName}」已在宿主创建成功，但会话绑定落盘失败（${saveErr instanceof Error ? saveErr.message : String(saveErr)}）。请刷新后直接绑定该书，勿重复新建。`;
+        if (!disposed && storage === originStorage && activeThread.value === originThread) {
+          unconfirmedStandaloneCreate.value = {
+            worldbookName: createdName,
+            expectedFingerprint: outcome.freshWorldbook.worldbookFingerprint ?? '',
+            detail,
+          };
+          standaloneWorldbookError.value = detail;
+        }
+        return {
+          status: 'unconfirmed',
+          worldbookName: createdName,
+          expectedFingerprint: outcome.freshWorldbook.worldbookFingerprint ?? '',
+          error: detail,
+        };
+      }
+
+      if (
+        !disposed &&
+        storage === originStorage &&
+        activeThread.value === originThread &&
+        activeThread.value.boundWorldbookName === createdName
+      ) {
+        clearBoundAssetProjection();
+        standaloneWorldbookAsset.value = outcome.freshWorldbook;
+        syncAssetEditorDraftWithStandaloneWorldbook(true);
+        await snapshotRepo.ensureStandaloneWorldbookBaseline(outcome.freshWorldbook).catch(() => undefined);
+        await loadStandaloneSnapshotsForWorldbook(createdName, originThread.id, snapshotRepo);
+        await refreshHostWorldbookNames();
+      }
+      return outcome;
+    });
+  }
+
+  async function verifyUnconfirmedStandaloneCreate(): Promise<
+    | { status: 'none' }
+    | { status: 'absent' }
+    | { status: 'exists'; worldbookName: string; fingerprintMatched: boolean }
+    | { status: 'error'; error: string }
+  > {
+    const pending = unconfirmedStandaloneCreate.value;
+    if (!pending) return { status: 'none' };
+    try {
+      const names = await hostAssetBridge.listWorldbookNames({ refresh: true });
+      hostWorldbookNames.value = names;
+      if (!names.includes(pending.worldbookName)) {
+        unconfirmedStandaloneCreate.value = null;
+        if (standaloneWorldbookError.value === pending.detail) {
+          standaloneWorldbookError.value = null;
+        }
+        return { status: 'absent' };
+      }
+      const fresh = await hostAssetBridge.readFreshStandaloneWorldbook(pending.worldbookName);
+      const fingerprintMatched =
+        fresh.status === 'loaded' &&
+        Boolean(pending.expectedFingerprint) &&
+        fresh.worldbookFingerprint === pending.expectedFingerprint;
+      const nextDetail = fingerprintMatched
+        ? `已核实：独立世界书「${pending.worldbookName}」已存在于宿主且内容指纹一致，请直接点击绑定该书，无需重复创建。`
+        : `已核实：宿主已存在同名世界书「${pending.worldbookName}」（内容指纹与预期不同），请核对后直接绑定或更换名称。`;
+      unconfirmedStandaloneCreate.value = {
+        ...pending,
+        detail: nextDetail,
+      };
+      standaloneWorldbookError.value = nextDetail;
+      return { status: 'exists', worldbookName: pending.worldbookName, fingerprintMatched };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { status: 'error', error: msg };
+    }
+  }
+
+  async function unbindActiveThreadStandaloneWorldbook(): Promise<void> {
+    if (!canMutate() || threadReadError.value !== null || blockIfWritingAsset('解除独立世界书绑定')) return;
+    invalidatePreFlightGeneration();
+    await generationRunner.stopAndWait();
+    if (disposed || blockIfWritingAsset('解除独立世界书绑定')) return;
+    clearBoundAssetProjection();
+    activeThread.value.boundWorldbookName = null;
+    activeThread.value.updatedAt = Date.now();
+    await enqueueActiveThreadSave(true);
+  }
+
+  async function executeStandaloneWorldbookDiffBatch(
+    targetItems: readonly StagingDiffItem[],
+    options: {
+      forceOverwriteConflictIds?: string[];
+      skipSnapshotOnFailure?: boolean;
+      snapshotLabel?: string;
+    } = {},
+  ): Promise<StandaloneWorldbookWriteOutcome> {
+    const originThread = activeThread.value;
+    const originWbName = originThread.boundWorldbookName?.trim() || '';
+    const originStorage = storage;
+    const originQueue = persistenceQueue;
+    const originRepo = snapshotRepo;
+
+    if (isGenerating.value) {
+      return { status: 'error', error: '正在生成回复，请等待生成结束或先停止后再写入独立世界书。' };
+    }
+    if (isWritingAsset.value) {
+      return { status: 'error', error: '正在写入宿主资产或切换存储，请等待完成后重试。' };
+    }
+    if (!originWbName) {
+      return { status: 'error', error: '当前会话尚未绑定独立世界书。' };
+    }
+    if (targetItems.length === 0) {
+      return { status: 'error', error: '没有可写入的待审独立世界书提案。' };
+    }
+
+    return trackAssetWrite(async () => {
+      const outcome = await writeTx.executeStandaloneWorldbookOps({
+        worldbookName: originWbName,
+        items: targetItems,
+        forceOverwriteConflictIds: options.forceOverwriteConflictIds
+          ? new Set(options.forceOverwriteConflictIds)
+          : undefined,
+        skipSnapshotOnFailure: options.skipSnapshotOnFailure,
+        snapshotLabel: options.snapshotLabel ?? `应用 ${targetItems.length} 项独立世界书提案前`,
+      });
+
+      const stillViewing = isStillViewingStandaloneOrigin(originThread, originWbName, originStorage);
+      if (stillViewing) {
+        lastStandaloneWriteOutcome.value = outcome;
+      }
+
+      if (outcome.status === 'ok') {
+        const appliedSet = new Set(outcome.appliedIds);
+        for (const item of originThread.stagingDiff ?? []) {
+          if (appliedSet.has(item.id)) {
+            item.status = 'applied';
+            item.selected = false;
+            item.conflictReason = undefined;
+            item.updatedAt = Date.now();
+          }
+        }
+        await recheckStagingDiffAgainstStandaloneWorldbook(
+          outcome.freshWorldbook,
+          originThread,
+          originQueue,
+          originStorage,
+          { allowDuringDispose: true, skipSave: true },
+        );
+        originThread.updatedAt = Date.now();
+        await persistOriginThread(originThread, originStorage, originQueue, true, {
+          allowDuringDispose: true,
+        });
+        if (isStillViewingStandaloneOrigin(originThread, originWbName, originStorage)) {
+          standaloneWorldbookAsset.value = outcome.freshWorldbook;
+          syncAssetEditorDraftWithStandaloneWorldbook(false);
+          await loadStandaloneSnapshotsForWorldbook(originWbName, originThread.id, originRepo);
+        }
+      } else if (outcome.status === 'conflict') {
+        const conflictMap = new Map(outcome.conflicts.map((c) => [c.diffId, c.reason]));
+        for (const item of originThread.stagingDiff ?? []) {
+          const reason = conflictMap.get(item.id);
+          if (reason) {
+            item.status = 'conflict';
+            item.conflictReason = reason;
+            item.updatedAt = Date.now();
+          }
+        }
+        originThread.updatedAt = Date.now();
+        await persistOriginThread(originThread, originStorage, originQueue, true, {
+          allowDuringDispose: true,
+        });
+        if (isStillViewingStandaloneOrigin(originThread, originWbName, originStorage)) {
+          standaloneWorldbookAsset.value = outcome.freshWorldbook;
+        }
+      } else if (outcome.status === 'worldbook_missing') {
+        if (isStillViewingStandaloneOrigin(originThread, originWbName, originStorage)) {
+          standaloneWorldbookAsset.value = {
+            worldbookName: originWbName,
+            status: 'missing',
+            worldbook: null,
+            worldbookFingerprint: null,
+            loadedAt: Date.now(),
+            externalModified: false,
+          };
+        }
+      }
+
+      return outcome;
+    });
+  }
+
+  async function applySelectedStandaloneWorldbookDiff(
+    options: { forceOverwriteConflictIds?: string[]; skipSnapshotOnFailure?: boolean } = {},
+  ): Promise<StandaloneWorldbookWriteOutcome> {
+    const selectedItems = (activeThread.value.stagingDiff ?? []).filter(
+      (item) => item.selected && item.status !== 'applied',
+    );
+    return executeStandaloneWorldbookDiffBatch(selectedItems, options);
+  }
+
+  async function applyManualStandaloneWorldbookOps(
+    items: readonly StagingDiffItem[],
+    options: {
+      forceOverwriteConflictIds?: string[];
+      skipSnapshotOnFailure?: boolean;
+      snapshotLabel?: string;
+    } = {},
+  ): Promise<StandaloneWorldbookWriteOutcome> {
+    const originThread = activeThread.value;
+    const originWbName = originThread.boundWorldbookName?.trim() || '';
+    const originStorage = storage;
+    const originQueue = persistenceQueue;
+    const originRepo = snapshotRepo;
+
+    if (isGenerating.value) {
+      return { status: 'error', error: '正在生成回复，请等待生成结束或先停止后再保存修改。' };
+    }
+    if (isWritingAsset.value) {
+      return { status: 'error', error: '正在写入宿主资产或切换存储，请等待完成后重试。' };
+    }
+    if (!originWbName) {
+      return { status: 'error', error: '当前会话尚未绑定独立世界书。' };
+    }
+
+    const normalizedItems = items.map((item) => ({
+      ...deepClone(item),
+      targetScope: 'standalone_worldbook' as const,
+      targetAvatar: undefined,
+    }));
+
+    return trackAssetWrite(async () => {
+      const outcome = await writeTx.executeStandaloneWorldbookOps({
+        worldbookName: originWbName,
+        items: normalizedItems,
+        forceOverwriteConflictIds: options.forceOverwriteConflictIds
+          ? new Set(options.forceOverwriteConflictIds)
+          : undefined,
+        skipSnapshotOnFailure: options.skipSnapshotOnFailure,
+        snapshotLabel: options.snapshotLabel ?? '手动保存独立世界书前',
+      });
+
+      if (isStillViewingStandaloneOrigin(originThread, originWbName, originStorage)) {
+        lastStandaloneWriteOutcome.value = outcome;
+      }
+
+      if (outcome.status === 'ok') {
+        await recheckStagingDiffAgainstStandaloneWorldbook(
+          outcome.freshWorldbook,
+          originThread,
+          originQueue,
+          originStorage,
+          { allowDuringDispose: true, immediate: true },
+        );
+        if (isStillViewingStandaloneOrigin(originThread, originWbName, originStorage)) {
+          standaloneWorldbookAsset.value = outcome.freshWorldbook;
+          syncAssetEditorDraftWithStandaloneWorldbook(false);
+          await loadStandaloneSnapshotsForWorldbook(originWbName, originThread.id, originRepo);
+        }
+      } else if (outcome.status === 'conflict') {
+        await recheckStagingDiffAgainstStandaloneWorldbook(
+          outcome.freshWorldbook,
+          originThread,
+          originQueue,
+          originStorage,
+          { allowDuringDispose: true, immediate: true },
+        );
+        if (isStillViewingStandaloneOrigin(originThread, originWbName, originStorage)) {
+          standaloneWorldbookAsset.value = outcome.freshWorldbook;
+        }
+      } else if (outcome.status === 'worldbook_missing') {
+        if (isStillViewingStandaloneOrigin(originThread, originWbName, originStorage)) {
+          standaloneWorldbookAsset.value = {
+            worldbookName: originWbName,
+            status: 'missing',
+            worldbook: null,
+            worldbookFingerprint: null,
+            loadedAt: Date.now(),
+            externalModified: false,
+          };
+        }
+      }
+
+      return outcome;
+    });
+  }
+
+  async function createManualStandaloneWorldbookSnapshot(label?: string): Promise<string | null> {
+    const originThread = activeThread.value;
+    const originWbName = originThread.boundWorldbookName?.trim() || '';
+    const originStorage = storage;
+    const originRepo = snapshotRepo;
+    if (!originWbName) return null;
+
+    const fresh = await hostAssetBridge.readFreshStandaloneWorldbook(originWbName);
+    if (fresh.status !== 'loaded' || !fresh.worldbook) {
+      throw new Error(`独立世界书「${originWbName}」不存在，无法创建快照`);
+    }
+    const res = await originRepo.createStandaloneWorldbookSnapshot(fresh, {
+      reason: 'manual',
+      label: label?.trim() || '手动快照',
+    });
+    if (isStillViewingStandaloneOrigin(originThread, originWbName, originStorage)) {
+      standaloneWorldbookAsset.value = fresh;
+      standaloneWorldbookSnapshotsIndex.value = res.index;
+    }
+    return res.status === 'created' ? res.snapshot.id : res.existingId;
+  }
+
+  async function deleteStandaloneWorldbookRollingSnapshot(snapshotId: string): Promise<void> {
+    const originThread = activeThread.value;
+    const originWbName = originThread.boundWorldbookName?.trim() || '';
+    const originStorage = storage;
+    const originRepo = snapshotRepo;
+    if (!originWbName) return;
+
+    const nextIdx = await originRepo.deleteStandaloneWorldbookRollingSnapshot(
+      originWbName,
+      snapshotId,
+    );
+    if (nextIdx && isStillViewingStandaloneOrigin(originThread, originWbName, originStorage)) {
+      standaloneWorldbookSnapshotsIndex.value = nextIdx;
+    }
+  }
+
+  async function loadStandaloneWorldbookSnapshotDetail(
+    snapshotId: string,
+  ): Promise<CardSnapshotDocument | null> {
+    const wbName = activeThread.value.boundWorldbookName?.trim() || '';
+    if (!wbName) return null;
+    return snapshotRepo.loadStandaloneWorldbookSnapshotDocument(wbName, snapshotId);
+  }
+
+  async function rollbackStandaloneWorldbookToSnapshot(
+    snapshotId: string,
+    options: { skipSnapshotOnFailure?: boolean } = {},
+  ): Promise<StandaloneWorldbookWriteOutcome> {
+    const originThread = activeThread.value;
+    const originWbName = originThread.boundWorldbookName?.trim() || '';
+    const originStorage = storage;
+    const originQueue = persistenceQueue;
+    const originRepo = snapshotRepo;
+
+    if (isGenerating.value) {
+      return { status: 'error', error: '正在生成回复，请等待生成结束或先停止后再执行回滚。' };
+    }
+    if (isWritingAsset.value) {
+      return { status: 'error', error: '正在写入宿主资产或切换存储，请等待完成后再执行回滚。' };
+    }
+    if (!originWbName) {
+      return { status: 'error', error: '当前会话尚未绑定独立世界书。' };
+    }
+
+    return trackAssetWrite(async () => {
+      const doc = await originRepo.loadStandaloneWorldbookSnapshotDocument(originWbName, snapshotId);
+      if (!doc) {
+        return { status: 'error', error: `未找到独立世界书快照文档（${snapshotId}）` };
+      }
+      const outcome = await writeTx.executeStandaloneWorldbookRollback({
+        worldbookName: originWbName,
+        snapshotDoc: doc,
+        skipSnapshotOnFailure: options.skipSnapshotOnFailure,
+      });
+
+      if (isStillViewingStandaloneOrigin(originThread, originWbName, originStorage)) {
+        lastStandaloneWriteOutcome.value = outcome;
+      }
+
+      if (outcome.status === 'ok') {
+        await recheckStagingDiffAgainstStandaloneWorldbook(
+          outcome.freshWorldbook,
+          originThread,
+          originQueue,
+          originStorage,
+          { allowDuringDispose: true, immediate: true },
+        );
+        if (isStillViewingStandaloneOrigin(originThread, originWbName, originStorage)) {
+          standaloneWorldbookAsset.value = outcome.freshWorldbook;
+          syncAssetEditorDraftWithStandaloneWorldbook(true);
+          await loadStandaloneSnapshotsForWorldbook(originWbName, originThread.id, originRepo);
+        }
+      }
+
+      return outcome;
+    });
+  }
+
+  /**
+   * Phase 7B (§3.3): Zero-LLM local conversion from a parsed `worldbook_toolbox` block
+   * into an idempotent `worldbook_add` staging proposal.
+   */
+  function stageLocalWorldbookProposal(params: {
+    sourceMessageId: string;
+    block: ParsedWorldbookEntryBlock;
+  }):
+    | { status: 'staged'; item: StagingDiffItem }
+    | { status: 'duplicate'; existingId: string; existingStatus: StagingDiffItem['status'] }
+    | { status: 'need_worldbook' }
+    | { status: 'error'; error: string } {
+    if (!canMutate()) {
+      return { status: 'error', error: '当前工作台处于只读状态，无法暂存提案。' };
+    }
+    if (blockIfGenerating('转为世界书提案') || blockIfWritingAsset('转为世界书提案')) {
+      return { status: 'error', error: threadActionError.value || '当前正在生成或写入，请稍候。' };
+    }
+    const prof = threadProfileState.value;
+    if (prof.status !== 'ok') {
+      return { status: 'error', error: prof.blockReason ?? '当前模式处于只读保护态。' };
+    }
+
+    let targetScope: 'character_card' | 'standalone_worldbook';
+    let targetAvatar: string | undefined;
+    let targetWorldbookName = '';
+
+    if (prof.bindingKind === 'standalone_worldbook') {
+      if (
+        !standaloneWorldbookAsset.value ||
+        standaloneWorldbookAsset.value.status !== 'loaded' ||
+        !standaloneWorldbookAsset.value.worldbookName
+      ) {
+        return { status: 'need_worldbook' };
+      }
+      targetScope = 'standalone_worldbook';
+      targetWorldbookName = standaloneWorldbookAsset.value.worldbookName;
+    } else if (prof.bindingKind === 'character_card') {
+      if (!boundAsset.value) {
+        return { status: 'error', error: '请先绑定目标角色卡后再转为世界书写入提案。' };
+      }
+      targetScope = 'character_card';
+      targetAvatar = boundAsset.value.avatar;
+      targetWorldbookName = boundAsset.value.primaryWorldbookName || '';
+    } else {
+      return { status: 'error', error: '当前纯局外模式不支持直接写入世界书。' };
+    }
+
+    const list = ensureStagingDiffArray();
+    const fields = deepClone(params.block.fields);
+    const comment = (fields.comment || params.block.title || params.block.tagName).trim();
+    fields.comment = comment;
+
+    // Idempotency guard: match same `(sourceMessageId, localBlockKey)` OR equivalent existing `worldbook_add`
+    const existing = list.find((item) => {
+      if (item.sourceMessageId === params.sourceMessageId && item.localBlockKey === params.block.blockKey) {
+        return true;
+      }
+      if (
+        item.op.kind === 'worldbook_add' &&
+        (item.op.worldbookName ?? '') === targetWorldbookName &&
+        (item.op.fields.comment ?? '').trim() === comment &&
+        item.op.fields.content === fields.content
+      ) {
+        return true;
+      }
+      return false;
+    });
+    if (existing) {
+      return {
+        status: 'duplicate',
+        existingId: existing.id,
+        existingStatus: existing.status,
+      };
+    }
+
+    const noteParts: string[] = [];
+    if (params.block.warnings.length > 0) {
+      noteParts.push(...params.block.warnings);
+    }
+    if (params.block.rawConfigNote.trim()) {
+      noteParts.push(`原【配置建议】：\n${params.block.rawConfigNote.trim()}`);
+    }
+
+    const now = Date.now();
+    const item: StagingDiffItem = {
+      id: generateSafeId('diff'),
+      op: {
+        kind: 'worldbook_add',
+        worldbookName: targetWorldbookName,
+        fields,
+      },
+      targetScope,
+      ...(targetAvatar ? { targetAvatar } : {}),
+      localBlockKey: params.block.blockKey,
+      ...(noteParts.length > 0 ? { reviewNote: noteParts.join('\n') } : {}),
+      summary:
+        targetScope === 'standalone_worldbook'
+          ? `新增独立世界书条目「${comment}」`
+          : targetWorldbookName
+            ? `新增世界书条目「${comment}」`
+            : `新增世界书条目「${comment}」（写入时自动创建主世界书）`,
+      selected: true,
+      status: 'pending',
+      sourceMessageId: params.sourceMessageId,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    list.push(item);
+    activeThread.value.updatedAt = now;
+    if (targetScope === 'standalone_worldbook' && standaloneWorldbookAsset.value) {
+      void recheckStagingDiffAgainstStandaloneWorldbook(standaloneWorldbookAsset.value);
+    } else if (boundAsset.value) {
+      void recheckStagingDiffAgainstAsset(boundAsset.value);
+    }
+    void enqueueActiveThreadSave();
+    return { status: 'staged', item };
+  }
+
+  function requestQuickFillWorldbookEntry(
+    fields: Partial<RawWorldbookEntry> & { content: string },
+    title?: string,
+  ): void {
+    pendingQuickFill.value = {
+      target: 'worldbook_new',
+      content: fields.content,
+      title: title || fields.comment || '',
+      worldbookFields: deepClone(fields),
+      nonce: Date.now() + Math.random(),
+    };
+  }
+
+  // --- Phase 7B (§4.2): Read-Only Host Asset Excerpts (Zero binding mutation, static text copy) ---
+
+  async function readCharacterCardReadOnlyForExcerpt(avatar: string) {
+    return hostAssetBridge.readFreshCharacter(avatar);
+  }
+
+  async function readWorldbookReadOnlyForExcerpt(worldbookName: string) {
+    return hostAssetBridge.readFreshWorldbook(worldbookName);
+  }
+
+  function attachHostExcerptToThread(
+    originThreadId: string,
+    params: { title: string; sourceLabel: string; content: string },
+  ): { ok: boolean; error?: string } {
+    if (disposed || activeThread.value.id !== originThreadId) {
+      return { ok: false, error: '当前对话已切换，已取消向旧会话附加摘取素材。' };
+    }
+    const content = params.content.trim();
+    if (!content) {
+      return { ok: false, error: '摘取内容为空，未附加。' };
+    }
+    const cleanTitle = params.title.trim() || '酒馆素材摘录';
+    const fileName = `[素材] ${params.sourceLabel} · ${cleanTitle}`;
+    const attachment: ReferenceDocAttachment = {
+      id: createId('att'),
+      fileName,
+      fileType: 'txt',
+      charCount: content.length,
+      content,
+      collapsed: false,
+    };
+    addPendingAttachment(attachment);
+    return { ok: true };
   }
 
   function setAuthoringMode(mode: AuthoringMode): void {
@@ -3435,6 +5171,14 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   async function triggerOrganizeIntoPatch(excerpt?: string): Promise<void> {
     if (blockIfGenerating('整理改卡提案') || blockIfWritingAsset('整理改卡提案')) return;
+    if (
+      threadProfileState.value.status !== 'ok' ||
+      threadProfileState.value.bindingKind !== 'character_card' ||
+      threadProfileState.value.effectiveProtocolPolicy !== 'card_full'
+    ) {
+      threadActionError.value = '当前模式未启用角色卡改卡提案协议。';
+      return;
+    }
     if (boundAssetBlockReason.value) {
       threadActionError.value = boundAssetBlockReason.value;
       return;
@@ -3490,9 +5234,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const op = list[idx].op;
     if (op.kind === 'worldbook_add' && op.pendingBinding) return;
     const updated = updater(deepClone(list[idx]));
+    updated.userEdited = true;
     updated.updatedAt = Date.now();
     list.splice(idx, 1, updated);
-    if (boundAsset.value) {
+    if (standaloneWorldbookAsset.value?.status === 'loaded') {
+      void recheckStagingDiffAgainstStandaloneWorldbook(standaloneWorldbookAsset.value);
+    } else if (boundAsset.value) {
       void recheckStagingDiffAgainstAsset(boundAsset.value);
     }
     void enqueueActiveThreadSave();
@@ -3523,10 +5270,63 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function rebaselineDiffItem(diffId: string): void {
-    if (!canMutate() || !boundAsset.value || blockIfGenerating('重新核对待审提案基线')) return;
+    if (!canMutate() || blockIfGenerating('重新核对待审提案基线')) return;
+    const existingItem = activeThread.value.stagingDiff?.find((d) => d.id === diffId);
+    if (!existingItem) return;
+
+    // Phase 7B: Standalone worldbook rebaseline path (strictly identity-locked)
+    if (
+      threadProfileState.value.bindingKind === 'standalone_worldbook' &&
+      standaloneWorldbookAsset.value?.status === 'loaded' &&
+      standaloneWorldbookAsset.value.worldbook
+    ) {
+      const wbState = standaloneWorldbookAsset.value;
+      if (!canRebaselineDiffItemAgainstStandaloneWorldbook(existingItem, wbState.worldbookName)) {
+        threadActionError.value =
+          '该提案归属的目标独立世界书或作用域与当前绑定不符，禁止通过重新核对基线偷换写入目标。';
+        return;
+      }
+      updateDiffItem(diffId, (item) => {
+        const op = item.op;
+        if (op.kind === 'worldbook_update') {
+          const key = findWorldbookEntryKey(wbState.worldbook!, op.uid);
+          if (key) {
+            const entry = wbState.worldbook!.entries[key];
+            const nextExpected: Record<string, unknown> = {};
+            for (const k of Object.keys(op.expectedBefore)) {
+              nextExpected[k] = deepClone(entry[k]);
+            }
+            op.expectedBefore = nextExpected;
+          }
+        } else if (op.kind === 'worldbook_delete') {
+          const key = findWorldbookEntryKey(wbState.worldbook!, op.uid);
+          if (key) {
+            const entry = wbState.worldbook!.entries[key];
+            op.expectedBefore = {
+              comment: entry.comment,
+              content: entry.content,
+              entryFingerprint: computeWorldbookDeleteEntryFingerprint(entry),
+            };
+          }
+        }
+        item.status = 'pending';
+        item.conflictReason = undefined;
+        return item;
+      });
+      return;
+    }
+
+    if (!boundAsset.value) return;
     const asset = boundAsset.value;
+
+    // Stage 7.0 P1-A: Never hijack targetAvatar, targetScope, or worldbookName on rebaseline.
+    const identityCheck = canRebaselineDiffItemAgainstCard(existingItem, asset);
+    if (!identityCheck.ok) {
+      threadActionError.value = identityCheck.reason;
+      return;
+    }
+
     updateDiffItem(diffId, (item) => {
-      item.targetAvatar = asset.avatar;
       const op = item.op;
       if (op.kind === 'card_field_update') {
         op.expectedBefore = getCardTextField(asset.card, op.field);
@@ -3539,13 +5339,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
           op.expectedBefore = alts[op.index];
         }
       } else if (op.kind === 'worldbook_add') {
-        if (asset.primaryWorldbookName) {
-          op.worldbookName = asset.primaryWorldbookName;
-        } else {
-          op.worldbookName = '';
-        }
+        // Identity already verified to match asset.primaryWorldbookName; do not alter worldbookName.
       } else if (op.kind === 'worldbook_update') {
-        op.worldbookName = asset.primaryWorldbookName;
         if (asset.worldbook) {
           const key = findWorldbookEntryKey(asset.worldbook, op.uid);
           if (key) {
@@ -3558,12 +5353,15 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
           }
         }
       } else if (op.kind === 'worldbook_delete') {
-        op.worldbookName = asset.primaryWorldbookName;
         if (asset.worldbook) {
           const key = findWorldbookEntryKey(asset.worldbook, op.uid);
           if (key) {
             const entry = asset.worldbook.entries[key];
-            op.expectedBefore = { comment: entry.comment, content: entry.content };
+            op.expectedBefore = {
+              comment: entry.comment,
+              content: entry.content,
+              entryFingerprint: computeWorldbookDeleteEntryFingerprint(entry),
+            };
           }
         }
       } else if (op.kind === 'regex_update') {
@@ -3809,12 +5607,18 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   async function applyDiffItemsByMessageId(
     messageId: string,
     options: { forceOverwriteConflictIds?: string[]; skipSnapshotOnFailure?: boolean } = {},
-  ): Promise<AssetWriteOutcome> {
+  ): Promise<AssetWriteOutcome | StandaloneWorldbookWriteOutcome> {
     const matching = (activeThread.value.stagingDiff ?? []).filter(
       (item) => item.sourceMessageId === messageId && item.status !== 'applied',
     );
     if (matching.length === 0) {
       return { status: 'error', error: '该消息关联的提案均已应用或已移除' };
+    }
+    if (threadProfileState.value.bindingKind === 'standalone_worldbook') {
+      return executeStandaloneWorldbookDiffBatch(matching, {
+        ...options,
+        snapshotLabel: `气泡一键写入独立世界书 ${matching.length} 项提案前`,
+      });
     }
     return executeStagingDiffBatch(matching, {
       ...options,
@@ -4190,8 +5994,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
       if (params.snapshotId) {
         const doc = await originRepo.loadSnapshotDocument(sourceAvatar, params.snapshotId);
-        if (!doc) {
-          return { ok: false, error: `未找到快照（${params.snapshotId}）` };
+        if (!doc || !doc.card || doc.targetScope === 'standalone_worldbook') {
+          return { ok: false, error: `未找到角色卡快照（${params.snapshotId}）` };
         }
         sourceCard = doc.card;
         sourceWorldbook = doc.worldbook;
@@ -4291,10 +6095,11 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   // --- Threads & Bound Generation ---
 
-  function createBoundTargetForActiveThread(): BoundGenerationTarget {
-    const boundStorage = storage;
-    const boundQueue = persistenceQueue;
-    const boundThread = activeThread.value;
+  function createBoundTargetForThread(
+    boundThread: ThreadDocument = activeThread.value,
+    boundStorage: WorkbenchStorageProvider = storage,
+    boundQueue: PersistenceQueue = persistenceQueue,
+  ): BoundGenerationTarget {
     let boundIndexCache = snapshotThreadsIndex();
 
     return {
@@ -4316,26 +6121,71 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   function buildProtocolContinuationConfig(
     turnRootUserMessageId: string,
+    lockedOverrides?: {
+      boundAsset?: BoundAssetState | null;
+      authoringMode?: AuthoringMode;
+      compatLevel?: CompatLevel;
+      cardName?: string;
+      profileState?: ThreadProfileResolution;
+      envelopeOptions?: ResponseEnvelopeOptions;
+      standaloneWorldbookName?: string | null;
+      standaloneWorldbook?: StandaloneWorldbookState | null;
+      /** Phase 7C: Live single-turn images locked for all `<cw_read>` hops of this turn */
+      lockedTurnImages?: readonly EphemeralTurnImage[];
+    },
   ): ProtocolContinuationConfig {
-    const asset = boundAsset.value;
+    const asset = lockedOverrides && 'boundAsset' in lockedOverrides ? lockedOverrides.boundAsset ?? null : boundAsset.value;
     const lockedAsset = asset ? deepClone(asset) : null;
-    const lockedMode = authoringMode.value;
+    const lockedMode = lockedOverrides?.authoringMode ?? authoringMode.value;
+    const lockedProfileState = lockedOverrides?.profileState ?? threadProfileState.value;
+    const lockedProfile = lockedProfileState.profile ? cloneTaskProfile(lockedProfileState.profile) : null;
+    const lockedEnvelopeOptions = lockedOverrides?.envelopeOptions
+      ? {
+          ...lockedOverrides.envelopeOptions,
+          ...(lockedOverrides.envelopeOptions.outerContentTags
+            ? { outerContentTags: [...lockedOverrides.envelopeOptions.outerContentTags] }
+            : {}),
+        }
+      : getHostEnvelopeOptions(lockedProfile);
+    const lockedStandaloneWbName =
+      lockedOverrides && 'standaloneWorldbookName' in lockedOverrides
+        ? lockedOverrides.standaloneWorldbookName ?? null
+        : activeThread.value.boundWorldbookName ?? null;
+    const lockedStandaloneWbRaw =
+      lockedOverrides && 'standaloneWorldbook' in lockedOverrides
+        ? lockedOverrides.standaloneWorldbook ?? null
+        : standaloneWorldbookAsset.value;
+    const lockedStandaloneWb = lockedStandaloneWbRaw ? deepClone(lockedStandaloneWbRaw) : null;
+    const lockedInheritGlobal = lockedProfileState.inheritGlobalCardContext;
+    const lockedNeutralCharScope = !lockedProfileState.passBoundCardNameToHostBridges;
     const lockedBudget = { ...contextBudget.value };
     const lockedRetainTurns = lockedBudget.unlimitedPassThrough
       ? null
       : lockedBudget.retainRecentReadTurns;
-    const lockedCatalog = lockedAsset
-      ? buildResidentCardCatalog(lockedAsset, {
-          maxChars: lockedBudget.catalogMaxChars,
-          mvuSummaryMaxChars: lockedBudget.mvuSummaryMaxChars,
-          unlimited: lockedBudget.unlimitedPassThrough,
-        }).text
-      : undefined;
-    const lockedGuide = lockedAsset
-      ? getBuiltInProtocolGuide(lockedMode)
-      : getUnboundManualProtocolGuide();
-    const lockedConfirmed = confirmedScratchpadText.value || undefined;
-    const lockedBlueprint = activeBlueprint.value ? { ...activeBlueprint.value } : null;
+    const lockedCatalog =
+      lockedProfileState.bindingKind === 'character_card' && lockedAsset
+        ? buildResidentCardCatalog(lockedAsset, {
+            maxChars: lockedBudget.catalogMaxChars,
+            mvuSummaryMaxChars: lockedBudget.mvuSummaryMaxChars,
+            unlimited: lockedBudget.unlimitedPassThrough,
+          }).text
+        : lockedProfileState.bindingKind === 'standalone_worldbook' &&
+            lockedStandaloneWb?.status === 'loaded'
+          ? buildResidentStandaloneWorldbookCatalog(lockedStandaloneWb, {
+              maxChars: lockedBudget.catalogMaxChars,
+              unlimited: lockedBudget.unlimitedPassThrough,
+            }).text
+          : undefined;
+    const lockedGuide = !lockedProfileState.protocolEnabled
+      ? undefined
+      : lockedProfileState.effectiveProtocolPolicy === 'card_full' && lockedAsset
+        ? getBuiltInProtocolGuide(lockedMode)
+        : lockedProfileState.effectiveProtocolPolicy === 'worldbook_only' &&
+            lockedStandaloneWb?.status === 'loaded'
+          ? getStandaloneWorldbookProtocolGuide(lockedMode)
+          : getUnboundManualProtocolGuide();
+    const lockedConfirmed = lockedInheritGlobal ? (confirmedScratchpadText.value || undefined) : undefined;
+    const lockedBlueprint = lockedInheritGlobal && activeBlueprint.value ? { ...activeBlueprint.value } : null;
     const lockedManualOverrides = config.manualOverrides ? { ...config.manualOverrides } : null;
     const lockedPresetSnap = presetSnapshot.value;
     const lockedLens = activeLensProfile.value
@@ -4345,33 +6195,67 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
           updatedAt: activeLensProfile.value.updatedAt,
         }
       : null;
-    const lockedPacks = config.promptPacks.map((p) => ({
-      ...p,
-      quickPrompts: p.quickPrompts.map((q) => ({ ...q })),
-    }));
-    const lockedCompatLevel = activeCompatLevel.value;
-    const lockedCardName = getBoundCardDisplayName();
+    const lockedPacks = lockedInheritGlobal
+      ? config.promptPacks.map((p) => ({
+          ...p,
+          quickPrompts: p.quickPrompts.map((q) => ({ ...q })),
+        }))
+      : [];
+    const lockedCompatLevel = lockedOverrides?.compatLevel ?? activeCompatLevel.value;
+    const lockedCardName = lockedNeutralCharScope
+      ? ''
+      : (lockedOverrides?.cardName ?? getBoundCardDisplayName());
     const lockedTokenInfo = effectiveMaxTokensInfo.value;
+    const lockedTurnImages = lockedOverrides?.lockedTurnImages?.length
+      ? cloneEphemeralImages(lockedOverrides.lockedTurnImages)
+      : [];
 
     return {
-      boundAsset: lockedAsset,
+      boundAsset: lockedProfileState.bindingKind === 'character_card' ? lockedAsset : null,
       authoringMode: lockedMode,
       turnRootUserMessageId,
       maxReadChars: lockedBudget.readMaxChars,
       unlimitedRead: lockedBudget.unlimitedPassThrough,
       manualOverrides: lockedManualOverrides,
+      envelopeOptions: lockedEnvelopeOptions,
+      profileId: lockedProfileState.effectiveProfileId,
+      standaloneWorldbookName: lockedStandaloneWbName,
+      standaloneWorldbook:
+        lockedProfileState.bindingKind === 'standalone_worldbook' ? lockedStandaloneWb : null,
+      protocolEnabled: lockedProfileState.protocolEnabled,
+      allowedReadTargets: lockedProfileState.allowedReadTargets,
+      canStageCardPatches: lockedProfileState.canStageCardPatches,
+      canStageWorldbookPatches: lockedProfileState.canStageWorldbookPatches,
       getUnlockedScriptIds: () =>
         lockedAsset ? getUnlockedScriptIdSetForAvatar(lockedAsset.avatar) : new Set<string>(),
       buildHopPrompts: async (historyBeforePlaceholder, activeReadChainRootId) => {
+        const hopAnchorToken =
+          lockedTurnImages.length > 0 ? createImageAnchorToken() : undefined;
+        const hopImageAnchor: ActiveTurnImageAnchorSpec | null =
+          lockedTurnImages.length > 0 && hopAnchorToken
+            ? {
+                targetUserMessageId: turnRootUserMessageId,
+                anchorToken: hopAnchorToken,
+                imagesMeta: lockedTurnImages.map((img) => ({ ...img.meta })),
+                estimatedImageTokens: sumImageEstimatedTokens(lockedTurnImages),
+                targetsCurrentUserInput: false,
+              }
+            : null;
         const hopResult = await runPromptPipelineAsync(
           {
             scenario: 'hop',
             compatLevel: lockedCompatLevel,
             boundCardName: lockedCardName,
+            neutralCharScope: lockedNeutralCharScope,
             hostMaxContext: lockedTokenInfo.hostMaxContext,
             effectiveMaxOutputTokens: lockedTokenInfo.effectiveMaxTokens,
             presetSnapshot: lockedPresetSnap,
             lensProfile: lockedLens,
+            profileSystemPrompt: lockedProfile?.systemPrompt?.trim()
+              ? lockedProfile.systemPrompt
+              : undefined,
+            profileSystemPromptName: lockedProfile ? `模式 · ${lockedProfile.name}` : undefined,
+            protocolEnabled: lockedProfileState.protocolEnabled,
             promptPacks: lockedPacks,
             threadHistory: historyBeforePlaceholder,
             protocolGuide: lockedGuide,
@@ -4380,6 +6264,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
             activeBlueprint: lockedBlueprint,
             activeReadChainRootId,
             retainRecentReadTurns: lockedRetainTurns,
+            activeTurnImageAnchor: hopImageAnchor,
           },
           getPipelineAdapters(true),
         );
@@ -4389,28 +6274,67 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         const hopHooks = hopResult.metrics.isOverLimit
           ? {}
           : createFullCompatHookCallbacks(hopResult);
+        const hopImageHydration = hopResult.metrics.isOverLimit
+          ? undefined
+          : buildChannelImageHydration(hopAnchorToken, lockedTurnImages);
         return {
           orderedPrompts: hopResult.orderedPrompts,
           overLimit: hopResult.metrics.isOverLimit,
           measuredTokens: hopResult.metrics.measuredTokens,
           inputBudget: hopResult.metrics.inputBudget,
           ...hopHooks,
+          ...(hopImageHydration ? { imageHydration: hopImageHydration } : {}),
+          onBeforeNetworkDispatch: (sanitized) => {
+            if (lastSentPromptSnapshot.value) {
+              lastSentPromptSnapshot.value = {
+                ...lastSentPromptSnapshot.value,
+                finalPrompts: sanitized.map((m) => ({ ...m })),
+              };
+            }
+          },
         };
       },
     };
   }
 
-  async function createThread(title = '新写卡对话'): Promise<void> {
+  async function createThread(
+    title?: string,
+    options?: { profileId?: string },
+  ): Promise<void> {
     if (!canMutate() || blockIfWritingAsset('新建对话')) return;
+    invalidatePreFlightGeneration();
     await generationRunner.stopAndWait();
     await persistenceQueue.flushAll();
     if (disposed || blockIfWritingAsset('新建对话')) return;
 
+    saveActiveThreadComposerDraft();
+    if (threadReadError.value === null && activeThread.value?.id) {
+      await persistenceQueue.enqueue(
+        getThreadFileName(activeThread.value.id),
+        generationRunner.cloneThreadSafeForPersistence(activeThread.value),
+        { immediate: true },
+      );
+    }
     threadReadError.value = null;
     threadActionError.value = null;
 
+    const requestedProfileId = options?.profileId?.trim() || '';
+    const matchedProfile = requestedProfileId
+      ? (config.taskProfiles ?? []).find((p) => p.id === requestedProfileId) ?? null
+      : null;
+
     const fresh = createDefaultThread();
-    fresh.title = title.trim() || '新写卡对话';
+    if (matchedProfile && matchedProfile.id !== BUILTIN_CARD_PROFILE_ID) {
+      fresh.profileId = matchedProfile.id;
+    } else if (requestedProfileId === BUILTIN_CARD_PROFILE_ID) {
+      fresh.profileId = BUILTIN_CARD_PROFILE_ID;
+    }
+
+    const defaultTitle =
+      matchedProfile && matchedProfile.id !== BUILTIN_CARD_PROFILE_ID
+        ? `新${matchedProfile.name}对话`
+        : '新写卡对话';
+    fresh.title = title?.trim() || defaultTitle;
     // P1-2: Synchronously clear old bound-card projection in the exact tick activeThread switches
     clearBoundAssetProjection();
     clearPendingContextOverflow();
@@ -4418,6 +6342,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     activeThread.value = fresh;
     draftInput.value = '';
     clearPendingAttachments();
+    clearPendingImages();
     await enqueueActiveThreadSave(true);
   }
 
@@ -4425,6 +6350,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (!canMutate() || blockIfWritingAsset('切换对话')) return;
     if (threadId === activeThread.value.id && threadReadError.value === null) return;
 
+    invalidatePreFlightGeneration();
     await generationRunner.stopAndWait();
     await persistenceQueue.flushAll();
     if (disposed || blockIfWritingAsset('切换对话')) return;
@@ -4440,22 +6366,29 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         return;
       }
 
+      saveActiveThreadComposerDraft();
       threadReadError.value = null;
       // P1-2: Synchronously clear old bound-card projection in the exact tick activeThread switches
       clearBoundAssetProjection();
       clearPendingContextOverflow();
       lastSentPromptSnapshot.value = null;
       activeThread.value = loaded.thread;
-      clearPendingAttachments();
+      restoreThreadComposerDraft(loaded.thread.id);
       threadsIndex.activeThreadId = loaded.thread.id;
       if (loaded.thread.boundCard?.avatar) {
         assetLoading.value = true;
+      }
+      if (loaded.thread.boundWorldbookName) {
+        standaloneWorldbookLoading.value = true;
       }
       try {
         await persistenceQueue.enqueue(THREADS_INDEX_FILE_NAME, snapshotThreadsIndex(), { immediate: true });
       } finally {
         if (!disposed && activeThread.value.id === loaded.thread.id) {
           await loadBoundAssetForActiveThread({ ensureBaseline: true });
+          if (activeThread.value.id === loaded.thread.id && loaded.thread.boundWorldbookName) {
+            await loadStandaloneWorldbookForActiveThread({ ensureBaseline: true });
+          }
         }
       }
     } catch (err) {
@@ -4483,6 +6416,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   async function deleteThread(threadId: string): Promise<void> {
     if (!canMutate() || blockIfWritingAsset('删除对话')) return;
+    invalidatePreFlightGeneration();
     if (generatingThreadId.value === threadId) {
       await generationRunner.stopAndWait();
     }
@@ -4499,11 +6433,16 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return;
     }
 
+    composerDraftsByThreadId.delete(threadId);
+    turnImageCache.clearThread(threadId);
+    turnImageCacheRevision.value++;
     threadsIndex.threads = threadsIndex.threads.filter((t) => t.id !== threadId);
 
     if (activeThread.value.id === threadId || threadsIndex.activeThreadId === threadId) {
       threadReadError.value = null;
+      draftInput.value = '';
       clearPendingAttachments();
+      clearPendingImages();
       clearBoundAssetProjection();
       clearPendingContextOverflow();
       lastSentPromptSnapshot.value = null;
@@ -4535,6 +6474,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (isWritingAsset.value) {
       return '正在写入宿主资产或切换存储，请等待完成后再发送或重新生成。';
     }
+    if (threadProfileState.value.status !== 'ok') {
+      return threadProfileState.value.blockReason ?? '当前会话模式不可用，已进入只读保护态。';
+    }
     if (boundAssetBlockReason.value) {
       return boundAssetBlockReason.value;
     }
@@ -4556,9 +6498,14 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   async function sendUserMessage(
     rawText?: string,
     explicitAttachments?: readonly ReferenceDocAttachment[],
+    explicitImages?: readonly EphemeralTurnImage[],
   ): Promise<void> {
     if (isParsingAttachment.value && rawText === undefined) {
       threadActionError.value = '正在读取参考文档，请稍后发送。';
+      return;
+    }
+    if (isProcessingImages.value && rawText === undefined) {
+      threadActionError.value = '正在压缩转码图片，请稍后发送。';
       return;
     }
     const attachmentsToSend =
@@ -4567,31 +6514,113 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         : rawText === undefined
           ? pendingAttachments.value.map((a) => ({ ...a }))
           : [];
+    const imagesToSend =
+      explicitImages !== undefined
+        ? cloneEphemeralImages(explicitImages)
+        : rawText === undefined
+          ? cloneEphemeralImages(pendingImages.value)
+          : [];
     const rawTrimmed = (rawText !== undefined ? rawText : draftInput.value).trim();
     const text =
       rawTrimmed ||
-      (attachmentsToSend.length > 0 ? '请先查阅我附加的参考文档。' : '');
+      (attachmentsToSend.length > 0
+        ? '请先查阅我附加的参考文档。'
+        : imagesToSend.length > 0
+          ? IMAGE_ONLY_FALLBACK_TEXT
+          : '');
     if (!text) return;
 
     threadActionError.value = null;
+    pendingReleasedImageConfirm.value = null;
     const guardError = checkPreSendGuards();
     if (guardError) {
       threadActionError.value = guardError;
       return;
     }
 
-    const historyBeforeTurn = activeThread.value.messages.map((m) => ({ ...m }));
+    // Stage 7.0 P1-B / Phase 7A / Phase 7C: Synchronously lock ALL origin state BEFORE the first await.
+    const preFlightSeq = ++preFlightGenerationSeq;
+    const originThread = activeThread.value;
+    const originThreadId = originThread.id;
+    const originStorage = storage;
+    const originQueue = persistenceQueue;
+    const originProfileState = threadProfileState.value;
+    const originEnvelopeOptions = getHostEnvelopeOptions(originProfileState.profile);
+    const originBoundAsset =
+      originProfileState.bindingKind === 'character_card' && boundAsset.value
+        ? deepClone(boundAsset.value)
+        : null;
+    const originStandaloneWbName = originThread.boundWorldbookName ?? null;
+    const originStandaloneWb =
+      originProfileState.bindingKind === 'standalone_worldbook' &&
+      standaloneWorldbookAsset.value?.status === 'loaded'
+        ? deepClone(standaloneWorldbookAsset.value)
+        : null;
+    const originAuthoringMode = authoringMode.value;
+    const originCompatLevel = activeCompatLevel.value;
+    const originCardName = originProfileState.passBoundCardNameToHostBridges
+      ? getBoundCardDisplayName()
+      : '';
+    const originMaxTokensOverride = contextBudget.value.maxOutputTokensOverride;
+    const originStopStringPolicy = contextBudget.value.stopStringPolicy ?? 'strip';
+    const originContinuationScopeKey = continuationScope(
+      originBoundAsset,
+      originAuthoringMode,
+      originProfileState.effectiveProfileId,
+      originStandaloneWbName,
+    );
+    const turnRootUserMessageId = createId('msg');
+    const submittedFromComposer = rawText === undefined;
+    const submittedDraftTextSnapshot = submittedFromComposer ? draftInput.value : null;
+    const submittedAttachmentIds = new Set(attachmentsToSend.map((a) => a.id));
+    const submittedImageIds = new Set(imagesToSend.map((i) => i.meta.id));
+    const hop0AnchorToken = imagesToSend.length > 0 ? createImageAnchorToken() : undefined;
+    const hop0ImageAnchor: ActiveTurnImageAnchorSpec | null =
+      imagesToSend.length > 0 && hop0AnchorToken
+        ? {
+            targetUserMessageId: turnRootUserMessageId,
+            anchorToken: hop0AnchorToken,
+            imagesMeta: imagesToSend.map((i) => ({ ...i.meta })),
+            estimatedImageTokens: sumImageEstimatedTokens(imagesToSend),
+            targetsCurrentUserInput: true,
+          }
+        : null;
+    const originProtocol = buildProtocolContinuationConfig(turnRootUserMessageId, {
+      boundAsset: originBoundAsset,
+      authoringMode: originAuthoringMode,
+      compatLevel: originCompatLevel,
+      cardName: originCardName,
+      profileState: originProfileState,
+      envelopeOptions: originEnvelopeOptions,
+      standaloneWorldbookName: originStandaloneWbName,
+      standaloneWorldbook: originStandaloneWb,
+      lockedTurnImages: imagesToSend,
+    });
+
+    const isPreFlightStillValid = (): boolean =>
+      !disposed &&
+      preFlightSeq === preFlightGenerationSeq &&
+      storage === originStorage &&
+      activeThread.value === originThread &&
+      activeThread.value.id === originThreadId &&
+      !generationRunner.isRunning() &&
+      !isWritingAsset.value;
+
+    const historyBeforeTurn = originThread.messages.map((m) => ({ ...m }));
     const pipelineInput = buildUnifiedPipelineInput('send', {
       threadHistory: historyBeforeTurn,
       currentUserInput: text,
       currentAttachments: attachmentsToSend,
+      activeTurnImageAnchor: hop0ImageAnchor,
     });
-    const preFlightSeq = ++preFlightGenerationSeq;
     const pipelineResult = hasHostExactTokenizer()
-      ? await runPromptPipelineAsync(pipelineInput, getPipelineAdapters(true))
+      ? await runPromptPipelineAsync(pipelineInput, {
+          ...getPipelineAdapters(true),
+          isCancelled: () => !isPreFlightStillValid(),
+        })
       : runPromptPipelineSync(pipelineInput, getPipelineAdapters(false));
 
-    if (disposed || preFlightSeq !== preFlightGenerationSeq) return;
+    if (!isPreFlightStillValid()) return;
 
     if (pipelineResult.orderedPrompts.length === 0) {
       threadActionError.value = '组装后的提示词为空，请先输入内容或启用提示词积木。';
@@ -4599,29 +6628,36 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     }
 
     const executeSend = async (finalResult: PromptPipelineResult): Promise<void> => {
-      if (disposed) return;
+      if (!isPreFlightStillValid()) return;
       if (finalResult.orderedPrompts.length === 0) {
         threadActionError.value = '组装后的提示词为空，请先输入内容或启用提示词积木。';
         return;
       }
 
+      const prevThreadTitle = originThread.title;
+      const prevCachedTurn = turnImageCache.getActiveRecord(originThreadId);
+
       if (
-        activeThread.value.messages.length === 0 &&
-        (activeThread.value.title === '新写卡对话' || !activeThread.value.title.trim())
+        originThread.messages.length === 0 &&
+        (originThread.title === '新写卡对话' ||
+          /^新.+对话$/.test(originThread.title) ||
+          !originThread.title.trim())
       ) {
-        activeThread.value.title = deriveThreadTitle(
-          rawTrimmed || attachmentsToSend[0]?.fileName || text,
+        originThread.title = deriveThreadTitle(
+          rawTrimmed || attachmentsToSend[0]?.fileName || imagesToSend[0]?.meta.fileName || text,
         );
       }
 
+      const imageMetas: ImageAttachmentMeta[] = imagesToSend.map((img) => ({ ...img.meta }));
       const userMessage: WorkbenchMessage = {
-        id: createId('msg'),
+        id: turnRootUserMessageId,
         role: 'user',
         kind: 'chat',
         content: text,
         createdAt: Date.now(),
         status: 'done',
         ...(attachmentsToSend.length > 0 ? { attachments: attachmentsToSend } : {}),
+        ...(imageMetas.length > 0 ? { imageAttachmentsMeta: imageMetas } : {}),
       };
 
       const assistantMessage = reactive<WorkbenchMessage>({
@@ -4634,30 +6670,114 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         status: 'streaming',
       });
 
-      if (rawText === undefined) {
-        draftInput.value = '';
-        clearPendingAttachments();
+      if (submittedFromComposer) {
+        composerDraftsByThreadId.delete(originThreadId);
+        if (activeThread.value === originThread) {
+          if (draftInput.value === submittedDraftTextSnapshot) {
+            draftInput.value = '';
+          }
+          if (submittedAttachmentIds.size > 0) {
+            pendingAttachments.value = pendingAttachments.value.filter(
+              (a) => !submittedAttachmentIds.has(a.id),
+            );
+          }
+          if (submittedImageIds.size > 0) {
+            pendingImages.value = pendingImages.value.filter(
+              (i) => !submittedImageIds.has(i.meta.id),
+            );
+          }
+          attachmentError.value = null;
+          imageAttachError.value = null;
+        }
       }
 
-      const target = createBoundTargetForActiveThread();
-      const protocol = buildProtocolContinuationConfig(userMessage.id);
+      const target = createBoundTargetForThread(originThread, originStorage, originQueue);
       recordLastSentSnapshot(finalResult);
       const hookCallbacks = createFullCompatHookCallbacks(finalResult);
+      const imageHydration = buildChannelImageHydration(hop0AnchorToken, imagesToSend);
 
       await generationRunner.startSend({
         target,
         userMessage,
         assistantMessage,
         orderedPrompts: finalResult.orderedPrompts,
-        protocol,
-        maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
-        stopStringPolicy: contextBudget.value.stopStringPolicy ?? 'strip',
+        protocol: originProtocol,
+        continuationScopeKey: originContinuationScopeKey,
+        maxTokensOverride: originMaxTokensOverride,
+        stopStringPolicy: originStopStringPolicy,
         ...hookCallbacks,
+        ...(imageHydration ? { imageHydration } : {}),
+        onBeforeNetworkDispatch: (sanitized) => {
+          // Commit ephemeral TurnImageCache ONLY once hooks + Fail-Closed hydration pass!
+          // Sending a new text-only turn drops the prior turn's cached images immediately (§5.1).
+          const protectedSet = new Set<string>([originThreadId]);
+          if (generatingThreadId.value) protectedSet.add(generatingThreadId.value);
+          if (imagesToSend.length > 0) {
+            turnImageCache.setTurnImages(
+              originThreadId,
+              turnRootUserMessageId,
+              imagesToSend,
+              protectedSet,
+            );
+          } else {
+            turnImageCache.clearThread(originThreadId);
+          }
+          turnImageCacheRevision.value++;
+          if (lastSentPromptSnapshot.value) {
+            lastSentPromptSnapshot.value = {
+              ...lastSentPromptSnapshot.value,
+              finalPrompts: sanitized.map((m) => ({ ...m })),
+            };
+          }
+        },
+        onSendRolledBack: (err) => {
+          // Restore prior TurnImageCache, thread title, and composer drafts cleanly on Fail-Closed / 400 abort!
+          originThread.title = prevThreadTitle;
+          turnImageCache.restoreRecord(originThreadId, prevCachedTurn);
+          turnImageCacheRevision.value++;
+          if (submittedFromComposer) {
+            if (!disposed && activeThread.value === originThread) {
+              if (!draftInput.value && submittedDraftTextSnapshot) {
+                draftInput.value = submittedDraftTextSnapshot;
+              }
+              if (attachmentsToSend.length > 0) {
+                const existingAttIds = new Set(pendingAttachments.value.map((a) => a.id));
+                pendingAttachments.value = [
+                  ...attachmentsToSend.filter((a) => !existingAttIds.has(a.id)),
+                  ...pendingAttachments.value,
+                ];
+              }
+              if (imagesToSend.length > 0) {
+                const existingImgIds = new Set(pendingImages.value.map((i) => i.meta.id));
+                pendingImages.value = [
+                  ...imagesToSend.filter((i) => !existingImgIds.has(i.meta.id)),
+                  ...pendingImages.value,
+                ];
+              }
+            } else {
+              composerDraftsByThreadId.set(originThreadId, {
+                text: submittedDraftTextSnapshot ?? '',
+                attachments: attachmentsToSend.map((a) => ({ ...a })),
+                images: cloneEphemeralImages(imagesToSend),
+              });
+            }
+          }
+          if (!disposed) {
+            threadActionError.value = err.message;
+          }
+        },
       });
     };
 
     if (pipelineResult.metrics.isOverLimit) {
-      openContextOverflowIntercept('send', pipelineInput, pipelineResult, executeSend);
+      openContextOverflowIntercept(
+        'send',
+        preFlightSeq,
+        isPreFlightStillValid,
+        pipelineInput,
+        pipelineResult,
+        executeSend,
+      );
       return;
     }
 
@@ -4666,6 +6786,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   function openContextOverflowIntercept(
     actionKind: 'send' | 'regenerate' | 'continue',
+    preFlightSeq: number,
+    isStillValid: () => boolean,
     basePipelineInput: PromptPipelineInput,
     pipelineResult: PromptPipelineResult,
     executeWithResult: (finalResult: PromptPipelineResult) => Promise<void>,
@@ -4680,6 +6802,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     });
     pendingOverflowCtx = {
       actionKind,
+      preFlightSeq,
+      isStillValid,
       basePipelineInput,
       pipelineResult,
       forceFoldReadResults: false,
@@ -4704,6 +6828,11 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       return;
     }
 
+    if (!ctx.isStillValid()) {
+      clearPendingContextOverflow();
+      return;
+    }
+
     if (action.kind === 'send_anyway') {
       const exactResult = ctx.pipelineResult;
       const runFn = ctx.executeWithResult;
@@ -4724,7 +6853,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         },
         getPipelineAdapters(true),
       );
-      if (disposed || pendingOverflowCtx !== ctx) return;
+      if (disposed || pendingOverflowCtx !== ctx || !ctx.isStillValid()) return;
       ctx.pipelineResult = rechecked;
       if (!rechecked.metrics.isOverLimit) {
         const runFn = ctx.executeWithResult;
@@ -4763,7 +6892,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         },
         getPipelineAdapters(true),
       );
-      if (disposed || pendingOverflowCtx !== ctx) return;
+      if (disposed || pendingOverflowCtx !== ctx || !ctx.isStillValid()) return;
       ctx.pipelineResult = rechecked;
       if (!rechecked.metrics.isOverLimit) {
         const runFn = ctx.executeWithResult;
@@ -4789,15 +6918,23 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     }
   }
 
-  async function regenerateAssistantMessage(messageId: string): Promise<void> {
+  async function regenerateAssistantMessage(
+    messageId: string,
+    options: { confirmTextOnlyIfImagesReleased?: boolean } = {},
+  ): Promise<void> {
     threadActionError.value = null;
+    pendingReleasedImageConfirm.value = null;
     const guardError = checkPreSendGuards();
     if (guardError) {
       threadActionError.value = guardError;
       return;
     }
 
-    const messages = activeThread.value.messages;
+    const originThread = activeThread.value;
+    const originThreadId = originThread.id;
+    const originStorage = storage;
+    const originQueue = persistenceQueue;
+    const messages = originThread.messages;
     const idx = messages.findIndex((m) => m.id === messageId);
     if (idx < 0) return;
 
@@ -4829,27 +6966,108 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     let currentUserInput = '';
     let currentAttachments: ReferenceDocAttachment[] | undefined;
     let rootUserMessageId = createId('turn');
+    let rootUserMsg: WorkbenchMessage | null = null;
 
     if (rootUserIdx >= 0) {
+      rootUserMsg = messages[rootUserIdx];
       historyBeforeTurn = messages.slice(0, rootUserIdx).map((m) => ({ ...m }));
-      currentUserInput = messages[rootUserIdx].content;
-      currentAttachments = messages[rootUserIdx].attachments;
-      rootUserMessageId = messages[rootUserIdx].id;
+      currentUserInput = rootUserMsg.content;
+      currentAttachments = rootUserMsg.attachments;
+      rootUserMessageId = rootUserMsg.id;
     } else {
       historyBeforeTurn = messages.slice(0, chainStart).map((m) => ({ ...m }));
     }
+
+    // Phase 7C (§5.1): Check live TurnImageCache vs released historical imageAttachmentsMeta
+    let liveTurnImages: EphemeralTurnImage[] = [];
+    if (rootUserMsg && Array.isArray(rootUserMsg.imageAttachmentsMeta) && rootUserMsg.imageAttachmentsMeta.length > 0) {
+      const cached = turnImageCache.getTurnImages(originThreadId, rootUserMsg.id);
+      if (cached && cached.length > 0) {
+        liveTurnImages = cached;
+      } else if (!options.confirmTextOnlyIfImagesReleased) {
+        pendingReleasedImageConfirm.value = {
+          actionKind: 'regenerate',
+          messageId,
+          rootUserMessageId: rootUserMsg.id,
+          imageCount: rootUserMsg.imageAttachmentsMeta.length,
+          fileNames: rootUserMsg.imageAttachmentsMeta.map((i) => i.fileName),
+        };
+        return;
+      }
+    }
+
+    const preFlightSeq = ++preFlightGenerationSeq;
+    const originProfileState = threadProfileState.value;
+    const originEnvelopeOptions = getHostEnvelopeOptions(originProfileState.profile);
+    const originBoundAsset =
+      originProfileState.bindingKind === 'character_card' && boundAsset.value
+        ? deepClone(boundAsset.value)
+        : null;
+    const originStandaloneWbName = originThread.boundWorldbookName ?? null;
+    const originStandaloneWb =
+      originProfileState.bindingKind === 'standalone_worldbook' &&
+      standaloneWorldbookAsset.value?.status === 'loaded'
+        ? deepClone(standaloneWorldbookAsset.value)
+        : null;
+    const originAuthoringMode = authoringMode.value;
+    const originCompatLevel = activeCompatLevel.value;
+    const originCardName = originProfileState.passBoundCardNameToHostBridges
+      ? getBoundCardDisplayName()
+      : '';
+    const originMaxTokensOverride = contextBudget.value.maxOutputTokensOverride;
+    const originStopStringPolicy = contextBudget.value.stopStringPolicy ?? 'strip';
+    const originContinuationScopeKey = continuationScope(
+      originBoundAsset,
+      originAuthoringMode,
+      originProfileState.effectiveProfileId,
+      originStandaloneWbName,
+    );
+    const hop0AnchorToken = liveTurnImages.length > 0 ? createImageAnchorToken() : undefined;
+    const hop0ImageAnchor: ActiveTurnImageAnchorSpec | null =
+      liveTurnImages.length > 0 && hop0AnchorToken
+        ? {
+            targetUserMessageId: rootUserMessageId,
+            anchorToken: hop0AnchorToken,
+            imagesMeta: liveTurnImages.map((i) => ({ ...i.meta })),
+            estimatedImageTokens: sumImageEstimatedTokens(liveTurnImages),
+            targetsCurrentUserInput: true,
+          }
+        : null;
+    const originProtocol = buildProtocolContinuationConfig(rootUserMessageId, {
+      boundAsset: originBoundAsset,
+      authoringMode: originAuthoringMode,
+      compatLevel: originCompatLevel,
+      cardName: originCardName,
+      profileState: originProfileState,
+      envelopeOptions: originEnvelopeOptions,
+      standaloneWorldbookName: originStandaloneWbName,
+      standaloneWorldbook: originStandaloneWb,
+      lockedTurnImages: liveTurnImages,
+    });
+
+    const isPreFlightStillValid = (): boolean =>
+      !disposed &&
+      preFlightSeq === preFlightGenerationSeq &&
+      storage === originStorage &&
+      activeThread.value === originThread &&
+      activeThread.value.id === originThreadId &&
+      !generationRunner.isRunning() &&
+      !isWritingAsset.value;
 
     const pipelineInput = buildUnifiedPipelineInput('regenerate', {
       threadHistory: historyBeforeTurn,
       currentUserInput,
       currentAttachments,
+      activeTurnImageAnchor: hop0ImageAnchor,
     });
-    const preFlightSeq = ++preFlightGenerationSeq;
     const pipelineResult = hasHostExactTokenizer()
-      ? await runPromptPipelineAsync(pipelineInput, getPipelineAdapters(true))
+      ? await runPromptPipelineAsync(pipelineInput, {
+          ...getPipelineAdapters(true),
+          isCancelled: () => !isPreFlightStillValid(),
+        })
       : runPromptPipelineSync(pipelineInput, getPipelineAdapters(false));
 
-    if (disposed || preFlightSeq !== preFlightGenerationSeq) return;
+    if (!isPreFlightStillValid()) return;
 
     if (pipelineResult.orderedPrompts.length === 0) {
       threadActionError.value = '组装后的提示词为空，无法重新生成。';
@@ -4857,26 +7075,48 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     }
 
     const executeRegenerate = async (finalResult: PromptPipelineResult): Promise<void> => {
-      if (disposed) return;
-      const target = createBoundTargetForActiveThread();
-      const protocol = buildProtocolContinuationConfig(rootUserMessageId);
+      if (!isPreFlightStillValid()) return;
+      const target = createBoundTargetForThread(originThread, originStorage, originQueue);
       recordLastSentSnapshot(finalResult);
       const hookCallbacks = createFullCompatHookCallbacks(finalResult);
+      const imageHydration = buildChannelImageHydration(hop0AnchorToken, liveTurnImages);
 
       await generationRunner.startRegenerate({
         target,
         assistantMessage: targetMsg,
         orderedPrompts: finalResult.orderedPrompts,
-        protocol,
+        protocol: originProtocol,
+        continuationScopeKey: originContinuationScopeKey,
         chainRange: { startIndex: chainStart, endIndex: chainEnd },
-        maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
-        stopStringPolicy: contextBudget.value.stopStringPolicy ?? 'strip',
+        maxTokensOverride: originMaxTokensOverride,
+        stopStringPolicy: originStopStringPolicy,
         ...hookCallbacks,
+        ...(imageHydration ? { imageHydration } : {}),
+        onBeforeNetworkDispatch: (sanitized) => {
+          if (lastSentPromptSnapshot.value) {
+            lastSentPromptSnapshot.value = {
+              ...lastSentPromptSnapshot.value,
+              finalPrompts: sanitized.map((m) => ({ ...m })),
+            };
+          }
+        },
+        onPreDispatchError: (err) => {
+          if (!disposed) {
+            threadActionError.value = err.message;
+          }
+        },
       });
     };
 
     if (pipelineResult.metrics.isOverLimit) {
-      openContextOverflowIntercept('regenerate', pipelineInput, pipelineResult, executeRegenerate);
+      openContextOverflowIntercept(
+        'regenerate',
+        preFlightSeq,
+        isPreFlightStillValid,
+        pipelineInput,
+        pipelineResult,
+        executeRegenerate,
+      );
       return;
     }
 
@@ -4886,79 +7126,219 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   /**
    * Phase 5A (§3.1 item 1): One-click continue for a length-truncated assistant message.
    */
-  async function continueAssistantMessage(messageId: string): Promise<void> {
+  async function continueAssistantMessage(
+    messageId: string,
+    options: { confirmTextOnlyIfImagesReleased?: boolean } = {},
+  ): Promise<void> {
     threadActionError.value = null;
+    pendingReleasedImageConfirm.value = null;
     const guardError = checkPreSendGuards();
     if (guardError) {
       threadActionError.value = guardError;
       return;
     }
 
-    const messages = activeThread.value.messages;
+    const originThread = activeThread.value;
+    const originThreadId = originThread.id;
+    const originStorage = storage;
+    const originQueue = persistenceQueue;
+    const messages = originThread.messages;
     const idx = messages.findIndex((m) => m.id === messageId);
     if (idx < 0) return;
 
     const targetMsg = messages[idx];
     if (targetMsg.role !== 'assistant') return;
 
+    // Locate originating user message for this turn (checking readTurnRootId or nearest preceding non-read_result user message)
+    let rootUserMsg: WorkbenchMessage | null = null;
+    if (targetMsg.readTurnRootId) {
+      rootUserMsg = messages.find((m) => m.id === targetMsg.readTurnRootId) ?? null;
+    }
+    if (!rootUserMsg) {
+      for (let i = idx - 1; i >= 0; i--) {
+        if (messages[i].role === 'user' && messages[i].kind !== 'read_result') {
+          rootUserMsg = messages[i];
+          break;
+        }
+      }
+    }
+    const rootUserMessageId = rootUserMsg?.id ?? createId('cont');
+
+    // Phase 7C (§5.1): Check live TurnImageCache vs released historical imageAttachmentsMeta
+    let liveTurnImages: EphemeralTurnImage[] = [];
+    if (rootUserMsg && Array.isArray(rootUserMsg.imageAttachmentsMeta) && rootUserMsg.imageAttachmentsMeta.length > 0) {
+      const cached = turnImageCache.getTurnImages(originThreadId, rootUserMsg.id);
+      if (cached && cached.length > 0) {
+        liveTurnImages = cached;
+      } else if (!options.confirmTextOnlyIfImagesReleased) {
+        pendingReleasedImageConfirm.value = {
+          actionKind: 'continue',
+          messageId,
+          rootUserMessageId: rootUserMsg.id,
+          imageCount: rootUserMsg.imageAttachmentsMeta.length,
+          fileNames: rootUserMsg.imageAttachmentsMeta.map((i) => i.fileName),
+        };
+        return;
+      }
+    }
+
+    const preFlightSeq = ++preFlightGenerationSeq;
+    const originProfileState = threadProfileState.value;
+    const originEnvelopeOptions = getHostEnvelopeOptions(originProfileState.profile);
+    const originBoundAsset =
+      originProfileState.bindingKind === 'character_card' && boundAsset.value
+        ? deepClone(boundAsset.value)
+        : null;
+    const originStandaloneWbName = originThread.boundWorldbookName ?? null;
+    const originStandaloneWb =
+      originProfileState.bindingKind === 'standalone_worldbook' &&
+      standaloneWorldbookAsset.value?.status === 'loaded'
+        ? deepClone(standaloneWorldbookAsset.value)
+        : null;
+    const originAuthoringMode = authoringMode.value;
+    const originCompatLevel = activeCompatLevel.value;
+    const originCardName = originProfileState.passBoundCardNameToHostBridges
+      ? getBoundCardDisplayName()
+      : '';
+    const originMaxTokensOverride = contextBudget.value.maxOutputTokensOverride;
+    const originStopStringPolicy = contextBudget.value.stopStringPolicy ?? 'strip';
+    const originContinuationScopeKey = continuationScope(
+      originBoundAsset,
+      originAuthoringMode,
+      originProfileState.effectiveProfileId,
+      originStandaloneWbName,
+    );
+    const hop0AnchorToken = liveTurnImages.length > 0 ? createImageAnchorToken() : undefined;
+    const hop0ImageAnchor: ActiveTurnImageAnchorSpec | null =
+      liveTurnImages.length > 0 && hop0AnchorToken
+        ? {
+            targetUserMessageId: rootUserMessageId,
+            anchorToken: hop0AnchorToken,
+            imagesMeta: liveTurnImages.map((i) => ({ ...i.meta })),
+            estimatedImageTokens: sumImageEstimatedTokens(liveTurnImages),
+            targetsCurrentUserInput: false,
+          }
+        : null;
+    const originProtocol = buildProtocolContinuationConfig(rootUserMessageId, {
+      boundAsset: originBoundAsset,
+      authoringMode: originAuthoringMode,
+      compatLevel: originCompatLevel,
+      cardName: originCardName,
+      profileState: originProfileState,
+      envelopeOptions: originEnvelopeOptions,
+      standaloneWorldbookName: originStandaloneWbName,
+      standaloneWorldbook: originStandaloneWb,
+      lockedTurnImages: liveTurnImages,
+    });
+
+    const isPreFlightStillValid = (): boolean =>
+      !disposed &&
+      preFlightSeq === preFlightGenerationSeq &&
+      storage === originStorage &&
+      activeThread.value === originThread &&
+      activeThread.value.id === originThreadId &&
+      !generationRunner.isRunning() &&
+      !isWritingAsset.value;
+
     const historyUpToTarget = messages.slice(0, idx + 1).map((m) => ({ ...m }));
-    const continueInstruction =
-      '上一条回复因达到单次输出上限（max_tokens）被截断。请紧接着上文最后一个字符无缝续写剩余内容，不要重复已输出部分；若刚才正在输出 <cw_patch> 或 <cw_read> JSON，请直接续接未闭合部分并补全闭合标签。';
+    const continueInstruction = originProfileState.protocolEnabled
+      ? '上一条回复因达到单次输出上限（max_tokens）被截断。请紧接着上文最后一个字符无缝续写剩余内容，不要重复已输出部分；若刚才正在输出 <cw_patch> 或 <cw_read> JSON，请直接续接未闭合部分并补全闭合标签。'
+      : '上一条回复因达到单次输出上限（max_tokens）被截断。请紧接着上文最后一个字符无缝续写剩余内容，不要重复已输出部分。';
 
     const pipelineInput = buildUnifiedPipelineInput('continue', {
       threadHistory: historyUpToTarget,
       currentUserInput: continueInstruction,
       preservePatchMessageId: targetMsg.id,
+      activeTurnImageAnchor: hop0ImageAnchor,
     });
-    const preFlightSeq = ++preFlightGenerationSeq;
     const pipelineResult = hasHostExactTokenizer()
-      ? await runPromptPipelineAsync(pipelineInput, getPipelineAdapters(true))
+      ? await runPromptPipelineAsync(pipelineInput, {
+          ...getPipelineAdapters(true),
+          isCancelled: () => !isPreFlightStillValid(),
+        })
       : runPromptPipelineSync(pipelineInput, getPipelineAdapters(false));
 
-    if (disposed || preFlightSeq !== preFlightGenerationSeq) return;
+    if (!isPreFlightStillValid()) return;
 
     if (pipelineResult.orderedPrompts.length === 0) {
       threadActionError.value = '组装后的提示词为空，无法续写。';
       return;
     }
 
-    const previous = messages[idx - 1];
-    const rootUserMessageId = targetMsg.readTurnRootId ||
-      (previous?.role === 'user' && previous.kind !== 'read_result' ? previous.id : createId('cont'));
-
     const executeContinue = async (finalResult: PromptPipelineResult): Promise<void> => {
-      if (disposed) return;
-      const target = createBoundTargetForActiveThread();
-      const protocol = buildProtocolContinuationConfig(rootUserMessageId);
+      if (!isPreFlightStillValid()) return;
+      const target = createBoundTargetForThread(originThread, originStorage, originQueue);
       recordLastSentSnapshot(finalResult);
       const hookCallbacks = createFullCompatHookCallbacks(finalResult);
+      const imageHydration = buildChannelImageHydration(hop0AnchorToken, liveTurnImages);
 
       await generationRunner.startContinue({
         target,
         assistantMessage: targetMsg,
         orderedPrompts: finalResult.orderedPrompts,
-        protocol,
-        maxTokensOverride: contextBudget.value.maxOutputTokensOverride,
-        stopStringPolicy: contextBudget.value.stopStringPolicy ?? 'strip',
+        protocol: originProtocol,
+        continuationScopeKey: originContinuationScopeKey,
+        maxTokensOverride: originMaxTokensOverride,
+        stopStringPolicy: originStopStringPolicy,
         ...hookCallbacks,
+        ...(imageHydration ? { imageHydration } : {}),
+        onBeforeNetworkDispatch: (sanitized) => {
+          if (lastSentPromptSnapshot.value) {
+            lastSentPromptSnapshot.value = {
+              ...lastSentPromptSnapshot.value,
+              finalPrompts: sanitized.map((m) => ({ ...m })),
+            };
+          }
+        },
+        onPreDispatchError: (err) => {
+          if (!disposed) {
+            threadActionError.value = err.message;
+          }
+        },
       });
     };
 
     if (pipelineResult.metrics.isOverLimit) {
-      openContextOverflowIntercept('continue', pipelineInput, pipelineResult, executeContinue);
+      openContextOverflowIntercept(
+        'continue',
+        preFlightSeq,
+        isPreFlightStillValid,
+        pipelineInput,
+        pipelineResult,
+        executeContinue,
+      );
       return;
     }
 
     await executeContinue(pipelineResult);
   }
 
+  async function confirmReleasedImageAction(): Promise<void> {
+    const pending = pendingReleasedImageConfirm.value;
+    if (!pending) return;
+    pendingReleasedImageConfirm.value = null;
+    if (pending.actionKind === 'regenerate') {
+      await regenerateAssistantMessage(pending.messageId, {
+        confirmTextOnlyIfImagesReleased: true,
+      });
+    } else {
+      await continueAssistantMessage(pending.messageId, {
+        confirmTextOnlyIfImagesReleased: true,
+      });
+    }
+  }
+
+  function cancelReleasedImageAction(): void {
+    pendingReleasedImageConfirm.value = null;
+  }
+
   function stopActiveGeneration(): void {
-    preFlightGenerationSeq++;
+    invalidatePreFlightGeneration();
     generationRunner.stop();
   }
 
   async function stopActiveGenerationAndWait(): Promise<void> {
-    preFlightGenerationSeq++;
+    invalidatePreFlightGeneration();
     await generationRunner.stopAndWait();
   }
 
@@ -4984,6 +7364,11 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const idx = activeThread.value.messages.findIndex((m) => m.id === messageId);
     if (idx < 0) return;
     activeThread.value.messages.splice(idx, 1);
+    turnImageCache.clearMessage(activeThread.value.id, messageId);
+    turnImageCacheRevision.value++;
+    if (pendingReleasedImageConfirm.value?.messageId === messageId || pendingReleasedImageConfirm.value?.rootUserMessageId === messageId) {
+      pendingReleasedImageConfirm.value = null;
+    }
     if (Array.isArray(activeThread.value.stagingDiff)) {
       activeThread.value.stagingDiff = activeThread.value.stagingDiff.filter(
         (item) =>
@@ -5113,6 +7498,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const originQueue = persistenceQueue;
     const originRepo = snapshotRepo;
 
+    invalidatePreFlightGeneration();
     return trackAssetWrite(async () => {
       try {
         const outcome = await writeTx.runExclusive(async () => {
@@ -5133,6 +7519,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         }
 
         if (!disposed && storage === originStorage) {
+          turnImageCache.clearAll();
+          turnImageCacheRevision.value++;
+          abortActiveImageIngest();
           await loadFromCurrentStorage();
         }
         return {
@@ -5155,6 +7544,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       throw new Error('正在写入宿主资产或切换存储，无法切换存储模式，请等待完成后重试。');
     }
 
+    invalidatePreFlightGeneration();
     return trackAssetWrite(async () => {
       await generationRunner.stopAndWait();
       if (disposed) return;
@@ -5195,6 +7585,9 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
       // All verification and optional merge-writes succeeded: now commit swap.
       clearBoundAssetProjection();
+      turnImageCache.clearAll();
+      turnImageCacheRevision.value++;
+      abortActiveImageIngest();
       const previousStorage = storage;
       const previousQueue = persistenceQueue;
 
@@ -5234,6 +7627,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   function dispose(): Promise<void> {
     if (disposePromise) return disposePromise;
     disposed = true;
+    invalidatePreFlightGeneration();
+    abortActiveImageIngest();
+    turnImageCache.clearAll();
+    turnImageCacheRevision.value++;
 
     disposePromise = (async () => {
       if (initPromise) {
@@ -5272,7 +7669,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       persistenceQueue.close();
       storage.dispose?.();
       unlockedProtectedScriptKeys.clear();
-      clearPendingAttachments();
+      clearAllComposerDrafts();
       clearPendingContextOverflow();
       lastSentPromptSnapshot.value = null;
       regexBridge.clearCache();
@@ -5328,6 +7725,14 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     pendingQuickFill,
     assetEditorDraft,
 
+    // Phase 7B Native Standalone Worldbook State
+    standaloneWorldbookAsset,
+    standaloneWorldbookLoading,
+    standaloneWorldbookError,
+    standaloneWorldbookSnapshotsIndex,
+    lastStandaloneWriteOutcome,
+    unconfirmedStandaloneCreate,
+
     // Phase 3 Card Scripts & MVU state
     activeCharScriptReloadNotice,
 
@@ -5343,6 +7748,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     lastSentPromptSnapshot,
     pendingContextOverflow,
     uiPrefs,
+
+    // Phase 7A Task Profiles computed
+    taskProfiles,
+    threadProfileState,
+    activeTaskProfile,
+    getHostEnvelopeOptions,
 
     // Computed
     resolvedPresetName,
@@ -5504,6 +7915,56 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     toggleCardScriptUnlock,
     dismissActiveCharScriptReloadNotice,
     updateMvuCdnPreference,
+
+    // Phase 7A Task Profiles Actions
+    countThreadsUsingProfile,
+    saveTaskProfile,
+    cloneTaskProfileById,
+    deleteTaskProfile,
+    resetBuiltinTaskProfile,
+    exportSingleTaskProfile,
+    exportAllTaskProfiles,
+    importTaskProfilesFromJson,
+    repairThreadBindProfile,
+    repairThreadCreateMatchingProfile,
+    repairThreadClearBindingConflict,
+
+    // Phase 7B Native Standalone Worldbook & Read-Only Excerpt Actions
+    loadStandaloneWorldbookForActiveThread,
+    bindActiveThreadToStandaloneWorldbook,
+    createAndBindStandaloneWorldbook,
+    verifyUnconfirmedStandaloneCreate,
+    unbindActiveThreadStandaloneWorldbook,
+    applySelectedStandaloneWorldbookDiff,
+    executeStandaloneWorldbookDiffBatch,
+    applyManualStandaloneWorldbookOps,
+    createManualStandaloneWorldbookSnapshot,
+    deleteStandaloneWorldbookRollingSnapshot,
+    loadStandaloneWorldbookSnapshotDetail,
+    rollbackStandaloneWorldbookToSnapshot,
+    stageLocalWorldbookProposal,
+    requestQuickFillWorldbookEntry,
+    readCharacterCardReadOnlyForExcerpt,
+    readWorldbookReadOnlyForExcerpt,
+    attachHostExcerptToThread,
+    syncAssetEditorDraftWithStandaloneWorldbook,
+    clearLastStandaloneWriteOutcome: () => {
+      lastStandaloneWriteOutcome.value = null;
+    },
+
+    // Phase 7C Single-Turn Ephemeral Multimodal Images
+    pendingImages,
+    isProcessingImages,
+    imageAttachError,
+    pendingReleasedImageConfirm,
+    ingestPendingImages,
+    removePendingImage,
+    clearPendingImages,
+    abortActiveImageIngest,
+    hasLiveTurnImagesForMessage,
+    getTurnImageCacheStats,
+    confirmReleasedImageAction,
+    cancelReleasedImageAction,
 
     // Phase 4 Live Audition Actions
     getHostLiveContext,

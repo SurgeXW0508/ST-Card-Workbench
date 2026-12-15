@@ -29,7 +29,7 @@ import {
   updateScriptNodeInTree,
   type EditableTavernHelperState,
 } from './cardScriptsNormalizer';
-import { stableStringify } from './fingerprint';
+import { computeFingerprint, stableStringify } from './fingerprint';
 import {
   allocateNextWorldbookUid,
   createDefaultRegexScript,
@@ -379,12 +379,114 @@ export function findWorldbookEntryKey(
   return null;
 }
 
-export function isWorldbookOperation(op: PatchOperation): boolean {
+export function isWorldbookOperation(
+  op: PatchOperation,
+): op is Extract<PatchOperation, { kind: 'worldbook_add' | 'worldbook_update' | 'worldbook_delete' }> {
   return (
     op.kind === 'worldbook_add' ||
     op.kind === 'worldbook_update' ||
     op.kind === 'worldbook_delete'
   );
+}
+
+/**
+ * Computes a deterministic full-field fingerprint for a Worldbook entry covering all effective
+ * content, strategy, keyword, position, depth, role, order, recursion, probability, and timing fields.
+ * Used as the baseline guard for `worldbook_delete` (Stage 7.0 P1-A).
+ */
+export function computeWorldbookDeleteEntryFingerprint(entry: RawWorldbookEntry): string {
+  return computeFingerprint({
+    comment: entry.comment ?? '',
+    content: entry.content ?? '',
+    constant: Boolean(entry.constant),
+    vectorized: Boolean(entry.vectorized),
+    selective: Boolean(entry.selective),
+    selectiveLogic: entry.selectiveLogic ?? 0,
+    key: Array.isArray(entry.key) ? entry.key : [],
+    keysecondary: Array.isArray(entry.keysecondary) ? entry.keysecondary : [],
+    position: entry.position ?? 0,
+    depth: entry.depth ?? 4,
+    role: entry.role ?? 0,
+    order: entry.order ?? 100,
+    disable: Boolean(entry.disable),
+    ignoreBudget: Boolean(entry.ignoreBudget),
+    addMemo: entry.addMemo ?? true,
+    excludeRecursion: Boolean(entry.excludeRecursion),
+    preventRecursion: Boolean(entry.preventRecursion),
+    delayUntilRecursion: entry.delayUntilRecursion ?? false,
+    probability: entry.probability ?? 100,
+    useProbability: entry.useProbability ?? true,
+    scanDepth: entry.scanDepth ?? null,
+    outletName: entry.outletName ?? '',
+    group: entry.group ?? '',
+    groupOverride: Boolean(entry.groupOverride),
+    groupWeight: entry.groupWeight ?? 100,
+    caseSensitive: entry.caseSensitive ?? null,
+    matchWholeWords: entry.matchWholeWords ?? null,
+    useGroupScoring: entry.useGroupScoring ?? null,
+    automationId: entry.automationId ?? '',
+    sticky: entry.sticky ?? null,
+    cooldown: entry.cooldown ?? null,
+    delay: entry.delay ?? null,
+    triggers: Array.isArray(entry.triggers) ? entry.triggers : [],
+    matchPersonaDescription: Boolean(entry.matchPersonaDescription),
+    matchCharacterDescription: Boolean(entry.matchCharacterDescription),
+    matchCharacterPersonality: Boolean(entry.matchCharacterPersonality),
+    matchCharacterDepthPrompt: Boolean(entry.matchCharacterDepthPrompt),
+    matchScenario: Boolean(entry.matchScenario),
+    matchCreatorNotes: Boolean(entry.matchCreatorNotes),
+  });
+}
+
+/**
+ * Returns true ONLY when `item` belongs to the exact same character card and (for worldbook ops)
+ * the exact same worldbook identity as `asset`, and has no `pendingBinding`.
+ * Stage 7.0 P1-A: rebaseline MUST NEVER hijack `targetAvatar`, `targetScope`, or `worldbookName`.
+ */
+export function canRebaselineDiffItemAgainstCard(
+  item: StagingDiffItem,
+  asset: { avatar: string; primaryWorldbookName: string; primaryWorldbookStatus?: string },
+): { ok: true } | { ok: false; reason: string } {
+  if (item.targetScope === 'standalone_worldbook') {
+    return { ok: false, reason: '该提案归属独立世界书作用域，禁止重核到角色卡目标。' };
+  }
+  const expectedAvatar = typeof item.targetAvatar === 'string' ? item.targetAvatar.trim() : '';
+  const actualAvatar = asset.avatar.trim();
+  if (expectedAvatar && actualAvatar && expectedAvatar !== actualAvatar) {
+    return {
+      ok: false,
+      reason: `目标角色卡身份不符：该提案原归属「${expectedAvatar}」，当前卡为「${actualAvatar}」，禁止重核改写归属。`,
+    };
+  }
+  const op = item.op;
+  const actualWb = asset.primaryWorldbookName.trim();
+  if (op.kind === 'worldbook_add') {
+    if (op.pendingBinding) {
+      return { ok: false, reason: '该提案存在未确认的新建绑定状态，请先刷新并核对原世界书。' };
+    }
+    if (op.worldbookName === undefined || op.worldbookName.trim() !== actualWb) {
+      const expected = op.worldbookName === undefined ? '未知目标' : op.worldbookName || '未绑定';
+      return {
+        ok: false,
+        reason: `目标世界书身份不符：该提案原针对「${expected}」，当前主世界书为「${actualWb || '未绑定'}」，禁止重核换书。`,
+      };
+    }
+    if (actualWb && asset.primaryWorldbookStatus === 'missing') {
+      return { ok: false, reason: `目标世界书「${actualWb}」缺失，无法重核基线。` };
+    }
+  } else if (op.kind === 'worldbook_update' || op.kind === 'worldbook_delete') {
+    const expectedWb = typeof op.worldbookName === 'string' ? op.worldbookName.trim() : '';
+    if (!expectedWb || expectedWb !== actualWb) {
+      return {
+        ok: false,
+        reason: `目标世界书身份不符：该提案原针对「${expectedWb || '未知世界书'}」，当前主世界书为「${actualWb || '未绑定'}」，禁止重核换书。`,
+      };
+    }
+    if (asset.primaryWorldbookStatus && asset.primaryWorldbookStatus !== 'loaded') {
+      return { ok: false, reason: `目标世界书「${actualWb}」不可用，无法重核基线。` };
+    }
+  }
+  return { ok: true };
 }
 
 // --- Op-Level Conflict Evaluation ---
@@ -430,15 +532,28 @@ export function evaluateSingleOpAgainstFresh(
   unlockedScriptIds?: ReadonlySet<string>,
 ): OpConflictItem | null {
   const { op } = item;
-  const actualAvatar = resolveFreshAvatar(freshCard, freshAvatar);
-  const expectedAvatar = typeof item.targetAvatar === 'string' ? item.targetAvatar.trim() : '';
-  if (expectedAvatar && actualAvatar && expectedAvatar !== actualAvatar) {
+  if (item.targetScope === 'standalone_worldbook') {
     return {
       diffId: item.id,
       summary: item.summary,
-      reason: `目标角色卡不匹配：该提案原归属「${expectedAvatar}」，当前绑定卡为「${actualAvatar}」（禁止跨卡落盘）`,
+      reason: '目标作用域不匹配：该提案归属独立世界书，禁止写入角色卡（不可强制覆盖）',
+      expectedValue: 'standalone_worldbook',
+      actualValue: 'character_card',
+      nonOverridable: true,
+      conflictKind: 'identity',
+    };
+  }
+  const actualAvatar = resolveFreshAvatar(freshCard, freshAvatar);
+  const expectedAvatar = typeof item.targetAvatar === 'string' ? item.targetAvatar.trim() : '';
+  if (expectedAvatar && (!actualAvatar || expectedAvatar !== actualAvatar)) {
+    return {
+      diffId: item.id,
+      summary: item.summary,
+      reason: `目标角色卡不匹配：该提案原归属「${expectedAvatar}」，当前绑定卡为「${actualAvatar || '未绑定'}」（禁止跨卡落盘）`,
       expectedValue: expectedAvatar,
-      actualValue: actualAvatar,
+      actualValue: actualAvatar || '未绑定',
+      nonOverridable: true,
+      conflictKind: 'identity',
     };
   }
 
@@ -582,32 +697,49 @@ export function evaluateSingleOpAgainstFresh(
     case 'worldbook_add': {
       if (op.pendingBinding) {
         return {
-          diffId: item.id, summary: item.summary, pendingBinding: op.pendingBinding,
+          diffId: item.id,
+          summary: item.summary,
+          pendingBinding: op.pendingBinding,
           reason: '请核对已请求创建的「' + op.pendingBinding.name + '」，在资产页绑定原书后刷新。内容有变化时请人工核对并移除旧提案，避免重复新增。',
+          nonOverridable: true,
+          conflictKind: 'pending_binding',
         };
       }
-      if (op.worldbookName === undefined || op.worldbookName !== actualWorldbookName) {
+      if (op.worldbookName === undefined || op.worldbookName.trim() !== actualWorldbookName) {
         const expected = op.worldbookName === undefined ? '旧提案，目标未知' : op.worldbookName || '未绑定';
         return {
-          diffId: item.id, summary: item.summary,
-          reason: '主世界书目标需核对：原为「' + expected + '」，当前为「' + (actualWorldbookName || '未绑定') + '」',
-          expectedValue: expected, actualValue: actualWorldbookName || '未绑定',
+          diffId: item.id,
+          summary: item.summary,
+          reason: '主世界书目标不匹配：原为「' + expected + '」，当前为「' + (actualWorldbookName || '未绑定') + '」（禁止跨书写入）',
+          expectedValue: expected,
+          actualValue: actualWorldbookName || '未绑定',
+          nonOverridable: true,
+          conflictKind: 'identity',
         };
       }
       if (actualWorldbookName && !freshWorldbook) {
-        return { diffId: item.id, summary: item.summary, reason: '主世界书文件缺失，无法新增条目' };
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: '主世界书文件缺失，无法新增条目',
+          nonOverridable: true,
+          conflictKind: 'missing',
+        };
       }
       return null;
     }
 
     case 'worldbook_update': {
-      if (op.worldbookName !== undefined && op.worldbookName !== actualWorldbookName) {
+      const expectedWb = typeof op.worldbookName === 'string' ? op.worldbookName.trim() : '';
+      if (!expectedWb || expectedWb !== actualWorldbookName) {
         return {
           diffId: item.id,
           summary: item.summary,
-          reason: `目标主世界书已变更：该提案原针对「${op.worldbookName}」，当前主世界书为「${actualWorldbookName || '未绑定'}」（禁止凭相同 uid 误写他书）`,
-          expectedValue: op.worldbookName,
+          reason: `目标主世界书不匹配：该提案原针对「${expectedWb || '目标未知'}」，当前主世界书为「${actualWorldbookName || '未绑定'}」（禁止凭相同 uid 误写他书）`,
+          expectedValue: expectedWb || '（目标未知）',
           actualValue: actualWorldbookName || '（未绑定）',
+          nonOverridable: true,
+          conflictKind: 'identity',
         };
       }
       if (!freshWorldbook) {
@@ -615,6 +747,8 @@ export function evaluateSingleOpAgainstFresh(
           diffId: item.id,
           summary: item.summary,
           reason: '当前角色卡未绑定可用主世界书，无法更新条目',
+          nonOverridable: true,
+          conflictKind: 'missing',
         };
       }
       const key = findWorldbookEntryKey(freshWorldbook, op.uid);
@@ -623,6 +757,8 @@ export function evaluateSingleOpAgainstFresh(
           diffId: item.id,
           summary: item.summary,
           reason: `世界书条目 uid=${op.uid} 已在外部被删除`,
+          nonOverridable: true,
+          conflictKind: 'missing',
         };
       }
       const entry = freshWorldbook.entries[key];
@@ -635,6 +771,7 @@ export function evaluateSingleOpAgainstFresh(
             reason: `世界书条目 uid=${op.uid} 的字段「${field}」已在外部被修改`,
             expectedValue: previewValue(expectedVal),
             actualValue: previewValue(actualVal),
+            conflictKind: 'content',
           };
         }
       }
@@ -647,6 +784,7 @@ export function evaluateSingleOpAgainstFresh(
             reason: `世界书条目 uid=${op.uid} 正文${res.error}`,
             expectedValue: previewValue(op.contentEdit.find),
             actualValue: previewValue(entry.content ?? ''),
+            conflictKind: 'content',
           };
         }
       }
@@ -654,13 +792,16 @@ export function evaluateSingleOpAgainstFresh(
     }
 
     case 'worldbook_delete': {
-      if (op.worldbookName !== undefined && op.worldbookName !== actualWorldbookName) {
+      const expectedWb = typeof op.worldbookName === 'string' ? op.worldbookName.trim() : '';
+      if (!expectedWb || expectedWb !== actualWorldbookName) {
         return {
           diffId: item.id,
           summary: item.summary,
-          reason: `目标主世界书已变更：该删除提案原针对「${op.worldbookName}」，当前主世界书为「${actualWorldbookName || '未绑定'}」`,
-          expectedValue: op.worldbookName,
+          reason: `目标主世界书不匹配：该删除提案原针对「${expectedWb || '目标未知'}」，当前主世界书为「${actualWorldbookName || '未绑定'}」（禁止跨书误删）`,
+          expectedValue: expectedWb || '（目标未知）',
           actualValue: actualWorldbookName || '（未绑定）',
+          nonOverridable: true,
+          conflictKind: 'identity',
         };
       }
       if (!freshWorldbook) {
@@ -668,6 +809,8 @@ export function evaluateSingleOpAgainstFresh(
           diffId: item.id,
           summary: item.summary,
           reason: '当前角色卡未绑定可用主世界书，无法删除条目',
+          nonOverridable: true,
+          conflictKind: 'missing',
         };
       }
       const key = findWorldbookEntryKey(freshWorldbook, op.uid);
@@ -676,6 +819,8 @@ export function evaluateSingleOpAgainstFresh(
           diffId: item.id,
           summary: item.summary,
           reason: `待删除的世界书条目 uid=${op.uid} 已不存在`,
+          nonOverridable: true,
+          conflictKind: 'missing',
         };
       }
       const entry = freshWorldbook.entries[key];
@@ -686,6 +831,7 @@ export function evaluateSingleOpAgainstFresh(
           reason: `待删除的世界书条目 uid=${op.uid} 标题已在外部被修改`,
           expectedValue: previewValue(op.expectedBefore.comment),
           actualValue: previewValue(entry.comment),
+          conflictKind: 'content',
         };
       }
       if (op.expectedBefore.content !== undefined && entry.content !== op.expectedBefore.content) {
@@ -695,7 +841,21 @@ export function evaluateSingleOpAgainstFresh(
           reason: `待删除的世界书条目 uid=${op.uid} 正文已在外部被修改`,
           expectedValue: previewValue(op.expectedBefore.content),
           actualValue: previewValue(entry.content),
+          conflictKind: 'content',
         };
+      }
+      if (op.expectedBefore.entryFingerprint) {
+        const actualFp = computeWorldbookDeleteEntryFingerprint(entry);
+        if (actualFp !== op.expectedBefore.entryFingerprint) {
+          return {
+            diffId: item.id,
+            summary: item.summary,
+            reason: `待删除的世界书条目 uid=${op.uid} 的配置或触发规则已在外部被修改（如关键词/常驻策略/位置/深度/角色/顺序）`,
+            expectedValue: op.expectedBefore.entryFingerprint.slice(0, 12),
+            actualValue: actualFp.slice(0, 12),
+            conflictKind: 'content',
+          };
+        }
       }
       return null;
     }
@@ -806,6 +966,8 @@ export function evaluateSingleOpAgainstFresh(
           diffId: item.id,
           summary: item.summary,
           reason: `受保护大脚本「${target.name}」(id="${op.id}") 处于只读锁定态（${target.protectedReason ?? '超出阈值'}），请先在当前会话手动解锁后再落盘`,
+          nonOverridable: true,
+          conflictKind: 'locked_script',
         };
       }
       if (op.expectedBefore.name !== undefined && target.name !== op.expectedBefore.name) {
@@ -874,6 +1036,8 @@ export function evaluateSingleOpAgainstFresh(
           diffId: item.id,
           summary: item.summary,
           reason: `受保护大脚本「${target.name}」(id="${op.id}") 处于只读锁定态，请先在当前会话手动解锁后再删除`,
+          nonOverridable: true,
+          conflictKind: 'locked_script',
         };
       }
       if (op.expectedBefore.name !== undefined && target.name !== op.expectedBefore.name) {
@@ -954,6 +1118,280 @@ export function evaluateOpsAgainstFresh(
     }
   }
   return conflicts;
+}
+
+/**
+ * Phase 7B (§4.1): Strict standalone-worldbook op evaluation (zero card assumptions).
+ * Enforces `targetScope === 'standalone_worldbook'`, exact `worldbookName` identity lock,
+ * worldbook-only op types, dirty-field update baselines, and full-field delete fingerprints.
+ */
+export function canRebaselineDiffItemAgainstStandaloneWorldbook(
+  item: StagingDiffItem,
+  worldbookName: string,
+): boolean {
+  if (!worldbookName.trim()) return false;
+  if (item.targetScope !== 'standalone_worldbook') return false;
+  if (item.targetAvatar) return false;
+  const op = item.op;
+  if (!isWorldbookOperation(op)) return false;
+  if (op.kind === 'worldbook_add' && op.pendingBinding) return false;
+  return Boolean(op.worldbookName && op.worldbookName === worldbookName);
+}
+
+export function evaluateSingleOpAgainstStandaloneWorldbook(
+  item: StagingDiffItem,
+  freshWorldbook: RawWorldbookData | null,
+  freshWorldbookName: string,
+): OpConflictItem | null {
+  const { op } = item;
+
+  if (!isWorldbookOperation(op)) {
+    return {
+      diffId: item.id,
+      summary: item.summary,
+      reason: `独立世界书模式不允许执行非世界书操作（${op.kind}）`,
+      nonOverridable: true,
+      conflictKind: 'invalid',
+    };
+  }
+
+  if (item.targetScope !== 'standalone_worldbook' || item.targetAvatar) {
+    return {
+      diffId: item.id,
+      summary: item.summary,
+      reason: '该提案属于角色卡作用域，不能直接写入独立世界书',
+      nonOverridable: true,
+      conflictKind: 'identity',
+    };
+  }
+
+  if (!freshWorldbook || !freshWorldbookName) {
+    return {
+      diffId: item.id,
+      summary: item.summary,
+      reason: '当前会话尚未加载目标独立世界书',
+      nonOverridable: true,
+      conflictKind: 'missing',
+    };
+  }
+
+  if (!op.worldbookName) {
+    return {
+      diffId: item.id,
+      summary: item.summary,
+      reason: '该独立世界书提案缺少目标书名，无法确认写入归属',
+      nonOverridable: true,
+      conflictKind: 'identity',
+    };
+  }
+
+  if (op.worldbookName !== freshWorldbookName) {
+    return {
+      diffId: item.id,
+      summary: item.summary,
+      reason: `提案原目标独立世界书为「${op.worldbookName}」，但当前会话绑定的是「${freshWorldbookName}」（跨书写入已严格禁止）`,
+      expectedValue: op.worldbookName,
+      actualValue: freshWorldbookName,
+      nonOverridable: true,
+      conflictKind: 'identity',
+    };
+  }
+
+  switch (op.kind) {
+    case 'worldbook_add': {
+      if (op.pendingBinding) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          pendingBinding: op.pendingBinding,
+          reason: `该新增提案处于待确认绑定态（「${op.pendingBinding.name}」），禁止重复写入`,
+          nonOverridable: true,
+          conflictKind: 'pending_binding',
+        };
+      }
+      return null;
+    }
+
+    case 'worldbook_update': {
+      const key = findWorldbookEntryKey(freshWorldbook, op.uid);
+      if (!key) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `世界书条目 uid=${op.uid} 已在外部被删除`,
+          nonOverridable: true,
+          conflictKind: 'missing',
+        };
+      }
+      const entry = freshWorldbook.entries[key];
+      for (const [field, expectedVal] of Object.entries(op.expectedBefore)) {
+        const actualVal = entry[field];
+        if (stableStringify(actualVal) !== stableStringify(expectedVal)) {
+          return {
+            diffId: item.id,
+            summary: item.summary,
+            reason: `独立世界书「${freshWorldbookName}」条目 uid=${op.uid} 的字段「${field}」已在外部被修改`,
+            expectedValue: previewValue(expectedVal),
+            actualValue: previewValue(actualVal),
+            conflictKind: 'content',
+          };
+        }
+      }
+      if (op.contentEdit && op.contentEdit.mode === 'anchor') {
+        const testApply = applyTextEdit(entry.content ?? '', op.contentEdit);
+        if (!testApply.ok) {
+          return {
+            diffId: item.id,
+            summary: item.summary,
+            reason: `独立世界书「${freshWorldbookName}」条目 uid=${op.uid} 正文锚点匹配失败：${testApply.error}`,
+            conflictKind: 'content',
+          };
+        }
+      }
+      return null;
+    }
+
+    case 'worldbook_delete': {
+      const key = findWorldbookEntryKey(freshWorldbook, op.uid);
+      if (!key) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的世界书条目 uid=${op.uid} 已不存在`,
+          nonOverridable: true,
+          conflictKind: 'missing',
+        };
+      }
+      const entry = freshWorldbook.entries[key];
+      if (op.expectedBefore.comment !== undefined && entry.comment !== op.expectedBefore.comment) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的独立世界书条目 uid=${op.uid} 标题已在外部被修改`,
+          expectedValue: previewValue(op.expectedBefore.comment),
+          actualValue: previewValue(entry.comment),
+          conflictKind: 'content',
+        };
+      }
+      if (op.expectedBefore.content !== undefined && entry.content !== op.expectedBefore.content) {
+        return {
+          diffId: item.id,
+          summary: item.summary,
+          reason: `待删除的独立世界书条目 uid=${op.uid} 正文已在外部被修改`,
+          expectedValue: previewValue(op.expectedBefore.content),
+          actualValue: previewValue(entry.content),
+          conflictKind: 'content',
+        };
+      }
+      if (op.expectedBefore.entryFingerprint) {
+        const actualFp = computeWorldbookDeleteEntryFingerprint(entry);
+        if (actualFp !== op.expectedBefore.entryFingerprint) {
+          return {
+            diffId: item.id,
+            summary: item.summary,
+            reason: `待删除的独立世界书条目 uid=${op.uid} 的配置或触发规则已在外部被修改（如关键词/常驻策略/位置/深度/角色/顺序）`,
+            expectedValue: op.expectedBefore.entryFingerprint.slice(0, 12),
+            actualValue: actualFp.slice(0, 12),
+            conflictKind: 'content',
+          };
+        }
+      }
+      return null;
+    }
+  }
+}
+
+export function evaluateOpsAgainstStandaloneWorldbook(
+  items: readonly StagingDiffItem[],
+  freshWorldbook: RawWorldbookData | null,
+  freshWorldbookName: string,
+): OpConflictItem[] {
+  const conflicts: OpConflictItem[] = [];
+  for (const item of items) {
+    const conflict = evaluateSingleOpAgainstStandaloneWorldbook(
+      item,
+      freshWorldbook,
+      freshWorldbookName,
+    );
+    if (conflict) conflicts.push(conflict);
+  }
+  return conflicts;
+}
+
+export function applyWorldbookOpsToFresh(
+  items: readonly StagingDiffItem[],
+  freshWorldbook: RawWorldbookData,
+):
+  | { ok: true; nextWorldbook: RawWorldbookData; changed: boolean; appliedIds: string[] }
+  | { ok: false; error: string; diffId?: string } {
+  // Deep clone preserves ALL top-level unknown worldbook metadata & untouched entries/fields verbatim
+  const nextWorldbook = deepClone(freshWorldbook);
+  if (!nextWorldbook.entries || typeof nextWorldbook.entries !== 'object') {
+    nextWorldbook.entries = {};
+  }
+
+  let changed = false;
+  const appliedIds: string[] = [];
+
+  for (const item of items) {
+    const { op } = item;
+    switch (op.kind) {
+      case 'worldbook_add': {
+        const newUid = allocateNextWorldbookUid(nextWorldbook);
+        const created = createDefaultWorldbookEntry(newUid, op.fields);
+        nextWorldbook.entries[String(newUid)] = created;
+        changed = true;
+        appliedIds.push(item.id);
+        break;
+      }
+
+      case 'worldbook_update': {
+        const key = findWorldbookEntryKey(nextWorldbook, op.uid);
+        if (!key) {
+          return { ok: false, error: `目标世界书条目 uid=${op.uid} 不存在`, diffId: item.id };
+        }
+        const entry = nextWorldbook.entries[key];
+        for (const [k, v] of Object.entries(op.fields)) {
+          if (k === 'uid') continue;
+          entry[k] = deepClone(v);
+        }
+        if (op.contentEdit) {
+          const edited = applyTextEdit(entry.content ?? '', op.contentEdit);
+          if (!edited.ok) {
+            return {
+              ok: false,
+              error: `世界书条目 uid=${op.uid} 正文应用失败：${edited.error}`,
+              diffId: item.id,
+            };
+          }
+          entry.content = edited.value;
+        }
+        changed = true;
+        appliedIds.push(item.id);
+        break;
+      }
+
+      case 'worldbook_delete': {
+        const key = findWorldbookEntryKey(nextWorldbook, op.uid);
+        if (!key) {
+          return { ok: false, error: `待删除的世界书条目 uid=${op.uid} 不存在`, diffId: item.id };
+        }
+        delete nextWorldbook.entries[key];
+        changed = true;
+        appliedIds.push(item.id);
+        break;
+      }
+
+      default:
+        return {
+          ok: false,
+          error: `独立世界书事务拒绝非世界书操作：${op.kind}`,
+          diffId: item.id,
+        };
+    }
+  }
+
+  return { ok: true, nextWorldbook, changed, appliedIds };
 }
 
 // --- Lossless Application on Fresh Data ---
@@ -1973,6 +2411,9 @@ export interface WorldbookEntryFormState {
   excludeRecursion: boolean;
   preventRecursion: boolean;
   delayUntilRecursionText: string;
+  stickyText: string;
+  cooldownText: string;
+  delayText: string;
 }
 
 export interface RegexScriptFormState {
@@ -1990,28 +2431,50 @@ export interface RegexScriptFormState {
   maxDepthText: string;
 }
 
+function formatOptionalNonNegInt(value: number | null | undefined): string {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? String(value) : '';
+}
+
+function parseOptionalNonNegIntText(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
 export function createWorldbookEntryFormState(
   entry?: RawWorldbookEntry | null,
-  overrides: { comment?: string; content?: string } = {},
+  overrides: Partial<RawWorldbookEntry> = {},
 ): WorldbookEntryFormState {
   if (!entry) {
     return {
       comment: overrides.comment ?? '',
       content: overrides.content ?? '',
-      constant: false,
-      disable: false,
-      keyText: '',
-      keysecondaryText: '',
-      selective: true,
-      selectiveLogic: 0,
-      position: 0,
-      depth: 4,
-      role: 0,
-      order: 100,
-      scanDepthText: '',
-      excludeRecursion: false,
-      preventRecursion: false,
-      delayUntilRecursionText: '0',
+      constant: Boolean(overrides.constant),
+      disable: Boolean(overrides.disable),
+      keyText: Array.isArray(overrides.key) ? overrides.key.join(', ') : '',
+      keysecondaryText: Array.isArray(overrides.keysecondary)
+        ? overrides.keysecondary.join(', ')
+        : '',
+      selective: overrides.selective !== false,
+      selectiveLogic:
+        typeof overrides.selectiveLogic === 'number' ? overrides.selectiveLogic : 0,
+      position: typeof overrides.position === 'number' ? overrides.position : 0,
+      depth: typeof overrides.depth === 'number' ? overrides.depth : 4,
+      role: typeof overrides.role === 'number' ? overrides.role : 0,
+      order: typeof overrides.order === 'number' ? overrides.order : 100,
+      scanDepthText: formatOptionalNonNegInt(overrides.scanDepth),
+      excludeRecursion: Boolean(overrides.excludeRecursion),
+      preventRecursion: Boolean(overrides.preventRecursion),
+      delayUntilRecursionText:
+        typeof overrides.delayUntilRecursion === 'boolean'
+          ? overrides.delayUntilRecursion
+            ? 'true'
+            : 'false'
+          : String(overrides.delayUntilRecursion ?? 0),
+      stickyText: formatOptionalNonNegInt(overrides.sticky),
+      cooldownText: formatOptionalNonNegInt(overrides.cooldown),
+      delayText: formatOptionalNonNegInt(overrides.delay),
     };
   }
   return {
@@ -2037,6 +2500,42 @@ export function createWorldbookEntryFormState(
           ? 'true'
           : 'false'
         : String(entry.delayUntilRecursion ?? 0),
+    stickyText: formatOptionalNonNegInt(entry.sticky),
+    cooldownText: formatOptionalNonNegInt(entry.cooldown),
+    delayText: formatOptionalNonNegInt(entry.delay),
+  };
+}
+
+/**
+ * Shared converter from `WorldbookEntryFormState` to `worldbook_add.fields` so manual editor creation
+ * and local structured-output quick-fill carry the exact same normalized fields (including sticky/cooldown/delay).
+ */
+export function buildWorldbookAddFieldsFromForm(
+  form: WorldbookEntryFormState,
+): Partial<RawWorldbookEntry> & { content: string } {
+  const sticky = parseOptionalNonNegIntText(form.stickyText);
+  const cooldown = parseOptionalNonNegIntText(form.cooldownText);
+  const delay = parseOptionalNonNegIntText(form.delayText);
+  return {
+    comment: form.comment.trim() || '新条目',
+    content: form.content,
+    constant: form.constant,
+    disable: form.disable,
+    key: splitWorldbookKeywords(form.keyText),
+    keysecondary: splitWorldbookKeywords(form.keysecondaryText),
+    selective: form.selective,
+    selectiveLogic: form.selectiveLogic,
+    position: form.position,
+    depth: form.depth,
+    role: form.role,
+    order: form.order,
+    scanDepth: parseOptionalNonNegIntText(form.scanDepthText),
+    excludeRecursion: form.excludeRecursion,
+    preventRecursion: form.preventRecursion,
+    delayUntilRecursion: parseWorldbookDelayValue(form.delayUntilRecursionText),
+    sticky,
+    cooldown,
+    delay,
   };
 }
 
@@ -2119,6 +2618,15 @@ export function buildIncrementalWorldbookUpdateOp(
   }
   if (currentForm.delayUntilRecursionText !== initialForm.delayUntilRecursionText) {
     recordChange('delayUntilRecursion', parseWorldbookDelayValue(currentForm.delayUntilRecursionText));
+  }
+  if (currentForm.stickyText !== initialForm.stickyText) {
+    recordChange('sticky', parseOptionalNonNegIntText(currentForm.stickyText));
+  }
+  if (currentForm.cooldownText !== initialForm.cooldownText) {
+    recordChange('cooldown', parseOptionalNonNegIntText(currentForm.cooldownText));
+  }
+  if (currentForm.delayText !== initialForm.delayText) {
+    recordChange('delay', parseOptionalNonNegIntText(currentForm.delayText));
   }
 
   if (Object.keys(fields).length === 0) {

@@ -13,6 +13,7 @@ import type {
 } from '@/types';
 import type { HostMacroBridgeAdapter } from '@/services/hostMacroBridge';
 import type { HostRegexBridgeAdapter } from '@/services/hostRegexBridge';
+import { generateSafeId } from './fingerprint';
 import {
   createEphemeralVarTable,
   detectEjsSyntax,
@@ -29,11 +30,29 @@ import {
 
 export const DEFAULT_COMPAT_LEVEL: CompatLevel = 'standard';
 
+export function createImageAnchorToken(): string {
+  return `__ST_CW_IMG_ANCHOR_${generateSafeId('img').replace(/[^a-zA-Z0-9_]/g, '')}__`;
+}
+
+export function stripImageAnchorToken(text: string, anchorToken?: string | null): string {
+  if (!anchorToken || !text) return text;
+  if (!text.includes(anchorToken)) return text;
+  return text
+    .split(`\n${anchorToken}`)
+    .join('')
+    .split(`${anchorToken}\n`)
+    .join('')
+    .split(anchorToken)
+    .join('');
+}
+
 export interface PromptPipelineInput extends AssemblePromptInput {
   scenario: PromptPipelineScenario;
   compatLevel?: CompatLevel;
   /** Bound card display name used to override `{{char}}` in host macro substitution */
   boundCardName?: string;
+  /** Phase 7A: When true (`standalone_worldbook` / `unbound`), forces empty neutral char scope so main-chat RP character never leaks */
+  neutralCharScope?: boolean;
   /** Host active context window limit (tokens) */
   hostMaxContext?: number | null;
   /** Effective max output tokens for this request (workbench override or host setting) */
@@ -45,6 +64,8 @@ export interface PromptPipelineAdapters {
   regexBridge?: HostRegexBridgeAdapter | null;
   /** Optional host async tokenizer (`context.getTokenCountAsync`) used on send/hop/regen/continue */
   countTokensAsync?: (text: string) => Promise<number | null>;
+  /** Optional cancellation check to short-circuit abandoned pre-flight tokenization */
+  isCancelled?: () => boolean;
 }
 
 export function resolveSegmentOrigin(item: AssembledPromptItem): PromptSegmentOrigin {
@@ -57,6 +78,7 @@ export function resolveSegmentOrigin(item: AssembledPromptItem): PromptSegmentOr
     case 'pack_after_history':
     case 'pack_post_user':
       return 'pack';
+    case 'profile_system':
     case 'protocol_guide':
     case 'confirmed_scratchpad':
     case 'blueprint':
@@ -79,6 +101,7 @@ export function computeContextBudgetMetrics(params: {
   tokenCountSource: 'estimated' | 'host_exact';
   hostMaxContext?: number | null;
   effectiveMaxOutputTokens?: number | null;
+  imageEstimatedTokens?: number;
 }): ContextBudgetMetrics {
   const maxCtx =
     typeof params.hostMaxContext === 'number' && Number.isFinite(params.hostMaxContext) && params.hostMaxContext > 0
@@ -109,6 +132,13 @@ export function computeContextBudgetMetrics(params: {
   const isNearLimit =
     inputBudget !== null && !isOverLimit && usageRatio !== null && usageRatio >= 0.9;
 
+  const imgTokens =
+    typeof params.imageEstimatedTokens === 'number' &&
+    Number.isFinite(params.imageEstimatedTokens) &&
+    params.imageEstimatedTokens > 0
+      ? Math.round(params.imageEstimatedTokens)
+      : 0;
+
   return {
     totalChars: params.totalChars,
     estimatedTokens: params.estimatedTokens,
@@ -120,6 +150,7 @@ export function computeContextBudgetMetrics(params: {
     usageRatio,
     isNearLimit,
     isOverLimit,
+    ...(imgTokens > 0 ? { imageEstimatedTokens: imgTokens } : {}),
   };
 }
 
@@ -198,7 +229,8 @@ export function runPromptPipelineSync(
         if (adapters.macroBridge) {
           const hostOutcome = adapters.macroBridge.substitute({
             content: afterLocalText,
-            boundCardName: input.boundCardName,
+            boundCardName: input.neutralCharScope ? '' : input.boundCardName,
+            neutralCharScope: input.neutralCharScope,
           });
           if (hostOutcome.degraded) {
             macroDegraded = true;
@@ -249,7 +281,8 @@ export function runPromptPipelineSync(
           content: textToFormat,
           source: regexSource,
           depth,
-          boundCardName: input.boundCardName,
+          boundCardName: input.neutralCharScope ? '' : input.boundCardName,
+          neutralCharScope: input.neutralCharScope,
         });
 
         if (outcome.degraded) {
@@ -283,6 +316,7 @@ export function runPromptPipelineSync(
                     rawItem.historyAttachments,
                     rawItem.historyTurnNumber,
                     input.forceFoldAttachments,
+                    input.protocolEnabled ?? true,
                   )
                 : outcome.text;
           }
@@ -317,14 +351,38 @@ export function runPromptPipelineSync(
 
   // Omit segments that became whitespace-only after macro evaluation (e.g. pure `{{setvar::...}}` preset toggles)
   // from outgoing `orderedPrompts`, while keeping them in `items` for transparent preview inspection.
+  // Phase 7C (§5.2): Embed one-time `imageAnchorToken` strictly onto the single target user message AFTER S2/S3
+  // so regex never touches the anchor and preview `items` stay 100% anchor-free!
   const orderedPrompts: RolePrompt[] = [];
+  let textTotalChars = 0;
+  let textEstimatedTokens = 0;
+  let hasAnchoredOutputSegment = false;
+
   for (const seg of processedItems) {
-    if (seg.content.trim().length === 0) continue;
-    orderedPrompts.push({ role: seg.role, content: seg.content });
+    if (seg.content.trim().length === 0 && !seg.imageAnchorToken) continue;
+    textTotalChars += seg.content.length;
+    textEstimatedTokens += estimateTokens(seg.content);
+    if ((seg.attachedImagesMeta?.length ?? 0) > 0) {
+      hasAnchoredOutputSegment = true;
+    }
+    const outgoingContent = seg.imageAnchorToken
+      ? seg.content.trim().length > 0
+        ? `${seg.content}\n${seg.imageAnchorToken}`
+        : seg.imageAnchorToken
+      : seg.content;
+    orderedPrompts.push({ role: seg.role, content: outgoingContent });
   }
 
-  const totalChars = orderedPrompts.reduce((sum, msg) => sum + msg.content.length, 0);
-  const estimatedTokens = orderedPrompts.reduce((sum, msg) => sum + estimateTokens(msg.content), 0);
+  const imageEstimatedTokens =
+    hasAnchoredOutputSegment &&
+    input.activeTurnImageAnchor &&
+    Number.isFinite(input.activeTurnImageAnchor.estimatedImageTokens) &&
+    input.activeTurnImageAnchor.estimatedImageTokens > 0
+      ? Math.round(input.activeTurnImageAnchor.estimatedImageTokens)
+      : 0;
+
+  const totalChars = textTotalChars;
+  const estimatedTokens = textEstimatedTokens + imageEstimatedTokens;
 
   const metrics = computeContextBudgetMetrics({
     totalChars,
@@ -333,6 +391,7 @@ export function runPromptPipelineSync(
     tokenCountSource: 'estimated',
     hostMaxContext: input.hostMaxContext,
     effectiveMaxOutputTokens: input.effectiveMaxOutputTokens,
+    imageEstimatedTokens,
   });
 
   return {
@@ -367,10 +426,19 @@ export async function runPromptPipelineAsync(
   }
 
   try {
+    const anchorToken = input.activeTurnImageAnchor?.anchorToken;
+    const imageTokens = base.metrics.imageEstimatedTokens ?? 0;
     let exactSum = 0;
     let valid = true;
     for (const msg of base.orderedPrompts) {
-      const count = await adapters.countTokensAsync(msg.content);
+      if (adapters.isCancelled?.()) {
+        return base;
+      }
+      const cleanForTokenizer = stripImageAnchorToken(msg.content, anchorToken);
+      const count = await adapters.countTokensAsync(cleanForTokenizer);
+      if (adapters.isCancelled?.()) {
+        return base;
+      }
       if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) {
         valid = false;
         break;
@@ -383,10 +451,11 @@ export async function runPromptPipelineAsync(
       const metrics = computeContextBudgetMetrics({
         totalChars: base.totalChars,
         estimatedTokens: base.estimatedTokens,
-        measuredTokens: exactSum,
+        measuredTokens: exactSum + imageTokens,
         tokenCountSource: 'host_exact',
         hostMaxContext: input.hostMaxContext,
         effectiveMaxOutputTokens: input.effectiveMaxOutputTokens,
+        imageEstimatedTokens: imageTokens,
       });
       return {
         ...base,

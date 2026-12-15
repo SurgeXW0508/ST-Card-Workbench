@@ -1,7 +1,20 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue';
-import type { WorkbenchMessage } from '@/types';
+import type {
+  TaskProfileBindingKind,
+  TaskProfileOutputParserId,
+  WorkbenchMessage,
+} from '@/types';
 import { parseMessageSegments } from '@/domain/messageParser';
+import {
+  parseAssistantStructuredOutput,
+  type ParsedAssistantOutput,
+  type ParsedWorldbookEntryBlock,
+} from '@/domain/outputParsers';
+import {
+  normalizeResponseEnvelope,
+  type ResponseEnvelopeOptions,
+} from '@/domain/responseEnvelope';
 import { copyTextToClipboard } from '../utils/browserIo';
 import ActionMenu, { type ActionMenuItem } from './shared/ActionMenu.vue';
 import TwoStepConfirm from './shared/TwoStepConfirm.vue';
@@ -10,7 +23,15 @@ const props = defineProps<{
   message: WorkbenchMessage;
   isBusy: boolean;
   hasBoundCard?: boolean;
+  hasBoundStandaloneWorldbook?: boolean;
   isReadFolded?: boolean;
+  /** Phase 7C: True when this user message's ephemeral images are still alive in TurnImageCache */
+  hasLiveImages?: boolean;
+  bindingKind?: TaskProfileBindingKind | null;
+  canOrganizePatch?: boolean;
+  outputParserId?: TaskProfileOutputParserId;
+  envelopeOptions?: ResponseEnvelopeOptions;
+  assistantLabel?: string;
   linkedDiff?: {
     totalCount: number;
     pendingCount: number;
@@ -29,6 +50,8 @@ const emit = defineEmits<{
   (e: 'pin', message: WorkbenchMessage): void;
   (e: 'organize-patch', content: string): void;
   (e: 'quick-fill', target: 'description' | 'greeting_new' | 'worldbook_new', content: string): void;
+  (e: 'stage-local-wb-proposal', messageId: string, block: ParsedWorldbookEntryBlock): void;
+  (e: 'quick-fill-wb-entry', block: ParsedWorldbookEntryBlock): void;
   (e: 'open-diff-tab'): void;
   (e: 'toggle-read-collapse', messageId: string): void;
   (e: 'toggle-attachment-collapse', messageId: string, attachmentId: string): void;
@@ -39,6 +62,7 @@ const isEditing = ref(false);
 const editDraft = ref('');
 const copiedMessage = ref(false);
 const copiedCodeIndex = ref<number | null>(null);
+const copiedBlockKey = ref<string | null>(null);
 const pinnedFeedback = ref(false);
 const confirmingDelete = ref(false);
 
@@ -59,23 +83,66 @@ onBeforeUnmount(() => {
   activeTimers.clear();
 });
 
-const segments = computed(() => parseMessageSegments(props.message.content));
+const normalizedEnvelope = computed(() => {
+  if (props.message.role !== 'assistant') return null;
+  return normalizeResponseEnvelope(props.message.content, props.envelopeOptions);
+});
+
+const displayReasoning = computed(() => {
+  if (props.message.reasoning) return props.message.reasoning;
+  if (props.message.role === 'assistant' && normalizedEnvelope.value?.inlineReasoning) {
+    return normalizedEnvelope.value.inlineReasoning;
+  }
+  return '';
+});
+
+const displayContentForSegments = computed(() => {
+  if (props.message.role !== 'assistant' || !normalizedEnvelope.value) {
+    return props.message.content;
+  }
+  const env = normalizedEnvelope.value;
+  if (env.cleanBody.trim().length > 0) {
+    return env.cleanBody;
+  }
+  if (env.inUnclosedLeadingReasoning && props.message.status === 'streaming') {
+    return '';
+  }
+  if (env.inlineReasoning && props.message.content.trim().length > 0) {
+    return '';
+  }
+  return props.message.content;
+});
+
+const segments = computed(() => parseMessageSegments(displayContentForSegments.value));
+
+const structuredOutput = computed<ParsedAssistantOutput | null>(() => {
+  if (props.message.role !== 'assistant') return null;
+  if (props.message.status === 'streaming') return null;
+  const parserId = props.outputParserId ?? 'none';
+  if (parserId === 'none') return null;
+  return parseAssistantStructuredOutput(
+    props.message.content,
+    parserId,
+    props.envelopeOptions,
+  );
+});
 
 const isReadResult = computed(() => props.message.kind === 'read_result');
 
 const roleLabel = computed(() => {
   if (isReadResult.value) return '按需查阅回填';
   if (props.message.role === 'user') return '你';
-  if (props.message.role === 'assistant') return '写卡助手';
+  if (props.message.role === 'assistant') return props.assistantLabel || '写卡助手';
   return '系统';
 });
 
 const isQuickApplyBlocked = computed(() => {
   const diff = props.linkedDiff;
   if (!diff) return true;
+  const hasWritableTarget = Boolean(props.hasBoundCard || props.hasBoundStandaloneWorldbook);
   return (
     props.isBusy ||
-    !props.hasBoundCard ||
+    !hasWritableTarget ||
     diff.hasShrinkWarning ||
     diff.conflictCount > 0
   );
@@ -107,8 +174,12 @@ const overflowMenuItems = computed<ActionMenuItem[]>(() => {
     },
   ];
 
-  if (props.hasBoundCard && props.message.content) {
-    if (props.message.role === 'assistant') {
+  const allowCardActions =
+    Boolean(props.hasBoundCard) &&
+    (props.bindingKind === undefined || props.bindingKind === null || props.bindingKind === 'character_card');
+
+  if (allowCardActions && props.message.content) {
+    if (props.message.role === 'assistant' && props.canOrganizePatch !== false) {
       items.push({
         id: 'organize',
         label: '🛠️ 整理为提案',
@@ -121,7 +192,7 @@ const overflowMenuItems = computed<ActionMenuItem[]>(() => {
       {
         id: 'fill_description',
         label: '📥 填入角色描述',
-        separatorBefore: props.message.role !== 'assistant',
+        separatorBefore: props.message.role !== 'assistant' || props.canOrganizePatch === false,
       },
       {
         id: 'fill_greeting',
@@ -202,6 +273,19 @@ async function copyCodeBlock(code: string, idx: number): Promise<void> {
     scheduleFeedbackReset(() => {
       if (copiedCodeIndex.value === idx) {
         copiedCodeIndex.value = null;
+      }
+    });
+  }
+}
+
+async function copyStructuredBlock(key: string, text: string): Promise<void> {
+  if (!text) return;
+  const ok = await copyTextToClipboard(text);
+  if (ok) {
+    copiedBlockKey.value = key;
+    scheduleFeedbackReset(() => {
+      if (copiedBlockKey.value === key) {
+        copiedBlockKey.value = null;
       }
     });
   }
@@ -340,9 +424,9 @@ function confirmDeleteMessage(): void {
       </div>
     </div>
 
-    <details v-if="message.reasoning" class="st-cw-reasoning">
-      <summary>思考过程 ({{ message.reasoning.length }} 字)</summary>
-      <pre class="st-cw-reasoning-body">{{ message.reasoning }}</pre>
+    <details v-if="displayReasoning" class="st-cw-reasoning">
+      <summary>思考过程 ({{ displayReasoning.length }} 字)</summary>
+      <pre class="st-cw-reasoning-body">{{ displayReasoning }}</pre>
     </details>
 
     <div v-if="isEditing" class="st-cw-field">
@@ -389,6 +473,32 @@ function confirmDeleteMessage(): void {
             重新生成
           </button>
         </div>
+      </div>
+
+      <!-- Phase 7C (§5.1): Lightweight persisted multimodal image metadata pills (ZERO Base64) -->
+      <div
+        v-if="message.imageAttachmentsMeta && message.imageAttachmentsMeta.length > 0"
+        class="st-cw-image-meta-pills"
+      >
+        <span
+          v-for="img in message.imageAttachmentsMeta"
+          :key="img.id"
+          class="st-cw-badge st-cw-badge--accent"
+          :title="`${img.fileName} (${img.mimeType}, ${img.width}×${img.height}, ${(img.bytes / 1024).toFixed(1)} KB, ~${img.estimatedTokens} tok)`"
+        >
+          🖼️ {{ img.fileName }} · {{ img.width }}×{{ img.height }} · {{ (img.bytes / 1024).toFixed(0) }} KB
+        </span>
+        <span
+          class="st-cw-badge"
+          :class="hasLiveImages ? 'st-cw-badge--success' : ''"
+          :title="
+            hasLiveImages
+              ? '原图仍在当前内存热缓存中，本轮重生成/续写会自动携带'
+              : '原轮次内存图片已释放，不会写入历史文件或备份'
+          "
+        >
+          {{ hasLiveImages ? '单轮原图在内存中' : '内存图片已释放' }}
+        </span>
       </div>
 
       <!-- Reference Document Attachments -->
@@ -445,8 +555,279 @@ function confirmDeleteMessage(): void {
         v-else-if="message.status === 'streaming'"
         class="st-cw-text-block st-cw-text-muted"
       >
-        正在等待模型响应…
+        {{ normalizedEnvelope?.inUnclosedLeadingReasoning ? '正在思考中…' : '正在等待模型响应…' }}
       </p>
+
+      <!-- Phase 7A: Pure Read-Only Structured Output Parser Cards -->
+      <div
+        v-if="structuredOutput && structuredOutput.parserId === 'image_prompt'"
+        class="st-cw-parsed-card"
+      >
+        <div class="st-cw-parsed-card-head">
+          <strong>🎨 生图提示词分块</strong>
+          <span v-if="structuredOutput.modeBadge" class="st-cw-badge st-cw-badge--accent">
+            {{ structuredOutput.modeBadge }}
+          </span>
+        </div>
+
+        <div v-if="structuredOutput.basePrompt" class="st-cw-parsed-block">
+          <div class="st-cw-parsed-block-head">
+            <span class="st-cw-text-xs st-cw-text-secondary">正面提示词 (Base Prompt)</span>
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+              @click="copyStructuredBlock('img-base', structuredOutput.basePrompt)"
+            >
+              {{ copiedBlockKey === 'img-base' ? '已复制 ✓' : '复制正面' }}
+            </button>
+          </div>
+          <pre class="st-cw-code-pre st-cw-parsed-pre"><code>{{ structuredOutput.basePrompt }}</code></pre>
+        </div>
+
+        <div
+          v-if="structuredOutput.negativePrompt"
+          class="st-cw-parsed-block"
+          :class="{ 'st-cw-parsed-block--muted': structuredOutput.negativeIsEmpty }"
+        >
+          <div class="st-cw-parsed-block-head">
+            <span class="st-cw-text-xs st-cw-text-secondary">负面提示词 (Negative)</span>
+            <button
+              v-if="!structuredOutput.negativeIsEmpty"
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              @click="copyStructuredBlock('img-neg', structuredOutput.negativePrompt)"
+            >
+              {{ copiedBlockKey === 'img-neg' ? '已复制 ✓' : '复制负面' }}
+            </button>
+            <span v-else class="st-cw-badge">无负面提示词</span>
+          </div>
+          <pre class="st-cw-code-pre st-cw-parsed-pre"><code>{{ structuredOutput.negativePrompt }}</code></pre>
+        </div>
+
+        <div
+          v-for="(ch, chIdx) in structuredOutput.characters"
+          :key="`char-${chIdx}`"
+          class="st-cw-parsed-block"
+        >
+          <div class="st-cw-parsed-block-head">
+            <div class="st-cw-toolbar-row">
+              <span class="st-cw-text-xs"><strong>{{ ch.label }}</strong></span>
+              <span v-if="ch.position" class="st-cw-badge">{{ ch.position }}</span>
+            </div>
+            <div class="st-cw-toolbar-row">
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                @click="copyStructuredBlock(`img-ch-${chIdx}`, ch.prompt)"
+              >
+                {{ copiedBlockKey === `img-ch-${chIdx}` ? '已复制 ✓' : '复制角色词' }}
+              </button>
+              <button
+                v-if="ch.negative"
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+                @click="copyStructuredBlock(`img-ch-neg-${chIdx}`, ch.negative)"
+              >
+                {{ copiedBlockKey === `img-ch-neg-${chIdx}` ? '已复制 ✓' : '复制负向' }}
+              </button>
+            </div>
+          </div>
+          <pre class="st-cw-code-pre st-cw-parsed-pre"><code>{{ ch.prompt }}</code></pre>
+        </div>
+
+        <div v-if="structuredOutput.settingsPills.length > 0" class="st-cw-parsed-pills">
+          <span
+            v-for="(pill, pIdx) in structuredOutput.settingsPills"
+            :key="`pill-${pIdx}`"
+            class="st-cw-badge"
+          >
+            {{ pill }}
+          </span>
+        </div>
+      </div>
+
+      <div
+        v-else-if="structuredOutput && structuredOutput.parserId === 'labeled_sections'"
+        class="st-cw-parsed-card"
+      >
+        <div class="st-cw-parsed-card-head">
+          <strong>📑 分段快捷复制</strong>
+        </div>
+        <div
+          v-for="(sec, sIdx) in structuredOutput.sections"
+          :key="`sec-${sIdx}`"
+          class="st-cw-parsed-block"
+        >
+          <div class="st-cw-parsed-block-head">
+            <span class="st-cw-text-xs"><strong>{{ sec.title }}</strong></span>
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              @click="copyStructuredBlock(`sec-${sIdx}`, sec.body)"
+            >
+              {{ copiedBlockKey === `sec-${sIdx}` ? '已复制 ✓' : '复制本段' }}
+            </button>
+          </div>
+          <pre class="st-cw-code-pre st-cw-parsed-pre"><code>{{ sec.body }}</code></pre>
+        </div>
+      </div>
+
+      <div
+        v-else-if="structuredOutput && structuredOutput.parserId === 'worldbook_toolbox'"
+        class="st-cw-parsed-card"
+      >
+        <div class="st-cw-parsed-card-head">
+          <strong>📚 结构化世界书与资料卡</strong>
+        </div>
+
+        <div v-if="structuredOutput.ambiguousBoundaries" class="st-cw-banner st-cw-banner--warn">
+          <span>{{ structuredOutput.ambiguousReason }}</span>
+        </div>
+
+        <div
+          v-for="entry in structuredOutput.entries"
+          :key="entry.blockKey"
+          class="st-cw-parsed-block"
+        >
+          <div class="st-cw-parsed-block-head">
+            <div class="st-cw-toolbar-row">
+              <span class="st-cw-badge st-cw-badge--accent">&lt;{{ entry.tagName }}&gt;</span>
+              <strong class="st-cw-text-xs">{{ entry.title }}</strong>
+              <span class="st-cw-badge">
+                {{ entry.fields.constant ? '蓝灯常驻' : '绿灯关键词' }}
+              </span>
+              <span v-if="entry.fields.key && entry.fields.key.length > 0" class="st-cw-badge">
+                关键词：{{ entry.fields.key.join(', ') }}
+              </span>
+              <span v-if="entry.fields.order !== undefined" class="st-cw-badge">
+                order: {{ entry.fields.order }}
+              </span>
+              <span v-if="entry.fields.sticky" class="st-cw-badge">
+                sticky: {{ entry.fields.sticky }}
+              </span>
+              <span v-if="entry.fields.cooldown" class="st-cw-badge">
+                cooldown: {{ entry.fields.cooldown }}
+              </span>
+              <span v-if="entry.fields.delay" class="st-cw-badge">
+                delay: {{ entry.fields.delay }}
+              </span>
+            </div>
+            <div class="st-cw-toolbar-row">
+              <button
+                v-if="!structuredOutput.ambiguousBoundaries && bindingKind !== 'unbound'"
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+                :disabled="isBusy"
+                title="纯本地零模型请求：直接转为世界书新增提案（幂等不重复）"
+                @click="emit('stage-local-wb-proposal', message.id, entry)"
+              >
+                ➕ 转为世界书写入提案
+              </button>
+              <button
+                v-if="!structuredOutput.ambiguousBoundaries && bindingKind !== 'unbound'"
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                :disabled="isBusy"
+                title="将完整正文与标准化配置（含关键词、位置、排序与时序字段）填入世界书条目编辑器"
+                @click="emit('quick-fill-wb-entry', entry)"
+              >
+                ✏️ 填入世界书编辑器
+              </button>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                @click="copyStructuredBlock(`wb-${entry.blockKey}`, entry.content)"
+              >
+                {{ copiedBlockKey === `wb-${entry.blockKey}` ? '已复制 ✓' : '复制正文' }}
+              </button>
+            </div>
+          </div>
+          <div
+            v-for="(w, wIdx) in entry.warnings"
+            :key="`w-${wIdx}`"
+            class="st-cw-text-xs st-cw-text-warn"
+          >
+            ⚠️ {{ w }}
+          </div>
+        </div>
+
+        <div v-if="structuredOutput.toolboxCard" class="st-cw-parsed-block">
+          <div class="st-cw-parsed-block-head">
+            <span class="st-cw-text-xs"><strong>🧰 酒馆工具箱资料信息</strong></span>
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              @click="copyStructuredBlock('tb-all', structuredOutput.toolboxCard.rawBlock)"
+            >
+              {{ copiedBlockKey === 'tb-all' ? '已复制 ✓' : '复制整卡' }}
+            </button>
+          </div>
+          <div class="st-cw-toolbox-grid">
+            <div v-if="structuredOutput.toolboxCard.name" class="st-cw-toolbox-row">
+              <span class="st-cw-text-xs st-cw-text-muted">名称</span>
+              <span class="st-cw-flex-1 st-cw-text-xs">{{ structuredOutput.toolboxCard.name }}</span>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+                @click="copyStructuredBlock('tb-name', structuredOutput.toolboxCard.name)"
+              >
+                {{ copiedBlockKey === 'tb-name' ? '✓' : '复制' }}
+              </button>
+            </div>
+            <div v-if="structuredOutput.toolboxCard.type" class="st-cw-toolbox-row">
+              <span class="st-cw-text-xs st-cw-text-muted">类型</span>
+              <span class="st-cw-flex-1 st-cw-text-xs">{{ structuredOutput.toolboxCard.type }}</span>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+                @click="copyStructuredBlock('tb-type', structuredOutput.toolboxCard.type)"
+              >
+                {{ copiedBlockKey === 'tb-type' ? '✓' : '复制' }}
+              </button>
+            </div>
+            <div v-if="structuredOutput.toolboxCard.summary" class="st-cw-toolbox-row">
+              <span class="st-cw-text-xs st-cw-text-muted">简介</span>
+              <span class="st-cw-flex-1 st-cw-text-xs">{{ structuredOutput.toolboxCard.summary }}</span>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+                @click="copyStructuredBlock('tb-sum', structuredOutput.toolboxCard.summary)"
+              >
+                {{ copiedBlockKey === 'tb-sum' ? '✓' : '复制' }}
+              </button>
+            </div>
+            <div v-if="structuredOutput.toolboxCard.tagsLine" class="st-cw-toolbox-row">
+              <span class="st-cw-text-xs st-cw-text-muted">标签</span>
+              <span class="st-cw-flex-1 st-cw-text-xs">{{ structuredOutput.toolboxCard.tagsLine }}</span>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+                @click="copyStructuredBlock('tb-tags', structuredOutput.toolboxCard.tagsLine)"
+              >
+                {{ copiedBlockKey === 'tb-tags' ? '✓' : '复制' }}
+              </button>
+            </div>
+            <div v-if="structuredOutput.toolboxCard.description" class="st-cw-toolbox-row">
+              <span class="st-cw-text-xs st-cw-text-muted">描述</span>
+              <span class="st-cw-flex-1 st-cw-text-xs st-cw-pre-wrap">{{ structuredOutput.toolboxCard.description }}</span>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+                @click="copyStructuredBlock('tb-desc', structuredOutput.toolboxCard.description)"
+              >
+                {{ copiedBlockKey === 'tb-desc' ? '✓' : '复制' }}
+              </button>
+            </div>
+          </div>
+          <div
+            v-for="(tw, twIdx) in structuredOutput.toolboxCard.warnings"
+            :key="`tw-${twIdx}`"
+            class="st-cw-text-xs st-cw-text-warn"
+          >
+            ⚠️ {{ tw.message }}
+          </div>
+        </div>
+      </div>
 
       <!-- Always-visible Length Truncation Guard & One-Click Continue -->
       <div

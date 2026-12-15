@@ -151,8 +151,9 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
 
     const baseDoc = await repo.loadSnapshotDocument(avatar, baselineId);
     expect(baseDoc).not.toBeNull();
-    expect('json_data' in baseDoc!.card).toBe(false);
-    expect(baseDoc!.card.data?.character_book).toEqual(initialAsset.card.data?.character_book);
+    expect(baseDoc!.card).not.toBeNull();
+    expect('json_data' in baseDoc!.card!).toBe(false);
+    expect(baseDoc!.card!.data?.character_book).toEqual(initialAsset.card.data?.character_book);
 
     // Unbound card snapshot ALSO retains data.character_book verbatim
     const unboundAsset = makeAsset('Unbound.png', 'Unbound V0', { withWb: false, withCharacterBook: true });
@@ -160,7 +161,7 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
     expect(unboundRes?.status).toBe('created');
     if (unboundRes?.status === 'created') {
       const unboundDoc = await repo.loadSnapshotDocument('Unbound.png', unboundRes.snapshot.id);
-      expect(unboundDoc?.card.data?.character_book).toEqual(unboundAsset.card.data?.character_book);
+      expect(unboundDoc?.card?.data?.character_book).toEqual(unboundAsset.card.data?.character_book);
     }
 
     // 2. Identical content hash deduplicates without writing a second rolling file
@@ -364,7 +365,7 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
     const fallbackCopy = await tx.saveAsNewCardCopy({
       sourceAvatar: 'Alice.png',
       newName: 'AliceRecovered',
-      sourceCard: baseDoc!.card,
+      sourceCard: baseDoc!.card!,
       sourceWorldbook: baseDoc!.worldbook,
     });
     expect(fallbackCopy.ok).toBe(true);
@@ -824,13 +825,13 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
       'EmbeddedOnly.png',
       embSnapRes?.status === 'created' ? embSnapRes.snapshot.id : '',
     ))!;
-    expect(embDoc.card.data?.character_book).toBeDefined();
+    expect(embDoc.card?.data?.character_book).toBeDefined();
 
     // Original PNG does NOT exist in diskCards -> forces `/api/characters/create` fallback
     const copyEmb = await tx.saveAsNewCardCopy({
       sourceAvatar: 'EmbeddedOnly.png',
       newName: 'EmbeddedRecovered',
-      sourceCard: embDoc.card,
+      sourceCard: embDoc.card!,
       sourceWorldbook: embDoc.worldbook,
     });
     expect(copyEmb.ok).toBe(true);
@@ -838,7 +839,7 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
       expect(copyEmb.usedFallbackCreate).toBe(true);
       expect(copyEmb.newWorldbookName).toBe('');
       const recovered = diskCards.get('EmbeddedRecovered.png')!;
-      expect(recovered.data?.character_book).toEqual(embDoc.card.data?.character_book);
+      expect(recovered.data?.character_book).toEqual(embDoc.card!.data?.character_book);
     }
 
     // --- Part 3: Concurrent createSnapshot calls on same card serialize with ZERO orphan deletion ---
@@ -1536,7 +1537,7 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
     ))!;
     expect(missingWbSnapDoc.primaryWorldbookName).toBe('Missing_WB');
     expect(missingWbSnapDoc.worldbook).toBeNull();
-    expect(missingWbSnapDoc.card.data?.character_book).toEqual(embeddedBook);
+    expect(missingWbSnapDoc.card?.data?.character_book).toEqual(embeddedBook);
 
     // Mutate card on disk and then rollback to snapshot
     diskCards.get('MissingWbCard.png')!.description = 'V1 Mutated';
@@ -1557,7 +1558,7 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
     const copyMissing = await tx2.saveAsNewCardCopy({
       sourceAvatar: 'MissingWbCard.png',
       newName: 'MissingWbCopy',
-      sourceCard: missingWbSnapDoc.card,
+      sourceCard: missingWbSnapDoc.card!,
       sourceWorldbook: missingWbSnapDoc.worldbook,
     });
     expect(copyMissing.ok).toBe(true);
@@ -2197,7 +2198,8 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
     expect(diskCards.get('Alice_New.png')!.data?.alternate_greetings).toContain('Alice Exclusive Greeting');
     expect(diskCards.get('Alice_New.png')!.data?.extensions?.regex_scripts?.some((r) => r.scriptName === 'AliceRx')).toBe(true);
 
-    // 5. On Bob.png: explicit rebaselineDiffItem updates targetAvatar & rechecks bounds; force-overwrite explicitly allows apply
+    // 5. Stage 7.0 P1-A: On Bob.png, rebaselineDiffItem and forceOverwriteConflictIds MUST NOT hijack
+    //    Alice_New.png-owned proposals onto Bob.png (identity mismatches are non-overridable).
     await store.selectThread(missingThreadId);
     expect(store.activeThread.value.boundCard?.avatar).toBe('Bob.png');
 
@@ -2235,33 +2237,27 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
       },
     );
 
-    // Rebaseline valid greeting_add to Bob.png -> clears conflict and applies!
+    // Rebaseline cross-card items while viewing Bob.png -> MUST refuse and preserve original targetAvatar
     store.rebaselineDiffItem('missing_legacy_add');
-    const rebaselinedAdd = store.stagingDiffItems.value.find((i) => i.id === 'missing_legacy_add')!;
-    expect(rebaselinedAdd.targetAvatar).toBe('Bob.png');
-    expect(rebaselinedAdd.status).toBe('pending');
+    const keptLegacyAdd = store.stagingDiffItems.value.find((i) => i.id === 'missing_legacy_add')!;
+    expect(keptLegacyAdd.targetAvatar).toBe('Alice_New.png');
+    expect(keptLegacyAdd.status).toBe('conflict');
 
-    // Rebaseline out-of-bounds greeting_update #5 -> targetAvatar becomes Bob.png, but immediate recheck honestly keeps conflict!
     store.rebaselineDiffItem('oob_greet_update');
-    const rebaselinedOob = store.stagingDiffItems.value.find((i) => i.id === 'oob_greet_update')!;
-    expect(rebaselinedOob.targetAvatar).toBe('Bob.png');
-    expect(rebaselinedOob.status).toBe('conflict');
-    expect(rebaselinedOob.conflictReason).toContain('#5');
+    const keptOob = store.stagingDiffItems.value.find((i) => i.id === 'oob_greet_update')!;
+    expect(keptOob.targetAvatar).toBe('Alice_New.png');
+    expect(keptOob.status).toBe('conflict');
 
-    // Apply rebaselined greeting_add cleanly to Bob.png
-    const bobApplyRebaselined = await store.applySelectedStagingDiff();
-    expect(bobApplyRebaselined.status).toBe('ok');
-    expect(diskCards.get('Bob.png')!.data?.alternate_greetings).toEqual(['Bob Alt 0', 'From Missing Alice']);
-
-    // Explicitly force-overwrite cross-card regex_add onto Bob.png
+    // Attempt force-overwrite on cross-card regex_add onto Bob.png -> MUST stay blocked and leave Bob untouched
     store.toggleDiffItemSelected('force_rx_add');
     const bobForced = await store.applySelectedStagingDiff({
-      forceOverwriteConflictIds: ['force_rx_add'],
+      forceOverwriteConflictIds: ['missing_legacy_add', 'force_rx_add'],
     });
-    expect(bobForced.status).toBe('ok');
+    expect(bobForced.status).toBe('conflict');
     expect(
       diskCards.get('Bob.png')!.data?.extensions?.regex_scripts?.some((r) => r.scriptName === 'ForcedBobRx'),
-    ).toBe(true);
+    ).toBeFalsy();
+    expect(diskCards.get('Bob.png')!.data?.alternate_greetings).toEqual(['Bob Alt 0']);
 
     // 6. Verify targetAvatar survives backup export -> merge-restore round-trip
     const transfer = new AssetTransferService();
@@ -2273,7 +2269,7 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
     expect(loadedBack.status).toBe('ok');
     if (loadedBack.status === 'ok') {
       expect(loadedBack.thread.stagingDiff?.find((i) => i.id === 'oob_greet_update')?.targetAvatar).toBe(
-        'Bob.png',
+        'Alice_New.png',
       );
     }
 
@@ -2549,7 +2545,7 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
     const snapDoc = (await snapRepo.loadSnapshotDocument('HeroV3.png', baseRes.snapshot.id))!;
 
     // Snapshot MUST preserve embedded `data.character_book` verbatim even though WB_Main is loaded!
-    expect(snapDoc.card.data?.character_book).toEqual(embeddedBook);
+    expect(snapDoc.card?.data?.character_book).toEqual(embeddedBook);
     expect(snapDoc.worldbook?.entries['0'].content).toContain('Standalone WB_Main');
 
     // 2. Delete embedded `character_book` & mutate custom plugin on disk, then rollback -> MUST restore embedded `character_book` cleanly!
@@ -2579,7 +2575,7 @@ describe('Snapshots, Rollback (with UNSET), Save-as-Copy, Rename Migration & 3-P
     const recoveredCopy = await tx.saveAsNewCardCopy({
       sourceAvatar: 'HeroV3.png',
       newName: 'HeroV3Recovered',
-      sourceCard: snapDoc.card,
+      sourceCard: snapDoc.card!,
       sourceWorldbook: snapDoc.worldbook,
     });
     expect(recoveredCopy.ok).toBe(true);

@@ -159,6 +159,36 @@ function insertEjsSnippet(buildFn: (varPath: string) => string): void {
       </div>
 
       <div class="st-cw-field st-cw-field--full">
+        <label title="原始字段名：sticky / cooldown / delay">时序控制（Sticky / Cooldown / Delay，留空表示不启用）</label>
+        <div class="st-cw-toolbar-row">
+          <input
+            v-model="form.stickyText"
+            class="st-cw-input st-cw-flex-1"
+            type="text"
+            inputmode="numeric"
+            placeholder="Sticky（持续回合）"
+            title="黏性持续回合 (sticky)"
+          />
+          <input
+            v-model="form.cooldownText"
+            class="st-cw-input st-cw-flex-1"
+            type="text"
+            inputmode="numeric"
+            placeholder="Cooldown（冷却回合）"
+            title="冷却回合 (cooldown)"
+          />
+          <input
+            v-model="form.delayText"
+            class="st-cw-input st-cw-flex-1"
+            type="text"
+            inputmode="numeric"
+            placeholder="Delay（延迟回合）"
+            title="延迟回合 (delay)"
+          />
+        </div>
+      </div>
+
+      <div class="st-cw-field st-cw-field--full">
         <div class="st-cw-toolbar-row st-cw-toolbar-row--wrap">
           <label class="st-cw-inline-check" title="原始字段名：excludeRecursion">
             <input v-model="form.excludeRecursion" type="checkbox" class="st-cw-checkbox" />

@@ -5,17 +5,15 @@ import { getSortedWorldbookEntries } from '@/domain/cardCatalogBuilder';
 import { normalizeCardScriptsReadOnly } from '@/domain/cardScriptsNormalizer';
 import {
   buildIncrementalWorldbookUpdateOp,
+  buildWorldbookAddFieldsFromForm,
+  computeWorldbookDeleteEntryFingerprint,
   createWorldbookEntryFormState,
   deepClone,
-  parseWorldbookDelayValue,
 } from '@/domain/diffEngine';
 import { generateSafeId } from '@/domain/fingerprint';
 import { parseCardInitVar } from '@/domain/initVarParser';
 import { collectSchemaPathIndex, parseMvuZodScript } from '@/domain/mvuZodParser';
-import {
-  splitWorldbookKeywords,
-  WORLDBOOK_POSITION_LABELS,
-} from '@/domain/worldbookDefaults';
+import { WORLDBOOK_POSITION_LABELS } from '@/domain/worldbookDefaults';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 import TwoStepConfirm from '../shared/TwoStepConfirm.vue';
 import WorldbookEntryEditor from './WorldbookEntryEditor.vue';
@@ -41,8 +39,24 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'open-diff'): void;
+  (e: 'open-standalone-wb-picker'): void;
   (e: 'feedback', payload: { type: 'info' | 'warn' | 'danger'; text: string }): void;
 }>();
+
+const isStandaloneMode = computed(
+  () => props.store.threadProfileState.value.bindingKind === 'standalone_worldbook',
+);
+const standaloneState = computed(() => props.store.standaloneWorldbookAsset.value);
+const activeWorldbookName = computed(() =>
+  isStandaloneMode.value
+    ? (props.store.activeThread.value.boundWorldbookName ?? '')
+    : (props.store.boundAsset.value?.primaryWorldbookName ?? ''),
+);
+const isWorldbookLoaded = computed(() =>
+  isStandaloneMode.value
+    ? Boolean(standaloneState.value?.status === 'loaded' && standaloneState.value.worldbook)
+    : Boolean(props.store.boundAsset.value?.primaryWorldbookStatus === 'loaded'),
+);
 
 const draft = props.store.assetEditorDraft;
 const topology = ref(false);
@@ -94,9 +108,16 @@ const hasEmbeddedCharacterBook = computed(() => {
   );
 });
 
-const worldbookEntries = computed(() =>
-  props.store.boundAsset.value ? getSortedWorldbookEntries(props.store.boundAsset.value) : [],
-);
+const worldbookEntries = computed<RawWorldbookEntry[]>(() => {
+  if (isStandaloneMode.value) {
+    const wb = standaloneState.value?.status === 'loaded' ? standaloneState.value.worldbook : null;
+    if (!wb) return [];
+    return Object.values(wb.entries ?? {})
+      .filter((e): e is RawWorldbookEntry => Boolean(e && typeof e === 'object'))
+      .sort((a, b) => (a.uid ?? 0) - (b.uid ?? 0));
+  }
+  return props.store.boundAsset.value ? getSortedWorldbookEntries(props.store.boundAsset.value) : [];
+});
 
 const filteredWorldbookEntries = computed(() => {
   const q = wbSearch.value.trim().toLowerCase();
@@ -130,16 +151,21 @@ const knownSchemaPaths = computed<string[]>(() => {
 });
 
 function isSameOpenWorldbookEntry(uid: number): boolean {
-  const currentWbName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
+  const currentWbName = activeWorldbookName.value;
   return draft.editingWbUid === uid && draft.wbOwnerName === currentWbName;
 }
 
-function startCreateWorldbookEntry(initialComment = '', initialContent = ''): void {
+function startCreateWorldbookEntry(
+  initialComment = '',
+  initialContent = '',
+  presetFields?: Partial<RawWorldbookEntry>,
+): void {
   const fresh = createWorldbookEntryFormState(null, {
-    comment: initialComment,
-    content: initialContent,
+    ...(presetFields ?? {}),
+    comment: presetFields?.comment ?? initialComment,
+    content: presetFields?.content ?? initialContent,
   });
-  draft.wbOwnerName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
+  draft.wbOwnerName = activeWorldbookName.value;
   draft.editingWbUid = 'new';
   draft.wbBaselineEntry = null;
   draft.wbInitialForm = deepClone(fresh);
@@ -148,16 +174,20 @@ function startCreateWorldbookEntry(initialComment = '', initialContent = ''): vo
 
 function startEditWorldbookEntry(entry: RawWorldbookEntry): void {
   const form = createWorldbookEntryFormState(entry);
-  draft.wbOwnerName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
+  draft.wbOwnerName = activeWorldbookName.value;
   draft.editingWbUid = entry.uid;
   draft.wbBaselineEntry = deepClone(entry);
   draft.wbInitialForm = deepClone(form);
   draft.wbDraftForm = form;
 }
 
-function requestCreateWorldbookEntry(initialComment = '', initialContent = ''): void {
+function requestCreateWorldbookEntry(
+  initialComment = '',
+  initialContent = '',
+  presetFields?: Partial<RawWorldbookEntry>,
+): void {
   runWorldbookGuarded(() => {
-    startCreateWorldbookEntry(initialComment, initialContent);
+    startCreateWorldbookEntry(initialComment, initialContent, presetFields);
   });
 }
 
@@ -183,37 +213,14 @@ function openEntryByUid(uid: number): void {
 }
 
 async function saveWorldbookEntry(): Promise<void> {
-  const targetAvatar = props.store.boundAsset.value?.avatar;
+  const targetAvatar = isStandaloneMode.value ? undefined : props.store.boundAsset.value?.avatar;
+  const targetScope = isStandaloneMode.value ? ('standalone_worldbook' as const) : ('character_card' as const);
   // Lock save target strictly to originating worldbook captured when this form opened
   const worldbookName = draft.wbOwnerName;
   const now = Date.now();
 
   if (draft.editingWbUid === 'new') {
-    const cur = draft.wbDraftForm;
-    const scanDepthVal =
-      cur.scanDepthText.trim() === ''
-        ? null
-        : Math.max(0, Number.parseInt(cur.scanDepthText, 10) || 0);
-    const delayVal = parseWorldbookDelayValue(cur.delayUntilRecursionText);
-
-    const fields: Partial<RawWorldbookEntry> & { content: string } = {
-      comment: cur.comment,
-      content: cur.content,
-      constant: cur.constant,
-      disable: cur.disable,
-      key: splitWorldbookKeywords(cur.keyText),
-      keysecondary: splitWorldbookKeywords(cur.keysecondaryText),
-      selective: cur.selective,
-      selectiveLogic: cur.selectiveLogic,
-      position: cur.position,
-      depth: cur.depth,
-      role: cur.role,
-      order: cur.order,
-      scanDepth: scanDepthVal,
-      excludeRecursion: cur.excludeRecursion,
-      preventRecursion: cur.preventRecursion,
-      delayUntilRecursion: delayVal,
-    };
+    const fields = buildWorldbookAddFieldsFromForm(draft.wbDraftForm);
 
     const item: StagingDiffItem = {
       id: generateSafeId('man'),
@@ -222,8 +229,9 @@ async function saveWorldbookEntry(): Promise<void> {
         worldbookName,
         fields,
       },
+      targetScope,
       ...(targetAvatar ? { targetAvatar } : {}),
-      summary: `新增世界书条目「${cur.comment || '未命名'}」`,
+      summary: `新增世界书条目「${fields.comment || '未命名'}」`,
       selected: true,
       status: 'pending',
       createdAt: now,
@@ -252,6 +260,7 @@ async function saveWorldbookEntry(): Promise<void> {
     const item: StagingDiffItem = {
       id: generateSafeId('man'),
       op,
+      targetScope,
       ...(targetAvatar ? { targetAvatar } : {}),
       summary: `更新世界书条目 uid=${uid}「${draft.wbDraftForm.comment || draft.wbBaselineEntry.comment || '未命名'}」`,
       selected: true,
@@ -267,8 +276,9 @@ async function saveWorldbookEntry(): Promise<void> {
 }
 
 async function deleteWorldbookEntry(entry: RawWorldbookEntry): Promise<void> {
-  const targetAvatar = props.store.boundAsset.value?.avatar;
-  const worldbookName = props.store.boundAsset.value?.primaryWorldbookName ?? '';
+  const targetAvatar = isStandaloneMode.value ? undefined : props.store.boundAsset.value?.avatar;
+  const targetScope = isStandaloneMode.value ? ('standalone_worldbook' as const) : ('character_card' as const);
+  const worldbookName = activeWorldbookName.value;
   const now = Date.now();
   const item: StagingDiffItem = {
     id: generateSafeId('man'),
@@ -279,8 +289,10 @@ async function deleteWorldbookEntry(entry: RawWorldbookEntry): Promise<void> {
       expectedBefore: {
         comment: entry.comment,
         content: entry.content,
+        entryFingerprint: computeWorldbookDeleteEntryFingerprint(entry),
       },
     },
+    targetScope,
     ...(targetAvatar ? { targetAvatar } : {}),
     summary: `删除世界书条目 uid=${entry.uid}「${entry.comment || '未命名'}」`,
     selected: true,
@@ -291,6 +303,24 @@ async function deleteWorldbookEntry(entry: RawWorldbookEntry): Promise<void> {
   const ok = await props.runManualOps([item], `删除世界书条目 uid=${entry.uid} 前`, 'worldbook');
   if (ok && draft.editingWbUid === entry.uid) {
     closeWorldbookEditor();
+  }
+}
+
+async function handleRecreateMissingStandaloneBook(): Promise<void> {
+  const wbName = activeWorldbookName.value.trim();
+  if (!wbName) return;
+  const res = await props.store.createAndBindStandaloneWorldbook({
+    name: wbName,
+    initialData: { entries: {} },
+    autoSanitize: false,
+  });
+  if (res.status === 'ok') {
+    emit('feedback', {
+      type: 'info',
+      text: `已按原书名重建并重新绑定独立世界书「${res.freshWorldbook.worldbookName}」。`,
+    });
+  } else {
+    emit('feedback', { type: 'danger', text: res.error });
   }
 }
 
@@ -353,7 +383,142 @@ defineExpose({
 </script>
 
 <template>
-  <template v-if="store.boundAsset.value">
+  <!-- Phase 7B: Native Standalone Worldbook View (Zero fake card assumptions) -->
+  <template v-if="isStandaloneMode">
+    <div
+      v-if="standaloneState?.status === 'missing'"
+      class="st-cw-banner st-cw-banner--danger st-cw-banner--col"
+    >
+      <span>
+        <strong>独立世界书缺失：</strong>
+        原绑定书名「{{ activeWorldbookName }}」在服务端已不存在（可能已被删除或改名；已保留原书名与历史快照）。
+      </span>
+      <div class="st-cw-toolbar-row">
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+          :disabled="store.isWritingAsset.value"
+          @click="store.loadStandaloneWorldbookForActiveThread({ ensureBaseline: true })"
+        >
+          🔄 重试读取
+        </button>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm"
+          :disabled="store.isWritingAsset.value"
+          @click="emit('open-standalone-wb-picker')"
+        >
+          📚 重新选书
+        </button>
+        <TwoStepConfirm
+          label="+ 按原书名新建"
+          confirm-label="确认重建同名书"
+          :disabled="store.isWritingAsset.value"
+          @confirm="handleRecreateMissingStandaloneBook"
+        />
+      </div>
+    </div>
+
+    <div v-if="isWorldbookLoaded" class="st-cw-banner st-cw-banner--info">
+      <span>
+        📘 写入目标：独立世界书「{{ activeWorldbookName }}」。该世界书可能同时被角色卡或全局挂载引用；若刚在酒馆原生世界书面板手动改过该书，请确认酒馆已保存后再刷新写入。
+      </span>
+    </div>
+
+    <div v-if="isWorldbookLoaded" class="st-cw-card">
+      <div class="st-cw-toolbar-row st-cw-justify-between">
+        <div>
+          <strong>📚 {{ activeWorldbookName }}</strong>
+          <span class="st-cw-badge st-cw-ml-xs">{{ worldbookEntries.length }} 条</span>
+        </div>
+        <div class="st-cw-toolbar-row">
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+            @click="requestCreateWorldbookEntry()"
+          >
+            + 新建条目
+          </button>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            @click="emit('open-standalone-wb-picker')"
+          >
+            切换世界书
+          </button>
+        </div>
+      </div>
+
+      <input
+        v-model="wbSearch"
+        class="st-cw-input"
+        type="search"
+        placeholder="按编号、标题、关键词或正文筛选条目…"
+      />
+    </div>
+
+    <WorldbookEntryEditor
+      v-if="editingWbUid !== null"
+      :form="wbDraft"
+      :title="editingWbUid === 'new' ? '新建独立世界书条目' : `编辑独立世界书条目 uid=${editingWbUid}`"
+      :saving="store.isWritingAsset.value"
+      :known-schema-paths="[]"
+      @save="saveWorldbookEntry"
+      @cancel="editingWbUid = null"
+    />
+
+    <template v-if="isWorldbookLoaded">
+      <article v-for="entry in filteredWorldbookEntries" :key="entry.uid" class="st-cw-card">
+        <div class="st-cw-card-head">
+          <div>
+            <div class="st-cw-card-title">
+              <span class="st-cw-mono-hint">#{{ entry.uid }}</span>
+              {{ entry.comment || '未命名条目' }}
+            </div>
+            <div class="st-cw-card-badges st-cw-mt-xs">
+              <span
+                class="st-cw-badge"
+                :class="entry.constant ? 'st-cw-badge--accent' : 'st-cw-badge--success'"
+              >
+                {{ entry.constant ? '🔵 蓝灯常驻' : '🟢 绿灯关键词' }}
+              </span>
+              <span v-if="entry.disable" class="st-cw-badge st-cw-badge--danger">已禁用</span>
+              <span class="st-cw-badge" :title="`原始位置码：position=${entry.position}`">
+                {{ WORLDBOOK_POSITION_LABELS[entry.position] ?? `位置 ${entry.position}`
+                }}{{ entry.position === 4 ? ` · 深度 ${entry.depth}` : '' }}
+              </span>
+              <span class="st-cw-badge" title="原始字段名：order">优先级 {{ entry.order }}</span>
+              <span v-if="entry.sticky" class="st-cw-badge">sticky {{ entry.sticky }}</span>
+              <span v-if="entry.cooldown" class="st-cw-badge">cooldown {{ entry.cooldown }}</span>
+              <span v-if="entry.delay" class="st-cw-badge">delay {{ entry.delay }}</span>
+              <span class="st-cw-badge">{{ (entry.content ?? '').length }} 字</span>
+            </div>
+            <div v-if="entry.key?.length" class="st-cw-card-desc st-cw-mt-xs">
+              关键词：{{ entry.key.join(', ') }}
+            </div>
+          </div>
+
+          <div class="st-cw-toolbar-row">
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              @click="requestEditWorldbookEntry(entry)"
+            >
+              编辑
+            </button>
+            <TwoStepConfirm
+              label="删除"
+              confirm-label="确认删除"
+              :disabled="store.isWritingAsset.value"
+              @confirm="deleteWorldbookEntry(entry)"
+            />
+          </div>
+        </div>
+      </article>
+    </template>
+  </template>
+
+  <template v-else-if="store.boundAsset.value">
     <!-- Missing Primary Worldbook -->
     <div
       v-if="store.boundAsset.value.primaryWorldbookStatus === 'missing'"

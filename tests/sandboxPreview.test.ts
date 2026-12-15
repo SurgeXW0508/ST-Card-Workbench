@@ -687,6 +687,9 @@ describe('Phase 3 Isolated Sandbox Preview, Overlay Composition & Bridge Securit
       excludeRecursion: false,
       preventRecursion: false,
       delayUntilRecursionText: '0',
+      stickyText: '',
+      cooldownText: '',
+      delayText: '',
     };
 
     // Case 1: Stale WB_A pending Diff + unsaved `'new'` WB_A draft

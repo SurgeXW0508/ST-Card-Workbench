@@ -5,13 +5,17 @@ import type {
   RawCharacterCard,
   RawWorldbookData,
   StagingDiffItem,
+  StandaloneWorldbookState,
+  StandaloneWorldbookWriteOutcome,
 } from '@/types';
 import { getCardScopedRegexes, getCardTextField } from '@/domain/cardCatalogBuilder';
 import {
   applyOpsToFresh,
+  applyWorldbookOpsToFresh,
   buildCardRestoreMergePayload,
   deepClone,
   evaluateOpsAgainstFresh,
+  evaluateOpsAgainstStandaloneWorldbook,
   isWorldbookOperation,
   verifyCardMatchesMergePayload,
 } from '@/domain/diffEngine';
@@ -68,6 +72,36 @@ export interface BindWorldbookParams {
   autoSanitizeWorldbookName?: boolean;
   skipSnapshotOnFailure?: boolean;
 }
+
+export interface ExecuteStandaloneWorldbookOpsParams {
+  worldbookName: string;
+  items: readonly StagingDiffItem[];
+  forceOverwriteConflictIds?: ReadonlySet<string>;
+  skipSnapshotOnFailure?: boolean;
+  snapshotLabel?: string;
+}
+
+export interface ExecuteStandaloneWorldbookRollbackParams {
+  worldbookName: string;
+  snapshotDoc: CardSnapshotDocument;
+  skipSnapshotOnFailure?: boolean;
+}
+
+export type CreateStandaloneWorldbookOutcome =
+  | {
+      status: 'ok';
+      freshWorldbook: StandaloneWorldbookState;
+    }
+  | {
+      status: 'unconfirmed';
+      worldbookName: string;
+      expectedFingerprint: string;
+      error: string;
+    }
+  | {
+      status: 'error';
+      error: string;
+    };
 
 /**
  * Serialized host asset write transaction coordinator (Phase 2 §2.2, §2.4 & Pre-Merge Safety Hardening).
@@ -196,16 +230,18 @@ export class AssetWriteTransaction {
         params.unlockedScriptIds,
       );
       // Preserve sticky conflict items (e.g. post-write unconfirmed read-back on non-idempotent add ops)
-      // so blind retries without explicit refresh/rebaseline or forceOverwriteConflictIds never duplicate entries.
+      // so blind retries without explicit refresh/rebaseline never duplicate entries.
       const detectedIds = new Set(allConflicts.map((c) => c.diffId));
       for (const item of params.items) {
         if (item.status === 'conflict' && !detectedIds.has(item.id)) {
+          const isUnconfirmed = Boolean(item.conflictReason?.startsWith(UNCONFIRMED_READBACK_PREFIX));
           allConflicts.push({
             diffId: item.id,
             summary: item.summary,
             reason:
               item.conflictReason ||
               '该提案处于未确认冲突态，请先点击顶栏「刷新」核对最新内容，再决定移除或重新应用。',
+            ...(isUnconfirmed ? { nonOverridable: true, conflictKind: 'unconfirmed_readback' as const } : {}),
           });
         }
       }
@@ -214,8 +250,10 @@ export class AssetWriteTransaction {
         return { status: 'conflict', conflicts: allConflicts, freshAsset };
       }
       const overrideSet = params.forceOverwriteConflictIds;
+      // Stage 7.0 P1-A: Identity, missing target, pendingBinding, unconfirmed readback, and locked-script
+      // conflicts are non-overridable and MUST NEVER be bypassed via forceOverwriteConflictIds.
       const blockingConflicts = overrideSet
-        ? allConflicts.filter((c) => !overrideSet.has(c.diffId))
+        ? allConflicts.filter((c) => c.nonOverridable || !overrideSet.has(c.diffId))
         : allConflicts;
 
       if (blockingConflicts.length > 0) {
@@ -285,6 +323,8 @@ export class AssetWriteTransaction {
             diffId: item.id,
             summary: item.summary,
             reason: `${UNCONFIRMED_READBACK_PREFIX}（${detail}），修改可能已在磁盘生效；请先点击顶栏「刷新」核对最新内容，避免重复新增。`,
+            nonOverridable: true,
+            conflictKind: 'unconfirmed_readback' as const,
           }));
       };
 
@@ -308,6 +348,8 @@ export class AssetWriteTransaction {
             ...(item.op.kind === 'worldbook_add' ? { pendingBinding: { name: createdName, fingerprint } } : {}),
             reason: UNCONFIRMED_READBACK_PREFIX + '：专属书「' + createdName + '」绑定未确认（' + detail +
               '）。请先刷新，若书已创建但未绑定，请在资产页绑定该书，勿重复新增。',
+            nonOverridable: true,
+            conflictKind: item.op.kind === 'worldbook_add' ? 'pending_binding' as const : 'unconfirmed_readback' as const,
           })),
         };
       };
@@ -550,6 +592,12 @@ export class AssetWriteTransaction {
       const preWriteSnapshotId = snapCheck.snapshotId;
 
       const { snapshotDoc } = params;
+      if (snapshotDoc.targetScope === 'standalone_worldbook' || !snapshotDoc.card) {
+        return {
+          status: 'error',
+          error: '该快照为独立世界书快照，不能用于角色卡回滚',
+        };
+      }
       let resolvedWorldName: string | null = snapshotDoc.primaryWorldbookName || null;
       let worldbookRestored = false;
 
@@ -941,6 +989,295 @@ export class AssetWriteTransaction {
           ok: false,
           error: err instanceof Error ? err.message : String(err),
         };
+      }
+    });
+  }
+
+  // --- Phase 7B (§4.1): Native Standalone Worldbook Transactions (Zero `/api/characters/*` calls) ---
+
+  private async captureStandalonePreWriteSnapshot(
+    freshWorldbook: StandaloneWorldbookState,
+    reason: 'pre_write' | 'pre_rollback',
+    label: string | undefined,
+    skipSnapshotOnFailure: boolean,
+  ): Promise<{ ok: true; snapshotId: string | null } | { ok: false; error: string }> {
+    try {
+      const repo = this.getSnapshotRepo();
+      const snapRes = await repo.createStandaloneWorldbookSnapshot(freshWorldbook, {
+        reason,
+        label,
+      });
+      const snapshotId =
+        snapRes.status === 'created' ? snapRes.snapshot.id : snapRes.existingId;
+      return { ok: true, snapshotId };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (skipSnapshotOnFailure) {
+        return { ok: true, snapshotId: null };
+      }
+      return { ok: false, error: msg };
+    }
+  }
+
+  public async executeStandaloneWorldbookOps(
+    params: ExecuteStandaloneWorldbookOpsParams,
+  ): Promise<StandaloneWorldbookWriteOutcome> {
+    if (params.items.length === 0) {
+      return { status: 'error', error: '没有待写入的独立世界书修改项' };
+    }
+    const wbName = params.worldbookName.trim();
+    if (!wbName) {
+      return { status: 'error', error: '当前会话尚未绑定独立世界书' };
+    }
+
+    return this.runSerialized<StandaloneWorldbookWriteOutcome>(async () => {
+      let freshWb: StandaloneWorldbookState;
+      try {
+        freshWb = await this.bridge.readFreshStandaloneWorldbook(wbName);
+      } catch (err) {
+        return {
+          status: 'error',
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      if (freshWb.status !== 'loaded' || !freshWb.worldbook) {
+        return {
+          status: 'worldbook_missing',
+          error: `目标独立世界书「${wbName}」在服务端已不存在（可能被删除或改名）。原绑定书名已保留，请刷新核实、重新选书或新建同名书。`,
+        };
+      }
+
+      const allConflicts = evaluateOpsAgainstStandaloneWorldbook(
+        params.items,
+        freshWb.worldbook,
+        wbName,
+      );
+      const detectedIds = new Set(allConflicts.map((c) => c.diffId));
+      for (const item of params.items) {
+        if (item.status === 'conflict' && !detectedIds.has(item.id)) {
+          const isUnconfirmed = Boolean(
+            item.conflictReason?.startsWith(UNCONFIRMED_READBACK_PREFIX),
+          );
+          allConflicts.push({
+            diffId: item.id,
+            summary: item.summary,
+            reason:
+              item.conflictReason ||
+              '该独立世界书提案处于未确认冲突态，请先点击顶栏「刷新」核对最新内容。',
+            ...(isUnconfirmed
+              ? { nonOverridable: true, conflictKind: 'unconfirmed_readback' as const }
+              : {}),
+          });
+        }
+      }
+
+      const overrideSet = params.forceOverwriteConflictIds;
+      const blockingConflicts = overrideSet
+        ? allConflicts.filter((c) => c.nonOverridable || !overrideSet.has(c.diffId))
+        : allConflicts;
+
+      if (blockingConflicts.length > 0) {
+        return {
+          status: 'conflict',
+          conflicts: blockingConflicts,
+          freshWorldbook: freshWb,
+        };
+      }
+
+      const applied = applyWorldbookOpsToFresh(params.items, freshWb.worldbook);
+      if (!applied.ok) {
+        return { status: 'error', error: applied.error };
+      }
+
+      if (!applied.changed) {
+        return {
+          status: 'ok',
+          appliedIds: params.items.map((i) => i.id),
+          preWriteSnapshotId: null,
+          freshWorldbook: freshWb,
+        };
+      }
+
+      const snapCheck = await this.captureStandalonePreWriteSnapshot(
+        freshWb,
+        'pre_write',
+        params.snapshotLabel,
+        Boolean(params.skipSnapshotOnFailure),
+      );
+      if (!snapCheck.ok) {
+        return { status: 'snapshot_failed', error: snapCheck.error };
+      }
+
+      try {
+        const saved = await this.bridge.saveWorldbookVerified(wbName, applied.nextWorldbook);
+        return {
+          status: 'ok',
+          appliedIds: applied.appliedIds,
+          preWriteSnapshotId: snapCheck.snapshotId,
+          freshWorldbook: {
+            worldbookName: wbName,
+            status: 'loaded',
+            worldbook: saved.worldbook,
+            worldbookFingerprint: saved.fingerprint,
+            loadedAt: Date.now(),
+            externalModified: false,
+          },
+        };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        if (isPostWriteReadbackError(err)) {
+          return {
+            status: 'conflict',
+            conflicts: params.items.map((item) => ({
+              diffId: item.id,
+              summary: item.summary,
+              reason: `${UNCONFIRMED_READBACK_PREFIX}（${detail}），修改可能已在磁盘生效；请先点击顶栏「刷新」核对最新内容，避免重复新增。`,
+              nonOverridable: true,
+              conflictKind: 'unconfirmed_readback' as const,
+            })),
+            freshWorldbook: freshWb,
+          };
+        }
+        return { status: 'error', error: detail };
+      }
+    });
+  }
+
+  public async executeStandaloneWorldbookRollback(
+    params: ExecuteStandaloneWorldbookRollbackParams,
+  ): Promise<StandaloneWorldbookWriteOutcome> {
+    const wbName = params.worldbookName.trim();
+    const { snapshotDoc } = params;
+    if (
+      !wbName ||
+      snapshotDoc.targetScope !== 'standalone_worldbook' ||
+      snapshotDoc.worldbookName !== wbName ||
+      !snapshotDoc.worldbook ||
+      snapshotDoc.card !== null
+    ) {
+      return {
+        status: 'error',
+        error: `快照归属校验失败：无法将快照「${snapshotDoc.worldbookName || snapshotDoc.avatar}」回滚至独立世界书「${wbName}」`,
+      };
+    }
+
+    return this.runSerialized<StandaloneWorldbookWriteOutcome>(async () => {
+      let freshWb: StandaloneWorldbookState;
+      try {
+        freshWb = await this.bridge.readFreshStandaloneWorldbook(wbName);
+      } catch (err) {
+        return {
+          status: 'error',
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      let preWriteSnapshotId: string | null = null;
+      if (freshWb.status === 'loaded' && freshWb.worldbook) {
+        const snapCheck = await this.captureStandalonePreWriteSnapshot(
+          freshWb,
+          'pre_rollback',
+          `回滚至「${snapshotDoc.label}」前自动备份`,
+          Boolean(params.skipSnapshotOnFailure),
+        );
+        if (!snapCheck.ok) {
+          return { status: 'snapshot_failed', error: snapCheck.error };
+        }
+        preWriteSnapshotId = snapCheck.snapshotId;
+      }
+
+      try {
+        const existingNames = await this.bridge.listWorldbookNames({ refresh: true });
+        if (existingNames.includes(wbName)) {
+          const saved = await this.bridge.saveWorldbookVerified(wbName, snapshotDoc.worldbook!);
+          return {
+            status: 'ok',
+            appliedIds: [],
+            preWriteSnapshotId,
+            freshWorldbook: {
+              worldbookName: wbName,
+              status: 'loaded',
+              worldbook: saved.worldbook,
+              worldbookFingerprint: saved.fingerprint,
+              loadedAt: Date.now(),
+              externalModified: false,
+            },
+          };
+        }
+
+        // Recreate deleted book under the exact original name if it was removed externally
+        const recreated = await this.bridge.createUniqueWorldbook(wbName, snapshotDoc.worldbook!, {
+          autoSanitize: false,
+        });
+        return {
+          status: 'ok',
+          appliedIds: [],
+          preWriteSnapshotId,
+          freshWorldbook: {
+            worldbookName: recreated.name,
+            status: 'loaded',
+            worldbook: recreated.worldbook,
+            worldbookFingerprint: recreated.fingerprint,
+            loadedAt: Date.now(),
+            externalModified: false,
+          },
+        };
+      } catch (err) {
+        return {
+          status: 'error',
+          error: `回滚独立世界书「${wbName}」失败：${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    });
+  }
+
+  public async createStandaloneWorldbook(params: {
+    worldbookName: string;
+    initialData?: RawWorldbookData;
+    autoSanitize?: boolean;
+  }): Promise<CreateStandaloneWorldbookOutcome> {
+    const initialClone = deepClone(params.initialData ?? { entries: {} });
+    if (!initialClone.entries || typeof initialClone.entries !== 'object') {
+      initialClone.entries = {};
+    }
+    const expectedFingerprint = computeFingerprint(initialClone);
+
+    return this.runSerialized<CreateStandaloneWorldbookOutcome>(async () => {
+      let dispatchedName = '';
+      try {
+        const created = await this.bridge.createUniqueWorldbook(
+          params.worldbookName,
+          initialClone,
+          {
+            autoSanitize: Boolean(params.autoSanitize),
+            onCreateDispatched: (name) => {
+              dispatchedName = name;
+            },
+          },
+        );
+        return {
+          status: 'ok',
+          freshWorldbook: {
+            worldbookName: created.name,
+            status: 'loaded',
+            worldbook: created.worldbook,
+            worldbookFingerprint: created.fingerprint,
+            loadedAt: Date.now(),
+            externalModified: false,
+          },
+        };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        if (dispatchedName && isPostWriteReadbackError(err)) {
+          return {
+            status: 'unconfirmed',
+            worldbookName: dispatchedName,
+            expectedFingerprint,
+            error: `${UNCONFIRMED_READBACK_PREFIX}：独立世界书「${dispatchedName}」已发送创建请求但回读校验失败（${detail}）。请先点击刷新核实宿主列表，避免重复新建同名书。`,
+          };
+        }
+        return { status: 'error', error: detail };
       }
     });
   }

@@ -3914,3 +3914,273 @@ dialog.st-cw-wide-dialog::backdrop {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ==================== Phase 7: Task Profiles, Welcome Card & Structured Output Cards ==================== */
+
+.st-cw-profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.st-cw-profile-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.st-cw-profile-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+
+.st-cw-form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.st-cw-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+
+.st-cw-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--st-cw-text-secondary);
+  cursor: pointer;
+}
+
+.st-cw-checkbox-row input {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+.st-cw-welcome-card {
+  border: 1px solid var(--st-cw-border);
+  border-left: 3px solid var(--st-cw-accent);
+  border-radius: var(--st-cw-radius-md);
+  background: var(--st-cw-surface-soft);
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.st-cw-welcome-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.st-cw-profile-repair-banner {
+  margin: 0 10px 8px;
+}
+
+.st-cw-parsed-card {
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid var(--st-cw-border-strong);
+  border-radius: var(--st-cw-radius-md);
+  background: var(--st-cw-surface-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.st-cw-parsed-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.st-cw-parsed-block {
+  border: 1px solid var(--st-cw-border);
+  border-radius: var(--st-cw-radius-sm);
+  background: var(--st-cw-surface);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.st-cw-parsed-block--muted {
+  opacity: 0.72;
+}
+
+.st-cw-parsed-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.st-cw-parsed-pre {
+  margin: 0;
+  max-height: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.st-cw-parsed-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.st-cw-toolbox-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.st-cw-toolbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: var(--st-cw-radius-sm);
+  background: var(--st-cw-surface-soft);
+}
+
+.st-cw-text-warn {
+  color: var(--st-cw-warn);
+}
+
+.st-cw-text-danger {
+  color: var(--st-cw-danger);
+}
+
+.st-cw-mt-xs {
+  margin-top: 6px;
+}
+
+.st-cw-mb-sm {
+  margin-bottom: 10px;
+}
+
+@media (max-width: 640px) {
+  .st-cw-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Phase 7B: Standalone Worldbook Picker & Read-Only Excerpt Modal */
+.st-cw-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.st-cw-picker-row {
+  justify-content: space-between;
+  width: 100%;
+  text-align: left;
+}
+
+.st-cw-excerpt-grid {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(240px, 1.4fr);
+  gap: 10px;
+}
+
+.st-cw-excerpt-col {
+  max-height: 360px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.st-cw-excerpt-item {
+  padding: 5px 6px;
+  border-radius: var(--st-cw-radius-sm);
+  background: var(--st-cw-surface-soft);
+}
+
+.st-cw-mr-auto {
+  margin-right: auto;
+}
+
+@media (max-width: 640px) {
+  .st-cw-excerpt-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Phase 7C: Ephemeral Single-Turn Multimodal Image Drafts & Metadata Pills */
+.st-cw-pending-images {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+}
+
+.st-cw-image-thumb-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 1px solid var(--st-cw-border);
+  border-radius: var(--st-cw-radius-sm);
+  background: var(--st-cw-surface-soft);
+  max-width: 240px;
+}
+
+.st-cw-image-thumb-preview {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+  border-radius: 4px;
+  flex-shrink: 0;
+  border: 1px solid var(--st-cw-border);
+}
+
+.st-cw-image-thumb-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.st-cw-image-thumb-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--st-cw-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.st-cw-image-meta-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.st-cw-self-center {
+  align-self: center;
+}
+
+.st-cw-thread-select {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

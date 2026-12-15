@@ -38,6 +38,12 @@ const BlueprintsPane = defineAsyncComponent(
 const ManualsPane = defineAsyncComponent(
   () => import('./components/ManualsPane.vue'),
 );
+const TaskProfilesPane = defineAsyncComponent(
+  () => import('./components/TaskProfilesPane.vue'),
+);
+const StandaloneWorldbookPickerModal = defineAsyncComponent(
+  () => import('./components/StandaloneWorldbookPickerModal.vue'),
+);
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -52,6 +58,8 @@ const activeSingleTab = ref<WorkbenchTab>('chat');
 const activeRightTab = ref<WorkbenchRightTab>('assets');
 const activeConfigSubTab = ref<ConfigSubTab>('preset');
 const showCardPicker = ref(false);
+const showStandaloneWbPicker = ref(false);
+const standaloneWbPickerHint = ref('');
 
 // Docked drawer custom drag resize (transient pixel override + preset snapping)
 const isDockDragging = ref(false);
@@ -130,6 +138,14 @@ function handleOpenCardPicker(): void {
   if (props.store.isWritingAsset.value) return;
   guardUnsavedAction(() => {
     showCardPicker.value = true;
+  });
+}
+
+function handleOpenStandaloneWbPicker(hint?: string): void {
+  if (props.store.isWritingAsset.value) return;
+  guardUnsavedAction(() => {
+    standaloneWbPickerHint.value = typeof hint === 'string' ? hint : '';
+    showStandaloneWbPicker.value = true;
   });
 }
 
@@ -229,12 +245,59 @@ const isDualPane = computed(
   () => !isMobileViewport.value && props.store.layoutMode.value === 'full',
 );
 
+const profileState = computed(() => props.store.threadProfileState.value);
+const visibleRightTabs = computed(() => profileState.value.visibleRightTabs);
+const isUnboundMode = computed(() => profileState.value.bindingKind === 'unbound');
+
+// Phase 7A (§5.2): Temporary right-pane collapse when entering `unbound` threads.
+// NEVER mutates persisted `uiPrefs.collapsedPane`, so switching back to card/worldbook restores user's exact layout.
+const unboundTempCollapseOverride = ref<'collapsed' | 'expanded' | null>(null);
+
+watch(
+  () => [props.store.activeThread.value.id, profileState.value.bindingKind] as const,
+  ([, kind]) => {
+    if (kind === 'unbound') {
+      unboundTempCollapseOverride.value = 'collapsed';
+    } else {
+      unboundTempCollapseOverride.value = null;
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  visibleRightTabs,
+  (allowed) => {
+    if (!allowed.has(activeRightTab.value)) {
+      activeRightTab.value = allowed.has('assets') ? 'assets' : 'config';
+    }
+    if (activeSingleTab.value !== 'chat' && !allowed.has(activeSingleTab.value)) {
+      activeSingleTab.value = 'chat';
+    }
+  },
+  { immediate: true },
+);
+
+const effectiveCollapsedPane = computed<'none' | 'left' | 'right'>(() => {
+  if (isUnboundMode.value && unboundTempCollapseOverride.value === 'collapsed') {
+    return 'right';
+  }
+  if (isUnboundMode.value && unboundTempCollapseOverride.value === 'expanded') {
+    return 'none';
+  }
+  return props.store.uiPrefs.collapsedPane;
+});
+
 const isRightPaneCollapsed = computed(
-  () => isDualPane.value && props.store.uiPrefs.collapsedPane === 'right',
+  () => isDualPane.value && effectiveCollapsedPane.value === 'right',
 );
 
 function toggleFocusDiscussionMode(): void {
   if (!isDualPane.value) return;
+  if (isUnboundMode.value) {
+    unboundTempCollapseOverride.value = isRightPaneCollapsed.value ? 'expanded' : 'collapsed';
+    return;
+  }
   props.store.updateUiPrefs({
     collapsedPane: isRightPaneCollapsed.value ? 'none' : 'right',
   });
@@ -417,6 +480,11 @@ function handleSplitCommit(payload: {
   splitRatio: number;
   collapsedPane: 'none' | 'left' | 'right';
 }): void {
+  if (isUnboundMode.value) {
+    unboundTempCollapseOverride.value = payload.collapsedPane === 'right' ? 'collapsed' : 'expanded';
+    props.store.updateUiPrefs({ splitRatio: payload.splitRatio });
+    return;
+  }
   props.store.updateUiPrefs(payload);
 }
 
@@ -461,6 +529,38 @@ const globalNotices = computed<NoticeStackItem[]>(() => {
       ],
     });
   }
+  // Phase 7A (§5.2): Audition escape hatch stays reachable even when current profile hides the `试演` tab
+  if (
+    !props.store.isLoading.value &&
+    !props.store.isCoreReadOnly.value &&
+    !visibleRightTabs.value.has('audition') &&
+    (props.store.foreignActiveAudition.value || props.store.auditionReturnBookmark.value)
+  ) {
+    const targetName =
+      props.store.foreignActiveAudition.value?.name ||
+      props.store.auditionReturnBookmark.value?.targetAvatar ||
+      '试演角色';
+    list.push({
+      id: 'hidden-audition-escape',
+      level: 'warn',
+      priority: 1,
+      message: `🧪 当前酒馆仍处于角色「${targetName}」的实机试演会话中（当前模式隐藏了试演页，可在此直接安全退出）。`,
+      actions: [
+        {
+          label: '↩ 退出试演并恢复原聊',
+          variant: 'primary',
+          disabled: props.store.isWritingAsset.value || props.store.isGenerating.value,
+          onClick: () => void props.store.exitForeignLiveAudition({ deleteTestChat: false }),
+        },
+        {
+          label: '🗑️ 退出并删除测试聊',
+          variant: 'danger',
+          disabled: props.store.isWritingAsset.value || props.store.isGenerating.value,
+          onClick: () => void props.store.exitForeignLiveAudition({ deleteTestChat: true }),
+        },
+      ],
+    });
+  }
   if (
     !props.store.isLoading.value &&
     !props.store.isCoreReadOnly.value &&
@@ -496,15 +596,19 @@ function openTab(tab: WorkbenchTab, configSub?: ConfigSubTab): void {
   if (configSub) {
     activeConfigSubTab.value = configSub;
   }
+  const effectiveTab: WorkbenchTab =
+    tab === 'chat' || visibleRightTabs.value.has(tab) ? tab : 'config';
   if (isDualPane.value) {
-    if (tab !== 'chat') {
-      if (props.store.uiPrefs.collapsedPane === 'right') {
+    if (effectiveTab !== 'chat') {
+      if (isUnboundMode.value) {
+        unboundTempCollapseOverride.value = 'expanded';
+      } else if (props.store.uiPrefs.collapsedPane === 'right') {
         props.store.updateUiPrefs({ collapsedPane: 'none' });
       }
-      activeRightTab.value = tab;
+      activeRightTab.value = effectiveTab;
     }
   } else {
-    activeSingleTab.value = tab;
+    activeSingleTab.value = effectiveTab;
   }
 }
 
@@ -605,6 +709,15 @@ const boundCardLabel = computed(() => {
   if (b.missing) return `⚠️ 卡缺失：${b.displayName}`;
   return `🃏 ${b.displayName}`;
 });
+
+const standaloneWbLabel = computed(() => {
+  const name = props.store.activeThread.value.boundWorldbookName?.trim();
+  if (!name) return '选择独立世界书';
+  if (props.store.standaloneWorldbookAsset.value?.status === 'missing') {
+    return `⚠️ 书缺失：${name}`;
+  }
+  return `📚 ${name}`;
+});
 </script>
 
 <template>
@@ -660,7 +773,7 @@ const boundCardLabel = computed(() => {
           <span class="st-cw-brand-title">写卡工作台</span>
 
           <button
-            v-if="!store.isLoading.value && !store.isCoreReadOnly.value"
+            v-if="!store.isLoading.value && !store.isCoreReadOnly.value && profileState.bindingKind === 'character_card'"
             type="button"
             class="st-cw-btn st-cw-btn--sm st-cw-card-pill"
             :class="{
@@ -672,6 +785,31 @@ const boundCardLabel = computed(() => {
             @click="handleOpenCardPicker"
           >
             {{ boundCardLabel }}
+          </button>
+
+          <button
+            v-else-if="!store.isLoading.value && !store.isCoreReadOnly.value && profileState.bindingKind === 'standalone_worldbook'"
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-card-pill"
+            :class="{
+              'st-cw-card-pill--bound': store.standaloneWorldbookAsset.value?.status === 'loaded',
+              'st-cw-btn--danger': store.standaloneWorldbookAsset.value?.status === 'missing',
+            }"
+            :disabled="store.isWritingAsset.value"
+            :title="store.activeThread.value.boundWorldbookName || '选择或新建独立世界书'"
+            @click="handleOpenStandaloneWbPicker()"
+          >
+            {{ standaloneWbLabel }}
+          </button>
+
+          <button
+            v-else-if="!store.isLoading.value && !store.isCoreReadOnly.value && store.activeTaskProfile.value"
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-card-pill"
+            title="点击打开任务模式管理"
+            @click="openTab('config', 'profiles')"
+          >
+            ✨ {{ store.activeTaskProfile.value.name }}
           </button>
 
           <span
@@ -687,9 +825,12 @@ const boundCardLabel = computed(() => {
           </span>
 
           <span
-            v-if="store.boundAsset.value?.externalModified"
+            v-if="store.boundAsset.value?.externalModified || store.standaloneWorldbookAsset.value?.externalModified"
             class="st-cw-badge st-cw-badge--warn"
-            :title="store.boundAsset.value.externalModifiedReason"
+            :title="
+              store.boundAsset.value?.externalModifiedReason ||
+              store.standaloneWorldbookAsset.value?.externalModifiedReason
+            "
           >
             外部已修改，建议刷新
           </span>
@@ -797,7 +938,7 @@ const boundCardLabel = computed(() => {
         <SplitPane
           v-if="isDualPane"
           :ratio="store.uiPrefs.splitRatio"
-          :collapsed-pane="store.uiPrefs.collapsedPane"
+          :collapsed-pane="effectiveCollapsedPane"
           left-label="对话"
           right-label="工作面板"
           @commit="handleSplitCommit"
@@ -813,15 +954,18 @@ const boundCardLabel = computed(() => {
               @open-manuals-tab="openTab('config', 'manuals')"
               @open-scratchpad-tab="openTab('config', 'scratchpad')"
               @open-compat-tab="openTab('config', 'compat')"
+              @open-profiles-tab="openTab('config', 'profiles')"
               @open-diff-tab="openTab('diff')"
               @open-assets-tab="openTab('assets')"
               @open-card-picker="handleOpenCardPicker"
+              @open-standalone-wb-picker="handleOpenStandaloneWbPicker"
             />
           </template>
 
           <template #right>
             <nav class="st-cw-tabs" aria-label="右侧工作面板导航">
               <button
+                v-if="visibleRightTabs.has('assets')"
                 type="button"
                 class="st-cw-tab"
                 :class="{ 'st-cw-tab--active': activeRightTab === 'assets' }"
@@ -830,6 +974,7 @@ const boundCardLabel = computed(() => {
                 🗂️ 资产
               </button>
               <button
+                v-if="visibleRightTabs.has('diff')"
                 type="button"
                 class="st-cw-tab"
                 :class="{ 'st-cw-tab--active': activeRightTab === 'diff' }"
@@ -844,6 +989,7 @@ const boundCardLabel = computed(() => {
                 </span>
               </button>
               <button
+                v-if="visibleRightTabs.has('preview')"
                 type="button"
                 class="st-cw-tab"
                 :class="{ 'st-cw-tab--active': activeRightTab === 'preview' }"
@@ -852,6 +998,7 @@ const boundCardLabel = computed(() => {
                 👁️ 预览
               </button>
               <button
+                v-if="visibleRightTabs.has('audition')"
                 type="button"
                 class="st-cw-tab"
                 :class="{ 'st-cw-tab--active': activeRightTab === 'audition' }"
@@ -883,6 +1030,7 @@ const boundCardLabel = computed(() => {
                 :is-dual-pane="isDualPane"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
+                @open-standalone-wb-picker="handleOpenStandaloneWbPicker()"
                 @open-diff="openTab('diff')"
                 @open-preview="openTab('preview')"
                 @open-audition="openTab('audition')"
@@ -896,6 +1044,7 @@ const boundCardLabel = computed(() => {
                 :is-dual-pane="isDualPane"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
+                @open-standalone-wb-picker="handleOpenStandaloneWbPicker()"
                 @open-snapshots="openAssetsSubTab('snapshots')"
                 @open-preview="openTab('preview')"
                 @open-audition="openTab('audition')"
@@ -906,6 +1055,7 @@ const boundCardLabel = computed(() => {
                 :store="store"
                 :is-dual-pane="isDualPane"
                 @open-card-picker="handleOpenCardPicker"
+                @open-standalone-wb-picker="handleOpenStandaloneWbPicker()"
                 @open-diff="openTab('diff')"
                 @open-audition="openTab('audition')"
                 @open-mvu="openAssetsSubTab('mvu')"
@@ -921,6 +1071,7 @@ const boundCardLabel = computed(() => {
                 :is-dual-pane="isDualPane"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
+                @open-standalone-wb-picker="handleOpenStandaloneWbPicker()"
                 @open-diff="openTab('diff')"
                 @open-preview="openTab('preview')"
                 @open-worldbook-entry="openWorldbookEntryInAssets"
@@ -929,6 +1080,14 @@ const boundCardLabel = computed(() => {
               />
               <div v-if="activeRightTab === 'config'" class="st-cw-panel">
                 <nav class="st-cw-subtabs" aria-label="设置子面板">
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'profiles' }"
+                    @click="activeConfigSubTab = 'profiles'"
+                  >
+                    🧩 模式 ({{ store.taskProfiles.value.length }})
+                  </button>
                   <button
                     type="button"
                     class="st-cw-subtab"
@@ -987,7 +1146,8 @@ const boundCardLabel = computed(() => {
                   </button>
                 </nav>
                 <div class="st-cw-pane st-cw-pane--single">
-                  <PresetLensPane v-if="activeConfigSubTab === 'preset'" :store="store" />
+                  <TaskProfilesPane v-if="activeConfigSubTab === 'profiles'" :store="store" />
+                  <PresetLensPane v-else-if="activeConfigSubTab === 'preset'" :store="store" />
                   <PromptPacksPane v-else-if="activeConfigSubTab === 'packs'" :store="store" />
                   <BlueprintsPane v-else-if="activeConfigSubTab === 'blueprints'" :store="store" />
                   <ManualsPane v-else-if="activeConfigSubTab === 'manuals'" :store="store" />
@@ -1017,6 +1177,7 @@ const boundCardLabel = computed(() => {
               💬 对话
             </button>
             <button
+              v-if="visibleRightTabs.has('assets')"
               type="button"
               class="st-cw-tab"
               :class="{ 'st-cw-tab--active': activeSingleTab === 'assets' }"
@@ -1025,6 +1186,7 @@ const boundCardLabel = computed(() => {
               🗂️ 资产
             </button>
             <button
+              v-if="visibleRightTabs.has('diff')"
               type="button"
               class="st-cw-tab"
               :class="{ 'st-cw-tab--active': activeSingleTab === 'diff' }"
@@ -1039,6 +1201,7 @@ const boundCardLabel = computed(() => {
               </span>
             </button>
             <button
+              v-if="visibleRightTabs.has('preview')"
               type="button"
               class="st-cw-tab"
               :class="{ 'st-cw-tab--active': activeSingleTab === 'preview' }"
@@ -1047,6 +1210,7 @@ const boundCardLabel = computed(() => {
               👁️ 预览
             </button>
             <button
+              v-if="visibleRightTabs.has('audition')"
               type="button"
               class="st-cw-tab"
               :class="{ 'st-cw-tab--active': activeSingleTab === 'audition' }"
@@ -1082,6 +1246,7 @@ const boundCardLabel = computed(() => {
                 @open-manuals-tab="openTab('config', 'manuals')"
                 @open-scratchpad-tab="openTab('config', 'scratchpad')"
                 @open-compat-tab="openTab('config', 'compat')"
+                @open-profiles-tab="openTab('config', 'profiles')"
                 @open-diff-tab="openTab('diff')"
                 @open-assets-tab="openTab('assets')"
                 @open-card-picker="handleOpenCardPicker"
@@ -1094,6 +1259,7 @@ const boundCardLabel = computed(() => {
                 :is-dual-pane="isDualPane"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
+                @open-standalone-wb-picker="handleOpenStandaloneWbPicker()"
                 @open-diff="openTab('diff')"
                 @open-preview="openTab('preview')"
                 @open-audition="openTab('audition')"
@@ -1107,6 +1273,7 @@ const boundCardLabel = computed(() => {
                 :is-dual-pane="isDualPane"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
+                @open-standalone-wb-picker="handleOpenStandaloneWbPicker()"
                 @open-snapshots="openAssetsSubTab('snapshots')"
                 @open-preview="openTab('preview')"
                 @open-audition="openTab('audition')"
@@ -1117,6 +1284,7 @@ const boundCardLabel = computed(() => {
                 :store="store"
                 :is-dual-pane="isDualPane"
                 @open-card-picker="handleOpenCardPicker"
+                @open-standalone-wb-picker="handleOpenStandaloneWbPicker()"
                 @open-diff="openTab('diff')"
                 @open-audition="openTab('audition')"
                 @open-mvu="openAssetsSubTab('mvu')"
@@ -1132,6 +1300,7 @@ const boundCardLabel = computed(() => {
                 :is-dual-pane="isDualPane"
                 :guard-unsaved="guardUnsavedAction"
                 @open-card-picker="handleOpenCardPicker"
+                @open-standalone-wb-picker="handleOpenStandaloneWbPicker()"
                 @open-diff="openTab('diff')"
                 @open-preview="openTab('preview')"
                 @open-worldbook-entry="openWorldbookEntryInAssets"
@@ -1140,6 +1309,14 @@ const boundCardLabel = computed(() => {
               />
               <div v-if="activeSingleTab === 'config'" class="st-cw-panel">
                 <nav class="st-cw-subtabs" aria-label="设置子面板">
+                  <button
+                    type="button"
+                    class="st-cw-subtab"
+                    :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'profiles' }"
+                    @click="activeConfigSubTab = 'profiles'"
+                  >
+                    🧩 模式
+                  </button>
                   <button
                     type="button"
                     class="st-cw-subtab"
@@ -1198,7 +1375,8 @@ const boundCardLabel = computed(() => {
                   </button>
                 </nav>
                 <div class="st-cw-pane st-cw-pane--single">
-                  <PresetLensPane v-if="activeConfigSubTab === 'preset'" :store="store" />
+                  <TaskProfilesPane v-if="activeConfigSubTab === 'profiles'" :store="store" />
+                  <PresetLensPane v-else-if="activeConfigSubTab === 'preset'" :store="store" />
                   <PromptPacksPane v-else-if="activeConfigSubTab === 'packs'" :store="store" />
                   <BlueprintsPane v-else-if="activeConfigSubTab === 'blueprints'" :store="store" />
                   <ManualsPane v-else-if="activeConfigSubTab === 'manuals'" :store="store" />
@@ -1224,6 +1402,15 @@ const boundCardLabel = computed(() => {
         @close="showCardPicker = false"
         @bound="openTab('assets')"
         @created="handleCardCreatedInModal"
+      />
+
+      <!-- Phase 7B: Lazy Standalone Worldbook Selection / Create Modal -->
+      <StandaloneWorldbookPickerModal
+        v-if="showStandaloneWbPicker"
+        :open="showStandaloneWbPicker"
+        :store="store"
+        :hint="standaloneWbPickerHint"
+        @close="showStandaloneWbPicker = false; standaloneWbPickerHint = ''"
       />
     </div>
   </div>

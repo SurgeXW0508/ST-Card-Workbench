@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, reactive, ref, watch } from 'vue';
-import type { CompatLevel, StagingDiffItem, WorkbenchMessage } from '@/types';
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import type { CompatLevel, StagingDiffItem, TaskProfile, ThreadSummary, WorkbenchMessage } from '@/types';
 import { applyTextEdit, computeDiffShrinkWarning } from '@/domain/diffEngine';
+import type { ParsedWorldbookEntryBlock } from '@/domain/outputParsers';
 import { isReadResultFoldedInContext } from '@/domain/promptAssembler';
+import { BINDING_KIND_LABELS, BUILTIN_CARD_PROFILE_ID } from '@/domain/taskProfiles';
 import type { ActiveQuickPromptChip, WorkbenchStore } from '@/state/workbenchStore';
 import ContextOverflowPanel from './ContextOverflowPanel.vue';
 import MessageItem from './MessageItem.vue';
@@ -18,6 +20,9 @@ const QuickPromptManagerModal = defineAsyncComponent(
 const BlueprintsPane = defineAsyncComponent(
   () => import('./BlueprintsPane.vue'),
 );
+const AssetExcerptModal = defineAsyncComponent(
+  () => import('./AssetExcerptModal.vue'),
+);
 
 const props = defineProps<{
   store: WorkbenchStore;
@@ -31,21 +36,133 @@ const emit = defineEmits<{
   (e: 'open-manuals-tab'): void;
   (e: 'open-scratchpad-tab'): void;
   (e: 'open-compat-tab'): void;
+  (e: 'open-profiles-tab'): void;
   (e: 'open-diff-tab'): void;
   (e: 'open-assets-tab'): void;
   (e: 'open-card-picker'): void;
+  (e: 'open-standalone-wb-picker', hint?: string): void;
 }>();
 
 const messagesEl = ref<HTMLElement | null>(null);
 const composerEl = ref<HTMLTextAreaElement | null>(null);
 const docFileInputEl = ref<HTMLInputElement | null>(null);
+const imageFileInputEl = ref<HTMLInputElement | null>(null);
 const capsulesStripEl = ref<HTMLElement | null>(null);
 
 const showQuickPromptManager = ref(false);
 const showBlueprintManager = ref(false);
+const showAssetExcerptModal = ref(false);
 
 const isRenamingThread = ref(false);
 const renameDraft = ref('');
+const repairProfileSelection = ref('');
+const repairFeedback = ref<string | null>(null);
+
+const profileState = computed(() => props.store.threadProfileState.value);
+const activeProfile = computed(() => props.store.activeTaskProfile.value);
+const isProfileBlocked = computed(() => profileState.value.status !== 'ok');
+const isCardMode = computed(() => profileState.value.bindingKind === 'character_card');
+const isStandaloneWbMode = computed(
+  () => profileState.value.bindingKind === 'standalone_worldbook',
+);
+const hasLoadedStandaloneWb = computed(
+  () => props.store.standaloneWorldbookAsset.value?.status === 'loaded',
+);
+const currentEnvelopeOptions = computed(() =>
+  props.store.getHostEnvelopeOptions(activeProfile.value),
+);
+
+const newThreadMenuItems = computed<ActionMenuItem[]>(() => {
+  const items: ActionMenuItem[] = props.store.taskProfiles.value.map((p: TaskProfile) => {
+    const icon =
+      p.bindingKind === 'character_card'
+        ? '🃏'
+        : p.bindingKind === 'standalone_worldbook'
+          ? '📚'
+          : '✨';
+    return {
+      id: `new:${p.id}`,
+      label: `${icon} ${p.name}${p.badge ? ` (${p.badge})` : ''}`,
+      title: p.description || BINDING_KIND_LABELS[p.bindingKind],
+    };
+  });
+  items.push({
+    id: 'manage_profiles',
+    label: '⚙️ 管理任务模式…',
+    separatorBefore: true,
+  });
+  return items;
+});
+
+const compatibleRepairProfiles = computed(() => {
+  const targetKind = profileState.value.inferredBindingKind;
+  return props.store.taskProfiles.value.filter((p) => p.bindingKind === targetKind);
+});
+
+watch(
+  compatibleRepairProfiles,
+  (list) => {
+    if (list.length > 0 && !list.some((p) => p.id === repairProfileSelection.value)) {
+      repairProfileSelection.value = list[0].id;
+    } else if (list.length === 0) {
+      repairProfileSelection.value = '';
+    }
+  },
+  { immediate: true },
+);
+
+function formatThreadOptionLabel(thread: ThreadSummary): string {
+  const profId = thread.profileId?.trim() || BUILTIN_CARD_PROFILE_ID;
+  const prof = props.store.taskProfiles.value.find((p) => p.id === profId);
+  const modeTag =
+    profId === BUILTIN_CARD_PROFILE_ID
+      ? ''
+      : prof
+        ? `[${prof.badge || prof.name}] `
+        : '[⚠️模式缺失] ';
+  const assetTag = thread.boundCardName
+    ? `[🃏 ${thread.boundCardName}] `
+    : thread.boundWorldbookName
+      ? `[📚 ${thread.boundWorldbookName}] `
+      : '';
+  return `${modeTag}${assetTag}${thread.title} (${thread.messageCount})`;
+}
+
+function handleNewThreadMenuSelect(id: string): void {
+  if (id === 'manage_profiles') {
+    emit('open-profiles-tab');
+    return;
+  }
+  if (id.startsWith('new:')) {
+    const profileId = id.slice(4);
+    handleCreateThread(profileId);
+  }
+}
+
+async function handleRepairBindProfile(): Promise<void> {
+  if (!repairProfileSelection.value) return;
+  repairFeedback.value = null;
+  const res = await props.store.repairThreadBindProfile(repairProfileSelection.value);
+  if (!res.ok) {
+    repairFeedback.value = res.error ?? '绑定模式失败。';
+  }
+}
+
+async function handleRepairCreateMatchingProfile(): Promise<void> {
+  repairFeedback.value = null;
+  const res = await props.store.repairThreadCreateMatchingProfile();
+  if (!res.ok) {
+    repairFeedback.value = res.error ?? '新建匹配模式失败。';
+  }
+}
+
+async function handleRepairClearConflict(keep: 'card' | 'worldbook' | 'none'): Promise<void> {
+  repairFeedback.value = null;
+  const res = await props.store.repairThreadClearBindingConflict(keep);
+  if (!res.ok) {
+    repairFeedback.value = res.error ?? '清理冲突失败。';
+  }
+}
 
 const isDragOver = ref(false);
 let dragDepth = 0;
@@ -251,12 +368,40 @@ function handleBubbleQuickApply(messageId: string): void {
   });
 }
 
+function isImageFileCandidate(file: File): boolean {
+  if (typeof file.type === 'string' && /^image\//i.test(file.type)) {
+    return true;
+  }
+  return /\.(?:png|jpe?g|webp|gif)$/i.test(file.name ?? '');
+}
+
 function triggerDocFilePicker(): void {
   docFileInputEl.value?.click();
 }
 
+function triggerImageFilePicker(): void {
+  imageFileInputEl.value?.click();
+}
+
 async function ingestSelectedFiles(files: Iterable<File>): Promise<void> {
-  await props.store.ingestAttachments(Array.from(files));
+  const all = Array.from(files);
+  const imageFiles: File[] = [];
+  const docFiles: File[] = [];
+  for (const f of all) {
+    if (isImageFileCandidate(f)) {
+      imageFiles.push(f);
+    } else {
+      docFiles.push(f);
+    }
+  }
+  const tasks: Promise<void>[] = [];
+  if (imageFiles.length > 0) {
+    tasks.push(props.store.ingestPendingImages(imageFiles));
+  }
+  if (docFiles.length > 0) {
+    tasks.push(props.store.ingestAttachments(docFiles));
+  }
+  await Promise.all(tasks);
 }
 
 async function handleDocFileChange(event: Event): Promise<void> {
@@ -266,6 +411,37 @@ async function handleDocFileChange(event: Event): Promise<void> {
     await ingestSelectedFiles(files);
   }
   input.value = '';
+}
+
+async function handleImageFileChange(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const files = input.files;
+  if (files && files.length > 0) {
+    await props.store.ingestPendingImages(files);
+  }
+  input.value = '';
+}
+
+async function handleComposerPaste(event: ClipboardEvent): Promise<void> {
+  const clipboard = event.clipboardData;
+  if (!clipboard) return;
+  const pastedImages: File[] = [];
+  if (clipboard.items && clipboard.items.length > 0) {
+    for (const item of Array.from(clipboard.items)) {
+      if (item.kind === 'file' && /^image\//i.test(item.type)) {
+        const file = item.getAsFile();
+        if (file) pastedImages.push(file);
+      }
+    }
+  } else if (clipboard.files && clipboard.files.length > 0) {
+    for (const file of Array.from(clipboard.files)) {
+      if (isImageFileCandidate(file)) pastedImages.push(file);
+    }
+  }
+  if (pastedImages.length > 0) {
+    event.preventDefault();
+    await props.store.ingestPendingImages(pastedImages);
+  }
 }
 
 function hasFileTransfer(event: DragEvent): boolean {
@@ -366,9 +542,9 @@ function handleSelectThread(event: Event): void {
   });
 }
 
-function handleCreateThread(): void {
+function handleCreateThread(profileId?: string): void {
   runGuarded(async () => {
-    await props.store.createThread();
+    await props.store.createThread(undefined, profileId ? { profileId } : undefined);
     composerEl.value?.focus();
   });
 }
@@ -381,13 +557,16 @@ async function handleDeleteThread(): Promise<void> {
 async function handleSend(): Promise<void> {
   const hasPayload =
     Boolean(props.store.draftInput.value.trim()) ||
-    props.store.pendingAttachments.value.length > 0;
+    props.store.pendingAttachments.value.length > 0 ||
+    props.store.pendingImages.value.length > 0;
   if (
     props.store.isGenerating.value ||
     props.store.isWritingAsset.value ||
     props.store.threadReadError.value !== null ||
+    isProfileBlocked.value ||
     Boolean(props.store.boundAssetBlockReason.value) ||
     isParsingAttachment.value ||
+    props.store.isProcessingImages.value ||
     !hasPayload
   ) {
     return;
@@ -421,6 +600,10 @@ watch(
 
 onMounted(() => {
   syncComposerHeight();
+});
+
+onBeforeUnmount(() => {
+  props.store.abortActiveImageIngest();
 });
 
 function handleComposerKeydown(event: KeyboardEvent): void {
@@ -458,6 +641,7 @@ const overflowMenuItems = computed<ActionMenuItem[]>(() =>
         props.store.isWritingAsset.value ||
         !props.store.generationAvailable.value ||
         props.store.threadReadError.value !== null ||
+        isProfileBlocked.value ||
         Boolean(props.store.boundAssetBlockReason.value)),
   })),
 );
@@ -484,6 +668,7 @@ async function handleQuickPromptClick(chip: ActiveQuickPromptChip): Promise<void
       props.store.isGenerating.value ||
       props.store.isWritingAsset.value ||
       props.store.threadReadError.value !== null ||
+      isProfileBlocked.value ||
       Boolean(props.store.boundAssetBlockReason.value) ||
       !props.store.generationAvailable.value
     ) {
@@ -514,6 +699,49 @@ function handleQuickFill(
   content: string,
 ): void {
   props.store.requestQuickFill(target, content);
+  emit('open-assets-tab');
+}
+
+function handleStageLocalWorldbookProposal(
+  messageId: string,
+  block: ParsedWorldbookEntryBlock,
+): void {
+  const res = props.store.stageLocalWorldbookProposal({
+    sourceMessageId: messageId,
+    block,
+  });
+  if (res.status === 'staged') {
+    bubbleApplyFeedback[messageId] = {
+      type: 'info',
+      text: `已在本地零请求转为世界书写入提案「${block.title}」（已加入待审队列）。`,
+    };
+  } else if (res.status === 'duplicate') {
+    bubbleApplyFeedback[messageId] = {
+      type: 'info',
+      text:
+        res.existingStatus === 'applied'
+          ? `条目「${block.title}」的提案已应用，未重复入队。`
+          : `条目「${block.title}」已在待审队列中，未重复入队。`,
+    };
+  } else if (res.status === 'need_worldbook') {
+    emit(
+      'open-standalone-wb-picker',
+      `请先选择或新建目标独立世界书，随后再将条目「${block.title}」转为写入提案（取消选书不会暂存任何提案）。`,
+    );
+  } else {
+    bubbleApplyFeedback[messageId] = {
+      type: 'danger',
+      text: res.error,
+    };
+  }
+}
+
+function handleQuickFillWorldbookEntry(block: ParsedWorldbookEntryBlock): void {
+  if (isStandaloneWbMode.value && !hasLoadedStandaloneWb.value) {
+    emit('open-standalone-wb-picker', `请先选择或新建目标独立世界书后再填入条目「${block.title}」。`);
+    return;
+  }
+  props.store.requestQuickFillWorldbookEntry(block.fields, block.title);
   emit('open-assets-tab');
 }
 
@@ -569,7 +797,7 @@ defineExpose({
           class="st-cw-select st-cw-thread-select"
           :value="store.threadsIndex.activeThreadId ?? store.activeThread.value.id"
           :disabled="store.isWritingAsset.value"
-          aria-label="切换写卡对话线程"
+          aria-label="切换对话线程"
           @change="handleSelectThread"
         >
           <option
@@ -577,19 +805,29 @@ defineExpose({
             :key="thread.id"
             :value="thread.id"
           >
-            {{ thread.boundCardName ? `[🃏 ${thread.boundCardName}] ` : '' }}{{ thread.title }} ({{ thread.messageCount }})
+            {{ formatThreadOptionLabel(thread) }}
           </option>
         </select>
 
         <button
           type="button"
-          class="st-cw-btn st-cw-btn--sm"
-          title="新建未绑卡自由脑暴对话"
-          :disabled="store.isWritingAsset.value"
-          @click="handleCreateThread"
+          class="st-cw-badge st-cw-clickable"
+          :class="isProfileBlocked ? 'st-cw-badge--danger' : 'st-cw-badge--accent'"
+          :title="activeProfile?.description || '点击打开任务模式管理'"
+          @click="emit('open-profiles-tab')"
         >
-          + 新建
+          {{ activeProfile ? (activeProfile.badge || activeProfile.name) : '⚠️ 模式异常' }}
         </button>
+
+        <ActionMenu
+          :items="newThreadMenuItems"
+          trigger-label="+ 新建 ▾"
+          trigger-class="st-cw-btn st-cw-btn--sm"
+          trigger-title="选择任务模式新建对话"
+          aria-label="按模式新建对话"
+          :disabled="store.isWritingAsset.value"
+          @select="handleNewThreadMenuSelect"
+        />
         <button
           type="button"
           class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
@@ -623,6 +861,86 @@ defineExpose({
       <NoticeStack :items="chatNotices" :max-visible="2" compact />
     </div>
 
+    <!-- Phase 7A: Missing / Conflicted Task Profile Read-Only Protection Banner (§2.2) -->
+    <div
+      v-if="isProfileBlocked && store.threadReadError.value === null"
+      class="st-cw-banner st-cw-banner--warn st-cw-banner--col st-cw-profile-repair-banner"
+      role="alert"
+    >
+      <span>⚠️ {{ profileState.blockReason }}</span>
+      <span v-if="repairFeedback" class="st-cw-text-xs st-cw-text-danger">
+        {{ repairFeedback }}
+      </span>
+      <div class="st-cw-toolbar-row">
+        <template v-if="profileState.status === 'missing_profile'">
+          <select
+            v-if="compatibleRepairProfiles.length > 0"
+            v-model="repairProfileSelection"
+            class="st-cw-select"
+            aria-label="选择匹配的模式"
+          >
+            <option
+              v-for="p in compatibleRepairProfiles"
+              :key="p.id"
+              :value="p.id"
+            >
+              {{ p.name }} ({{ BINDING_KIND_LABELS[p.bindingKind] }})
+            </option>
+          </select>
+          <button
+            v-if="compatibleRepairProfiles.length > 0"
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+            :disabled="store.isGenerating.value || store.isWritingAsset.value"
+            @click="handleRepairBindProfile"
+          >
+            绑定选中模式
+          </button>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :disabled="store.isGenerating.value || store.isWritingAsset.value"
+            @click="handleRepairCreateMatchingProfile"
+          >
+            + 新建匹配模式并绑定
+          </button>
+        </template>
+        <template v-else-if="profileState.status === 'binding_conflict'">
+          <button
+            v-if="store.activeThread.value.boundCard?.avatar && store.activeThread.value.boundWorldbookName"
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            @click="handleRepairClearConflict('card')"
+          >
+            保留角色卡绑定
+          </button>
+          <button
+            v-if="store.activeThread.value.boundCard?.avatar && store.activeThread.value.boundWorldbookName"
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            @click="handleRepairClearConflict('worldbook')"
+          >
+            保留独立世界书绑定
+          </button>
+          <button
+            v-if="store.activeThread.value.boundCard?.avatar || store.activeThread.value.boundWorldbookName"
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            @click="handleRepairClearConflict('none')"
+          >
+            清除冲突绑定
+          </button>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+            @click="emit('open-profiles-tab')"
+          >
+            前往设置修正模式 →
+          </button>
+        </template>
+      </div>
+    </div>
+
     <!-- Single-Thread Read Error Isolation -->
     <div v-if="store.threadReadError.value" class="st-cw-empty-state">
       <h3>当前对话读取失败</h3>
@@ -644,17 +962,58 @@ defineExpose({
           type="button"
           class="st-cw-btn"
           :disabled="store.isWritingAsset.value"
-          @click="handleCreateThread"
+          @click="handleCreateThread()"
         >
           + 新建对话
         </button>
       </div>
     </div>
 
-    <!-- Messages Stream / 3-Step Onboarding Card (§2) -->
+    <!-- Messages Stream / Profile Welcome Card / 3-Step Onboarding Card -->
     <div v-else ref="messagesEl" class="st-cw-messages">
+      <!-- Local Zero-Token Mode Welcome Card (never sent to model) -->
       <div
-        v-if="store.activeThread.value.messages.length === 0"
+        v-if="activeProfile?.greeting && activeProfile.greeting.trim()"
+        class="st-cw-welcome-card"
+      >
+        <div class="st-cw-welcome-card-head">
+          <strong>{{ activeProfile.name }}</strong>
+          <span class="st-cw-badge">本地引导 · 零 Token</span>
+          <span
+            v-if="!profileState.inheritGlobalCardContext"
+            class="st-cw-badge st-cw-badge--success"
+          >
+            已隔离全局写卡上下文
+          </span>
+        </div>
+        <p class="st-cw-text-xs st-cw-text-secondary st-cw-pre-wrap">{{ activeProfile.greeting }}</p>
+        <div v-if="store.activeThread.value.messages.length === 0" class="st-cw-onboarding-sources st-cw-mt-xs">
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            @click="emit('open-preset-tab')"
+          >
+            预设：已选 {{ store.retainedPresetEntryCount.value }} 条 →
+          </button>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            @click="emit('open-compat-tab')"
+          >
+            兼容级别：{{ COMPAT_LABELS[store.activeCompatLevel.value] }} →
+          </button>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            @click="emit('open-profiles-tab')"
+          >
+            编辑本模式指令 →
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="store.activeThread.value.messages.length === 0 && isCardMode && !activeProfile?.greeting"
         class="st-cw-onboarding"
       >
         <h3 class="st-cw-onboarding-title">
@@ -747,10 +1106,18 @@ defineExpose({
         :is-busy="
           store.isGenerating.value ||
           store.isWritingAsset.value ||
+          isProfileBlocked ||
           Boolean(store.boundAssetBlockReason.value)
         "
-        :has-bound-card="Boolean(store.boundAsset.value)"
+        :has-bound-card="isCardMode && Boolean(store.boundAsset.value)"
+        :has-bound-standalone-worldbook="isStandaloneWbMode && hasLoadedStandaloneWb"
+        :binding-kind="profileState.bindingKind"
+        :can-organize-patch="profileState.effectiveProtocolPolicy === 'card_full'"
+        :output-parser-id="activeProfile?.outputParserId ?? 'none'"
+        :envelope-options="currentEnvelopeOptions"
+        :assistant-label="activeProfile && activeProfile.id !== BUILTIN_CARD_PROFILE_ID ? activeProfile.name : '写卡助手'"
         :is-read-folded="msg.kind === 'read_result' ? isMessageReadFolded(msgIndex) : false"
+        :has-live-images="store.hasLiveTurnImagesForMessage(msg.id)"
         :linked-diff="linkedDiffByMessageId[msg.id] ?? null"
         :bubble-apply-status="bubbleApplyFeedback[msg.id] ?? null"
         @edit="(id, content) => store.editMessage(id, content)"
@@ -763,6 +1130,8 @@ defineExpose({
         @pin="handlePinMessage"
         @organize-patch="handleOrganizePatch"
         @quick-fill="handleQuickFill"
+        @stage-local-wb-proposal="handleStageLocalWorldbookProposal"
+        @quick-fill-wb-entry="handleQuickFillWorldbookEntry"
         @open-diff-tab="emit('open-diff-tab')"
       />
     </div>
@@ -772,17 +1141,20 @@ defineExpose({
       <!-- Layer 1: Unified Mode + Blueprint + Attachment Toolbar -->
       <div class="st-cw-composer-tools">
         <div
-          v-if="store.boundAsset.value"
+          v-if="
+            (isCardMode && store.boundAsset.value && profileState.effectiveProtocolPolicy === 'card_full') ||
+            (isStandaloneWbMode && hasLoadedStandaloneWb && profileState.effectiveProtocolPolicy === 'worldbook_only')
+          "
           class="st-cw-mode-toggle"
           role="group"
-          aria-label="写卡协作模式"
+          aria-label="协作模式"
         >
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm"
             :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'brainstorm' }"
             :disabled="store.isGenerating.value"
-            title="讨论模式：AI 仅查阅设定与脑暴构思，不会输出改卡补丁"
+            title="讨论模式：AI 仅查阅设定与脑暴构思，不会输出修改补丁"
             @click="store.setAuthoringMode('brainstorm')"
           >
             💭 讨论
@@ -792,14 +1164,14 @@ defineExpose({
             class="st-cw-btn st-cw-btn--sm"
             :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'patch' }"
             :disabled="store.isGenerating.value"
-            title="改卡模式：AI 可输出结构化改卡提案，进入右侧「提案」等你审阅确认后再写入"
+            title="提案模式：AI 可输出结构化提案，进入右侧「提案」等你审阅确认后再写入"
             @click="store.setAuthoringMode('patch')"
           >
-            🛠️ 改卡
+            {{ isStandaloneWbMode ? '🛠️ 提案' : '🛠️ 改卡' }}
           </button>
         </div>
 
-        <div class="st-cw-blueprint-picker">
+        <div v-if="profileState.inheritGlobalCardContext" class="st-cw-blueprint-picker">
           <label class="st-cw-sr-only" for="st_cw_thread_blueprint">挂载经验配方</label>
           <select
             id="st_cw_thread_blueprint"
@@ -831,6 +1203,43 @@ defineExpose({
         <button
           type="button"
           class="st-cw-btn st-cw-btn--sm"
+          :disabled="store.threadReadError.value !== null || isProfileBlocked"
+          title="从酒馆任意角色卡或世界书按需摘取只读文本作为本轮参考附件（不改变会话绑定，不执行内部宏或协议）"
+          @click="showAssetExcerptModal = true"
+        >
+          📚 摘取酒馆素材
+        </button>
+
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm"
+          :disabled="
+            store.isProcessingImages.value ||
+            store.pendingImages.value.length >= 4 ||
+            store.threadReadError.value !== null ||
+            isProfileBlocked
+          "
+          title="单轮即焚识图（最多 4 张，支持粘贴/拖入/选择，仅本轮内存生效，不落盘写入历史或备份）"
+          @click="triggerImageFilePicker"
+        >
+          {{
+            store.isProcessingImages.value
+              ? '转码中…'
+              : `🖼️ 图片${store.pendingImages.value.length > 0 ? ` (${store.pendingImages.value.length}/4)` : ''}`
+          }}
+        </button>
+        <input
+          ref="imageFileInputEl"
+          type="file"
+          multiple
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          class="st-cw-sr-only"
+          @change="handleImageFileChange"
+        />
+
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm"
           :disabled="isParsingAttachment || store.threadReadError.value !== null"
           title="选择或拖入 .txt / .md / .csv / .docx：浏览器本地自动识别中文编码并抽取为纯文本插槽发送（非酒馆多模态附件，不会被脚本破坏）"
           @click="triggerDocFilePicker"
@@ -847,13 +1256,83 @@ defineExpose({
         />
 
         <button
-          v-if="store.boundAsset.value && store.pendingDiffCount.value > 0"
+          v-if="profileState.visibleRightTabs.has('diff') && store.pendingDiffCount.value > 0"
           type="button"
           class="st-cw-badge st-cw-badge--success st-cw-clickable st-cw-ml-auto"
           @click="emit('open-diff-tab')"
         >
           ⚖️ 待审提案 ({{ store.pendingDiffCount.value }}) →
         </button>
+      </div>
+
+      <!-- Phase 7C (§5.1): Explicit confirmation when regenerating/continuing a turn whose ephemeral images were released -->
+      <div
+        v-if="store.pendingReleasedImageConfirm.value"
+        class="st-cw-banner st-cw-banner--warn st-cw-banner--col"
+      >
+        <span>
+          ⚠️ 原轮次附加的 {{ store.pendingReleasedImageConfirm.value.imageCount }} 张内存图片（{{ store.pendingReleasedImageConfirm.value.fileNames.join('、') }}）已释放，无法随本次{{ store.pendingReleasedImageConfirm.value.actionKind === 'continue' ? '续写' : '重新生成' }}发送。请重新附图发送新消息，或确认改按纯文本执行（将覆盖原回复）。
+        </span>
+        <div class="st-cw-toolbar-row">
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm st-cw-btn--primary"
+            :disabled="store.isGenerating.value"
+            @click="store.confirmReleasedImageAction()"
+          >
+            确认改按纯文本执行
+          </button>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            @click="store.cancelReleasedImageAction()"
+          >
+            取消
+          </button>
+        </div>
+      </div>
+
+      <div v-if="store.imageAttachError.value" class="st-cw-banner st-cw-banner--danger">
+        <span>图片附件错误：{{ store.imageAttachError.value }}</span>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+          @click="store.imageAttachError.value = null"
+        >
+          ✕
+        </button>
+      </div>
+
+      <div v-if="store.pendingImages.value.length > 0" class="st-cw-pending-images">
+        <div
+          v-for="img in store.pendingImages.value"
+          :key="img.meta.id"
+          class="st-cw-image-thumb-card"
+          :title="`${img.meta.fileName} · ${img.meta.width}×${img.meta.height} · ${(img.meta.bytes / 1024).toFixed(1)} KB · ~${img.meta.estimatedTokens} tok（仅本轮内存即焚）`"
+        >
+          <img
+            :src="img.dataUrl"
+            :alt="img.meta.fileName"
+            class="st-cw-image-thumb-preview"
+          />
+          <div class="st-cw-image-thumb-info">
+            <span class="st-cw-image-thumb-name">{{ img.meta.fileName }}</span>
+            <small class="st-cw-text-muted">
+              {{ img.meta.width }}×{{ img.meta.height }} · {{ (img.meta.bytes / 1024).toFixed(0) }} KB · ~{{ img.meta.estimatedTokens }} tok
+            </small>
+          </div>
+          <button
+            type="button"
+            class="st-cw-chip-remove"
+            aria-label="移除该待发图片"
+            @click="store.removePendingImage(img.meta.id)"
+          >
+            ✕
+          </button>
+        </div>
+        <span class="st-cw-text-xs st-cw-text-muted st-cw-self-center">
+          单轮即焚（{{ store.pendingImages.value.length }}/4）· 不落盘
+        </span>
       </div>
 
       <div v-if="attachmentError" class="st-cw-banner st-cw-banner--danger">
@@ -906,6 +1385,7 @@ defineExpose({
                 store.isWritingAsset.value ||
                 !store.generationAvailable.value ||
                 store.threadReadError.value !== null ||
+                isProfileBlocked ||
                 Boolean(store.boundAssetBlockReason.value))
             "
             :title="`[${chip.packName}] ${chip.action === 'send' ? '点击立即发送' : '点击填入输入框（确认后再发）'}\n${chip.prompt}`"
@@ -947,14 +1427,21 @@ defineExpose({
           v-model="store.draftInput.value"
           class="st-cw-textarea st-cw-composer-input"
           rows="1"
-          :disabled="store.threadReadError.value !== null"
+          :disabled="store.threadReadError.value !== null || isProfileBlocked"
           :placeholder="
-            store.boundAsset.value && store.authoringMode.value === 'patch'
-              ? '输入改卡需求，生成提案供审阅…（Ctrl/Cmd + Enter 发送）'
-              : '输入角色灵感或修改需求…（Ctrl/Cmd + Enter 发送）'
+            isProfileBlocked
+              ? '当前会话处于模式只读保护态，请先在上方修复模式绑定…'
+              : profileState.bindingKind === 'unbound'
+                ? '输入提示词或任务需求…（Ctrl/Cmd + Enter 发送）'
+                : profileState.bindingKind === 'standalone_worldbook'
+                  ? '输入世界书设定素材或提炼需求…（Ctrl/Cmd + Enter 发送）'
+                  : store.boundAsset.value && store.authoringMode.value === 'patch'
+                    ? '输入改卡需求，生成提案供审阅…（Ctrl/Cmd + Enter 发送）'
+                    : '输入角色灵感或修改需求…（Ctrl/Cmd + Enter 发送）'
           "
           @input="syncComposerHeight"
           @keydown="handleComposerKeydown"
+          @paste="handleComposerPaste"
         />
 
         <div class="st-cw-composer-actions">
@@ -972,10 +1459,14 @@ defineExpose({
             class="st-cw-btn st-cw-btn--primary st-cw-composer-send-btn"
             :disabled="
               isParsingAttachment ||
-              (!store.draftInput.value.trim() && store.pendingAttachments.value.length === 0) ||
+              store.isProcessingImages.value ||
+              (!store.draftInput.value.trim() &&
+                store.pendingAttachments.value.length === 0 &&
+                store.pendingImages.value.length === 0) ||
               !store.generationAvailable.value ||
               store.isWritingAsset.value ||
               store.threadReadError.value !== null ||
+              isProfileBlocked ||
               Boolean(store.boundAssetBlockReason.value)
             "
             @click="handleSend"
@@ -999,6 +1490,14 @@ defineExpose({
       :open="showQuickPromptManager"
       :store="store"
       @close="showQuickPromptManager = false"
+    />
+
+    <!-- Phase 7B: Read-Only Host Asset Excerpt Modal (Lazy-loaded) -->
+    <AssetExcerptModal
+      v-if="showAssetExcerptModal"
+      :open="showAssetExcerptModal"
+      :store="store"
+      @close="showAssetExcerptModal = false"
     />
 
     <!-- Authoring Blueprints Quick Manager Modal -->

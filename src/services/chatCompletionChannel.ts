@@ -1,12 +1,62 @@
 import type {
+  ChatCompletionContentPart,
   ChatCompletionExtractedData,
+  ChatCompletionOutboundPayload,
   ChatCompletionPayload,
   ChatCompletionStreamFactory,
+  ChatCompletionWireMessage,
+  EphemeralTurnImage,
+  PromptRole,
   RolePrompt,
   SillyTavernContext,
   StopStringPolicy,
 } from '@/types';
+import { stripImageAnchorToken } from '@/domain/promptPipeline';
 import { getHostContext } from './hostContext';
+
+const IMAGE_ONLY_FALLBACK_TEXT = '请查看我附加的图片。';
+
+export type ImageHydrationErrorCode =
+  | 'anchor_missing'
+  | 'anchor_duplicated'
+  | 'invalid_role'
+  | 'capability_lost'
+  | 'multimodal_prefill_400';
+
+export class ImageHydrationError extends Error {
+  public readonly code: ImageHydrationErrorCode;
+  public readonly preDispatch: boolean;
+
+  constructor(code: ImageHydrationErrorCode, message: string, preDispatch = true) {
+    super(message);
+    this.name = 'ImageHydrationError';
+    this.code = code;
+    this.preDispatch = preDispatch;
+  }
+}
+
+export function isImageHydrationError(err: unknown): err is ImageHydrationError {
+  return err instanceof ImageHydrationError;
+}
+
+export function isPreDispatchAbortError(err: unknown): err is ImageHydrationError {
+  return err instanceof ImageHydrationError && err.preDispatch === true;
+}
+
+export function isMultimodalPrefill400Error(err: unknown): err is ImageHydrationError {
+  return err instanceof ImageHydrationError && err.code === 'multimodal_prefill_400';
+}
+
+export interface ChannelImageHydrationRequest {
+  anchorToken: string;
+  images: readonly EphemeralTurnImage[];
+  onHydrationResult?: (result: {
+    status: 'hydrated' | 'failed';
+    targetRole?: PromptRole;
+    targetIndex?: number;
+    failureReason?: string;
+  }) => void;
+}
 
 export interface ChannelCapability {
   available: boolean;
@@ -36,6 +86,10 @@ export interface ChannelGenerateRequest {
     payload: ChatCompletionPayload,
     signal: AbortSignal,
   ) => Promise<ChatCompletionPayload>;
+  /** Phase 7C (§5.2): Final single-exit post-hook Fail-Closed multimodal image hydration */
+  imageHydration?: ChannelImageHydrationRequest;
+  /** Phase 7C: Fired strictly AFTER hooks, capability re-check, and Fail-Closed hydration pass (right before `sendRequest`) */
+  onBeforeNetworkDispatch?: (sanitizedFinalPrompts: RolePrompt[]) => void;
 }
 
 export interface ChannelGenerateResult {
@@ -121,6 +175,29 @@ function parsePositiveInt(value: unknown): number | null {
     if (Number.isFinite(n) && n > 0) return Math.floor(n);
   }
   return null;
+}
+
+function countLiteralOccurrences(text: string, needle: string): number {
+  if (!needle || !text) return 0;
+  let count = 0;
+  let pos = 0;
+  while (true) {
+    const idx = text.indexOf(needle, pos);
+    if (idx === -1) break;
+    count++;
+    pos = idx + needle.length;
+  }
+  return count;
+}
+
+function looksLikeHttp400Error(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    if (rec.status === 400 || rec.statusCode === 400) return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b400\b|bad\s*request|invalid_argument/i.test(msg);
 }
 
 /**
@@ -236,6 +313,8 @@ export class ChatCompletionChannel {
       stopStringPolicy = 'strip',
       beforeBuildPayload,
       beforeSendPayload,
+      imageHydration,
+      onBeforeNetworkDispatch,
     } = request;
 
     if (signal.aborted) {
@@ -312,12 +391,136 @@ export class ChatCompletionChannel {
       }
     }
 
+    // Phase 7C (§5.2): Re-verify Chat Completion capability right before `sendRequest`
+    // so an async host connection switch during hooks fails closed with 0 network requests!
+    const preDispatchCap = this.checkCapability();
+    if (!preDispatchCap.available) {
+      const reason =
+        preDispatchCap.reason ??
+        '发送前检测到宿主连接已切离 Chat Completion 模式，已中止发送并保留草稿（0 次网络请求）。';
+      imageHydration?.onHydrationResult?.({ status: 'failed', failureReason: reason });
+      throw new ImageHydrationError('capability_lost', reason, true);
+    }
+
+    const activeService = this.getContextFn()!.ChatCompletionService!;
+    const rawMessages = Array.isArray(payload.messages) ? payload.messages : [];
+    let outboundPayload: ChatCompletionPayload | ChatCompletionOutboundPayload = payload;
+    let sanitizedFinalPrompts: RolePrompt[] = rawMessages.map((m) => ({
+      role: m.role,
+      content:
+        typeof m.content === 'string'
+          ? stripImageAnchorToken(m.content, imageHydration?.anchorToken)
+          : '',
+    }));
+
+    // Phase 7C (§5.2): Single-exit post-hook Fail-Closed multimodal hydration for ALL compat levels
+    if (imageHydration && imageHydration.images.length > 0) {
+      const { anchorToken, images, onHydrationResult } = imageHydration;
+      let totalOccurrences = 0;
+      let matchedIndex = -1;
+
+      for (let i = 0; i < rawMessages.length; i++) {
+        const msg = rawMessages[i];
+        if (!msg || typeof msg.content !== 'string') {
+          const reason =
+            '多模态图片水合校验失败：发送前消息内容结构被外部脚本破坏（非纯字符串），已中止发送（0 次网络请求）并保留草稿。建议切换兼容级别为「标准」或检查预设脚本。';
+          onHydrationResult?.({ status: 'failed', failureReason: reason });
+          throw new ImageHydrationError('anchor_missing', reason, true);
+        }
+        const occ = countLiteralOccurrences(msg.content, anchorToken);
+        if (occ > 0) {
+          totalOccurrences += occ;
+          if (matchedIndex === -1) {
+            matchedIndex = i;
+          }
+        }
+      }
+
+      if (totalOccurrences === 0 || matchedIndex < 0) {
+        const reason =
+          '多模态图片水合校验失败：图片锚点在发送前丢失（可能被宿主钩子或预设脚本移除/改写），已中止发送（0 次网络请求）并保留输入框草稿与图片。建议将本对话兼容级别切换为「标准」、检查预设脚本，或移除图片改发纯文本。';
+        onHydrationResult?.({ status: 'failed', failureReason: reason });
+        throw new ImageHydrationError('anchor_missing', reason, true);
+      }
+
+      if (totalOccurrences > 1) {
+        const reason = `多模态图片水合校验失败：图片锚点在发送前被复制出 ${totalOccurrences} 份，已中止发送（0 次网络请求）并保留输入框草稿与图片。建议将本对话兼容级别切换为「标准」、检查预设脚本，或移除图片改发纯文本。`;
+        onHydrationResult?.({ status: 'failed', failureReason: reason });
+        throw new ImageHydrationError('anchor_duplicated', reason, true);
+      }
+
+      const matchedMsg = rawMessages[matchedIndex];
+      if (matchedMsg.role !== 'user') {
+        const reason = `多模态图片水合校验失败：附图目标消息的角色在发送前被修改为「${matchedMsg.role}」（必须为 user），已中止发送（0 次网络请求）并保留输入框草稿与图片。建议将本对话兼容级别切换为「标准」或检查预设脚本。`;
+        onHydrationResult?.({ status: 'failed', failureReason: reason });
+        throw new ImageHydrationError('invalid_role', reason, true);
+      }
+
+      const cleanText = stripImageAnchorToken(matchedMsg.content, anchorToken);
+      const parts: ChatCompletionContentPart[] = [
+        {
+          type: 'text',
+          text: cleanText.trim().length > 0 ? cleanText : IMAGE_ONLY_FALLBACK_TEXT,
+        },
+        ...images.map(
+          (img): ChatCompletionContentPart => ({
+            type: 'image_url',
+            image_url: { url: img.dataUrl },
+          }),
+        ),
+      ];
+
+      const wireMessages: ChatCompletionWireMessage[] = rawMessages.map((m, idx) =>
+        idx === matchedIndex
+          ? { role: 'user', content: parts }
+          : { role: m.role, content: m.content },
+      );
+
+      outboundPayload = {
+        ...payload,
+        messages: wireMessages,
+      };
+      sanitizedFinalPrompts = rawMessages.map((m, idx) => ({
+        role: m.role,
+        content: idx === matchedIndex ? (cleanText.trim().length > 0 ? cleanText : IMAGE_ONLY_FALLBACK_TEXT) : m.content,
+      }));
+      onHydrationResult?.({
+        status: 'hydrated',
+        targetRole: 'user',
+        targetIndex: matchedIndex,
+      });
+    }
+
+    onBeforeNetworkDispatch?.(sanitizedFinalPrompts);
+
+    const hasTrailingAssistantPrefill =
+      outboundPayload.messages.length > 0 &&
+      outboundPayload.messages[outboundPayload.messages.length - 1]?.role === 'assistant';
+
     let response: ChatCompletionExtractedData | ChatCompletionStreamFactory;
     try {
-      response = await service.sendRequest(payload, shouldStream, signal);
+      // SillyTavern's untyped JS ChatCompletionService natively forwards OpenAI multimodal content part arrays
+      response = await activeService.sendRequest(
+        outboundPayload as unknown as ChatCompletionPayload,
+        shouldStream,
+        signal,
+      );
     } catch (err) {
       if (signal.aborted) {
         return { content: '', reasoning: '', aborted: true };
+      }
+      if (
+        imageHydration &&
+        imageHydration.images.length > 0 &&
+        hasTrailingAssistantPrefill &&
+        looksLikeHttp400Error(err)
+      ) {
+        const rawErr = err instanceof Error ? err.message : String(err);
+        throw new ImageHydrationError(
+          'multimodal_prefill_400',
+          `上游接口返回 HTTP 400：当前请求同时包含多模态附图与末尾 assistant 预填充消息（Gemini / Vertex 等接口可能拒绝该组合）。已保留你的草稿与图片，建议在预设中移除末尾预填充或启用预填桥接后重试。原始报错：${rawErr}`,
+          false,
+        );
       }
       throw err;
     }

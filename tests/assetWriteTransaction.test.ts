@@ -496,14 +496,19 @@ describe('AssetWriteTransaction — op-level conflict detection, partial failure
     expect(blocked.conflicts[0].reason).toContain('WB_2');
     expect(h.diskWorldbooks.get('WB_2')!.entries['0'].content).toBe('Content 0');
 
-    // Explicit force-overwrite allows applying to current WB_2
+    // Stage 7.0 P1-A: Identity mismatch (WB_1 vs WB_2) is non-overridable — even explicit
+    // forceOverwriteConflictIds MUST still block and leave WB_2 completely untouched!
     const forced = await h.tx.executeOps({
       avatar: 'Alice.png',
       items: parsed.stagedItems,
       forceOverwriteConflictIds: new Set([parsed.stagedItems[0].id]),
     });
-    expect(forced.status).toBe('ok');
-    expect(h.diskWorldbooks.get('WB_2')!.entries['0'].content).toBe('Should not silently land in WB_2');
+    expect(forced.status).toBe('conflict');
+    if (forced.status === 'conflict') {
+      expect(forced.conflicts[0].nonOverridable).toBe(true);
+      expect(forced.conflicts[0].conflictKind).toBe('identity');
+    }
+    expect(h.diskWorldbooks.get('WB_2')!.entries['0'].content).toBe('Content 0');
 
     // 3. Manual Worldbook editor: untouched comma-regex keyword `["/foo,bar/i"]` & boolean `delayUntilRecursion: true` stay 100% lossless!
     const wbEntry0 = h.diskWorldbooks.get('WB_2')!.entries['0'];
@@ -713,7 +718,7 @@ describe('AssetWriteTransaction — op-level conflict detection, partial failure
     const copyRes = await h.tx.saveAsNewCardCopy({
       sourceAvatar: 'Alice.png',
       newName: 'AliceCopySilentFail',
-      sourceCard: baseDoc!.card,
+      sourceCard: baseDoc!.card!,
       sourceWorldbook: baseDoc!.worldbook,
     });
     expect(copyRes.ok).toBe(false);

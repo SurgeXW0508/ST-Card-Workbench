@@ -8,6 +8,7 @@ import type {
   RawWorldbookEntry,
   RegexScriptData,
   StagingDiffItem,
+  StandaloneWorldbookState,
   TextEditSpec,
   WorkbenchMessage,
 } from '@/types';
@@ -30,10 +31,17 @@ import {
 } from './cardScriptsNormalizer';
 import {
   applyTextEdit,
+  computeWorldbookDeleteEntryFingerprint,
   depthPromptBaseline,
   deepClone,
   findWorldbookEntryKey,
 } from './diffEngine';
+import {
+  scanExecutableProtocolBlocks,
+  type ResponseEnvelopeOptions,
+  type ScannedProtocolBlock,
+  type TextRange,
+} from './responseEnvelope';
 import { generateNonceHex, generateSafeId } from './fingerprint';
 import {
   parseHostRegexString,
@@ -41,9 +49,6 @@ import {
 } from './worldbookDefaults';
 
 // --- Tag Extraction & Fault-Tolerant JSON Repair ---
-
-const CW_READ_REGEX = /<cw_read\b[^>]*>([\s\S]*?)<\/cw_read>/gi;
-const CW_PATCH_REGEX = /<cw_patch\b[^>]*>([\s\S]*?)<\/cw_patch>/gi;
 
 const ALLOWED_CARD_FIELDS = new Set<EditableCardField>([
   'name',
@@ -198,6 +203,10 @@ export interface ParsedProtocolOutput {
   readErrors: string[];
   patchErrors: string[];
   brainstormPatchBlocked: boolean;
+  /** Raw-coordinate `[rawStart, rawEnd]` spans of closed `<cw_read>` blocks found in this pass */
+  closedReadRanges?: TextRange[];
+  /** Raw-coordinate `[rawStart, rawEnd]` spans of closed `<cw_patch>` blocks found in this pass */
+  closedPatchRanges?: TextRange[];
 }
 
 export interface ExecuteReadOptions {
@@ -208,6 +217,8 @@ export interface ExecuteReadOptions {
   manualOverrides?: Readonly<Record<string, string>> | null;
   /** Phase 5A: thread messages snapshot for `target="archived_history"` */
   threadMessages?: readonly WorkbenchMessage[];
+  /** Phase 7B: native standalone worldbook target when thread is in `standalone_worldbook` mode */
+  standaloneWorldbook?: StandaloneWorldbookState | null;
 }
 
 export interface ExecuteReadOutcome {
@@ -309,22 +320,22 @@ export function repairAndParseJson(rawText: string): { ok: true; data: unknown }
   }
 }
 
-function extractBlocks(content: string, tag: 'cw_read' | 'cw_patch', processedChars = 0): { blocks: string[]; unclosed: boolean } {
-  const regex = tag === 'cw_read' ? new RegExp(CW_READ_REGEX.source, 'gi') : new RegExp(CW_PATCH_REGEX.source, 'gi');
-  const blocks: string[] = [];
-  let match: RegExpExecArray | null;
-  let lastEnd = 0;
-
-  while ((match = regex.exec(content)) !== null) {
-    if (regex.lastIndex > processedChars) blocks.push(match[1]);
-    lastEnd = regex.lastIndex;
+function isRangeAlreadyProcessed(
+  block: ScannedProtocolBlock,
+  processedRawRanges?: ReadonlyArray<readonly [number, number]>,
+  processedChars = 0,
+): boolean {
+  if (processedRawRanges && processedRawRanges.length > 0) {
+    return processedRawRanges.some(
+      ([prevStart, prevEnd]) =>
+        (block.rawStart === prevStart && block.rawEnd === prevEnd) ||
+        (block.rawStart >= prevStart && block.rawEnd <= prevEnd),
+    );
   }
-
-  const remaining = content.slice(lastEnd);
-  const openTagRegex = new RegExp(`<${tag}\\b[^>]*>`, 'i');
-  const unclosed = openTagRegex.test(remaining);
-
-  return { blocks, unclosed };
+  if (processedChars > 0) {
+    return block.rawEnd <= processedChars;
+  }
+  return false;
 }
 
 function parseTextEdit(raw: unknown): { ok: true; edit: TextEditSpec } | { ok: false; error: string } {
@@ -706,10 +717,192 @@ function sanitizeRegexPatch(
 }
 
 export interface ParseProtocolOptions {
-  /** Ignore completed blocks from an earlier suffix, including applied or dismissed ops. */
+  /** Legacy fallback: ignore completed blocks ending at or before this raw char offset. */
   processedChars?: number;
+  /** Phase 7 (§3.2): exact raw-coordinate `[start, end]` spans of previously closed blocks to skip on continuation. */
+  processedRawRanges?: ReadonlyArray<readonly [number, number]>;
+  /** Phase 7 (§3.1): locked response envelope options (host reasoning tags & profile outerContentTags). */
+  envelopeOptions?: ResponseEnvelopeOptions;
+  /** Phase 7A: Unified capability gate — when false, protocol parsing is completely disabled. */
+  protocolEnabled?: boolean;
+  /** Phase 7A: Whitelist of `<cw_read>` targets allowed by the active TaskProfile & binding state. */
+  allowedReadTargets?: ReadonlySet<CwReadRequest['target']>;
+  /** Phase 7A: Whether `<cw_patch>` may stage card-level operations (default derived from `asset && mode === 'patch'`). */
+  canStageCardPatches?: boolean;
+  /** Phase 7A/7B: Whether `<cw_patch>` may stage worldbook operations (default derived from `asset && mode === 'patch'`). */
+  canStageWorldbookPatches?: boolean;
+  /** Phase 7B: Native standalone worldbook state when parsing `<cw_patch>` in standalone worldbook mode */
+  standaloneWorldbook?: StandaloneWorldbookState | null;
   /** Session-scoped set of manually unlocked protected large script IDs */
   unlockedScriptIds?: ReadonlySet<string>;
+}
+
+function validateAndBuildStandaloneWorldbookDiffItem(
+  rawOp: unknown,
+  idx: number,
+  standaloneWb: StandaloneWorldbookState,
+  sourceMessageId?: string,
+): { item?: StagingDiffItem; error?: string } {
+  if (!isRecord(rawOp) || typeof rawOp.kind !== 'string') {
+    return { error: `ops[${idx}] 缺少有效的 kind 字段` };
+  }
+  const forbidden = checkForbiddenScope(rawOp);
+  if (forbidden) {
+    return { error: `ops[${idx}] ${forbidden}` };
+  }
+  if (standaloneWb.status !== 'loaded' || !standaloneWb.worldbook || !standaloneWb.worldbookName) {
+    return { error: `ops[${idx}] 独立世界书尚未加载就绪，无法构建世界书提案` };
+  }
+
+  const now = Date.now();
+  const customSummary =
+    typeof rawOp.summary === 'string' && rawOp.summary.trim() ? rawOp.summary.trim() : '';
+
+  const makeItem = (op: PatchOperation, fallbackSummary: string): StagingDiffItem => ({
+    id: generateSafeId('diff'),
+    op,
+    targetScope: 'standalone_worldbook',
+    summary: customSummary || fallbackSummary,
+    selected: true,
+    status: 'pending',
+    sourceMessageId,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  switch (rawOp.kind) {
+    case 'worldbook_add': {
+      if (!isRecord(rawOp.fields)) {
+        return { error: `ops[${idx}] worldbook_add 缺少 fields 对象` };
+      }
+      if (typeof rawOp.fields.content !== 'string') {
+        return { error: `ops[${idx}] worldbook_add.fields 缺少字符串 content` };
+      }
+      const sanitized = sanitizeWorldbookFields(rawOp.fields);
+      if (sanitized.error) {
+        return { error: `ops[${idx}] ${sanitized.error}` };
+      }
+      const title =
+        typeof sanitized.fields.comment === 'string' && sanitized.fields.comment.trim()
+          ? sanitized.fields.comment.trim()
+          : '未命名条目';
+      return {
+        item: makeItem(
+          {
+            kind: 'worldbook_add',
+            worldbookName: standaloneWb.worldbookName,
+            fields: {
+              ...sanitized.fields,
+              content: rawOp.fields.content,
+            },
+          },
+          `新增独立世界书条目「${title}」`,
+        ),
+      };
+    }
+
+    case 'worldbook_update': {
+      const uid = rawOp.uid;
+      if (typeof uid !== 'number' || !Number.isInteger(uid)) {
+        return { error: `ops[${idx}] worldbook_update 需要整数 uid` };
+      }
+      const key = findWorldbookEntryKey(standaloneWb.worldbook, uid);
+      if (!key) {
+        return { error: `ops[${idx}] 独立世界书条目 uid=${uid} 不存在` };
+      }
+      const existing = standaloneWb.worldbook.entries[key];
+
+      let sanitizedFields: Partial<RawWorldbookEntry> = {};
+      let liftedContentEditRaw: unknown = rawOp.contentEdit;
+
+      if (rawOp.fields !== undefined) {
+        if (!isRecord(rawOp.fields)) {
+          return { error: `ops[${idx}] worldbook_update.fields 必须是对象` };
+        }
+        const fieldsCopy: Record<string, unknown> = { ...rawOp.fields };
+        if (isRecord(fieldsCopy.content) && liftedContentEditRaw === undefined) {
+          liftedContentEditRaw = fieldsCopy.content;
+          delete fieldsCopy.content;
+        }
+        const sanitized = sanitizeWorldbookFields(fieldsCopy);
+        if (sanitized.error) {
+          return { error: `ops[${idx}] ${sanitized.error}` };
+        }
+        sanitizedFields = sanitized.fields;
+      }
+
+      let contentEdit: TextEditSpec | undefined;
+      if (liftedContentEditRaw !== undefined) {
+        const parsed = parseTextEdit(liftedContentEditRaw);
+        if (!parsed.ok) {
+          return { error: `ops[${idx}] contentEdit: ${parsed.error}` };
+        }
+        const preview = applyTextEdit(existing.content ?? '', parsed.edit);
+        if (!preview.ok) {
+          return { error: `ops[${idx}] 世界书条目 uid=${uid} 正文${preview.error}` };
+        }
+        contentEdit = parsed.edit;
+      }
+
+      if (Object.keys(sanitizedFields).length === 0 && !contentEdit) {
+        return { error: `ops[${idx}] worldbook_update 未包含任何有效修改字段` };
+      }
+
+      const expectedBefore: Partial<RawWorldbookEntry> = {};
+      for (const fieldName of Object.keys(sanitizedFields)) {
+        expectedBefore[fieldName] = deepClone(existing[fieldName]);
+      }
+      if (contentEdit) {
+        expectedBefore.content = existing.content ?? '';
+      }
+
+      return {
+        item: makeItem(
+          {
+            kind: 'worldbook_update',
+            worldbookName: standaloneWb.worldbookName,
+            uid,
+            fields: sanitizedFields,
+            contentEdit,
+            expectedBefore,
+          },
+          `更新独立世界书条目 uid=${uid}「${existing.comment || '未命名'}」`,
+        ),
+      };
+    }
+
+    case 'worldbook_delete': {
+      const uid = rawOp.uid;
+      if (typeof uid !== 'number' || !Number.isInteger(uid)) {
+        return { error: `ops[${idx}] worldbook_delete 需要整数 uid` };
+      }
+      const key = findWorldbookEntryKey(standaloneWb.worldbook, uid);
+      if (!key) {
+        return { error: `ops[${idx}] 待删除世界书条目 uid=${uid} 不存在` };
+      }
+      const existing = standaloneWb.worldbook.entries[key];
+      return {
+        item: makeItem(
+          {
+            kind: 'worldbook_delete',
+            worldbookName: standaloneWb.worldbookName,
+            uid,
+            expectedBefore: {
+              comment: existing.comment,
+              content: existing.content,
+              entryFingerprint: computeWorldbookDeleteEntryFingerprint(existing),
+            },
+          },
+          `删除独立世界书条目 uid=${uid}「${existing.comment || '未命名'}」`,
+        ),
+      };
+    }
+
+    default:
+      return {
+        error: `ops[${idx}] 独立世界书模式不允许执行非世界书操作 kind="${rawOp.kind}"`,
+      };
+  }
 }
 
 function validateAndBuildDiffItem(
@@ -1054,6 +1247,7 @@ function validateAndBuildDiffItem(
             expectedBefore: {
               comment: existing.comment,
               content: existing.content,
+              entryFingerprint: computeWorldbookDeleteEntryFingerprint(existing),
             },
           },
           `删除世界书条目 uid=${uid}「${existing.comment || '未命名'}」`,
@@ -1386,8 +1580,33 @@ export function parseAssistantProtocolContent(
   sourceMessageId?: string,
   options?: ParseProtocolOptions,
 ): ParsedProtocolOutput {
-  const readExtracted = extractBlocks(assistantContent, 'cw_read', options?.processedChars);
-  const patchExtracted = extractBlocks(assistantContent, 'cw_patch', options?.processedChars);
+  if (options?.protocolEnabled === false) {
+    return {
+      hasReadBlocks: false,
+      hasPatchBlocks: false,
+      readRequests: [],
+      stagedItems: [],
+      readErrors: [],
+      patchErrors: [],
+      brainstormPatchBlocked: false,
+      closedReadRanges: [],
+      closedPatchRanges: [],
+    };
+  }
+
+  const scanned = scanExecutableProtocolBlocks(assistantContent, options?.envelopeOptions);
+  const closedReadRanges: TextRange[] = scanned.readBlocks.map((b) => [b.rawStart, b.rawEnd]);
+  const closedPatchRanges: TextRange[] = scanned.patchBlocks.map((b) => [b.rawStart, b.rawEnd]);
+
+  const readBlocks = scanned.readBlocks
+    .filter((b) => !isRangeAlreadyProcessed(b, options?.processedRawRanges, options?.processedChars ?? 0))
+    .map((b) => b.body);
+  const patchBlocks = scanned.patchBlocks
+    .filter((b) => !isRangeAlreadyProcessed(b, options?.processedRawRanges, options?.processedChars ?? 0))
+    .map((b) => b.body);
+
+  const readExtracted = { blocks: readBlocks, unclosed: scanned.unclosedRead };
+  const patchExtracted = { blocks: patchBlocks, unclosed: scanned.unclosedPatch };
 
   const readRequests: CwReadRequest[] = [];
   const readErrors: string[] = [];
@@ -1423,16 +1642,35 @@ export function parseAssistantProtocolContent(
       if (res.error) {
         readErrors.push(res.error);
       } else if (res.request) {
-        readRequests.push(res.request);
+        if (options?.allowedReadTargets && !options.allowedReadTargets.has(res.request.target)) {
+          readErrors.push(`当前模式权限不允许查阅目标 target="${res.request.target}"`);
+        } else {
+          readRequests.push(res.request);
+        }
       }
     });
   }
 
   let brainstormPatchBlocked = false;
   const hasAnyPatch = patchExtracted.blocks.length > 0 || patchExtracted.unclosed;
+  const allowCardPatches =
+    options?.canStageCardPatches !== undefined
+      ? options.canStageCardPatches
+      : Boolean(asset && mode === 'patch');
+  const allowWorldbookPatches =
+    options?.canStageWorldbookPatches !== undefined
+      ? options.canStageWorldbookPatches
+      : Boolean(asset && mode === 'patch');
+
+  const standaloneWb = options?.standaloneWorldbook ?? null;
+  const hasLoadedStandaloneWb = Boolean(
+    standaloneWb && standaloneWb.status === 'loaded' && standaloneWb.worldbook,
+  );
 
   if (hasAnyPatch) {
-    if (!asset || mode !== 'patch') {
+    if (!allowCardPatches && !allowWorldbookPatches) {
+      brainstormPatchBlocked = true;
+    } else if (!asset && !hasLoadedStandaloneWb) {
       brainstormPatchBlocked = true;
     } else {
       if (patchExtracted.unclosed) {
@@ -1459,7 +1697,20 @@ export function parseAssistantProtocolContent(
         }
 
         rawOps.forEach((rawOp, idx) => {
-          const validated = validateAndBuildDiffItem(rawOp, idx, asset, sourceMessageId, options);
+          const kind = isRecord(rawOp) && typeof rawOp.kind === 'string' ? rawOp.kind : '';
+          const isWbKind =
+            kind === 'worldbook_add' || kind === 'worldbook_update' || kind === 'worldbook_delete';
+          if (isWbKind && !allowWorldbookPatches) {
+            patchErrors.push(`ops[${idx}] 当前模式权限不允许提交世界书提案（${kind}）`);
+            return;
+          }
+          if (!isWbKind && kind && !allowCardPatches) {
+            patchErrors.push(`ops[${idx}] 当前模式权限不允许提交角色卡提案（${kind}）`);
+            return;
+          }
+          const validated = asset
+            ? validateAndBuildDiffItem(rawOp, idx, asset, sourceMessageId, options)
+            : validateAndBuildStandaloneWorldbookDiffItem(rawOp, idx, standaloneWb!, sourceMessageId);
           if (validated.error) {
             patchErrors.push(validated.error);
           } else if (validated.item) {
@@ -1478,6 +1729,8 @@ export function parseAssistantProtocolContent(
     readErrors,
     patchErrors,
     brainstormPatchBlocked,
+    closedReadRanges,
+    closedPatchRanges,
   };
 }
 
@@ -1593,6 +1846,96 @@ export function executeReadRequests(
       continue;
     }
 
+    if (req.target === 'worldbook_entries' || req.target === 'worldbook_catalog') {
+      const targetWb =
+        asset && asset.primaryWorldbookStatus === 'loaded' && asset.worldbook
+          ? asset.worldbook
+          : options.standaloneWorldbook &&
+              options.standaloneWorldbook.status === 'loaded' &&
+              options.standaloneWorldbook.worldbook
+            ? options.standaloneWorldbook.worldbook
+            : null;
+
+      if (req.target === 'worldbook_entries') {
+        if (!targetWb) {
+          errors.push('目标世界书未绑定或缺失，无法读取条目');
+          sections.push('### worldbook_entries\n（目标世界书未绑定或文件缺失）');
+        } else {
+          for (const uid of req.uids) {
+            const key = findWorldbookEntryKey(targetWb, uid);
+            if (!key) {
+              sections.push(`### worldbook.entry uid=${uid}\n（条目不存在）`);
+              continue;
+            }
+            const e = targetWb.entries[key];
+            const meta: Record<string, unknown> = {
+              uid: e.uid,
+              comment: e.comment,
+              constant: e.constant,
+              disable: e.disable,
+              key: e.key,
+              keysecondary: e.keysecondary,
+              selective: e.selective,
+              selectiveLogic: e.selectiveLogic,
+              position: e.position,
+              depth: e.depth,
+              role: e.role,
+              order: e.order,
+              scanDepth: e.scanDepth,
+              excludeRecursion: e.excludeRecursion,
+              preventRecursion: e.preventRecursion,
+              delayUntilRecursion: e.delayUntilRecursion,
+              sticky: e.sticky ?? null,
+              cooldown: e.cooldown ?? null,
+              delay: e.delay ?? null,
+              probability: e.probability ?? 100,
+              useProbability: e.useProbability ?? true,
+              group: e.group ?? '',
+              groupOverride: e.groupOverride ?? false,
+              groupWeight: e.groupWeight ?? 100,
+              outletName: e.outletName ?? '',
+              caseSensitive: e.caseSensitive ?? null,
+              matchWholeWords: e.matchWholeWords ?? null,
+              useGroupScoring: e.useGroupScoring ?? null,
+              matchPersonaDescription: Boolean(e.matchPersonaDescription),
+              matchCharacterDescription: Boolean(e.matchCharacterDescription),
+              matchCharacterPersonality: Boolean(e.matchCharacterPersonality),
+              matchCharacterDepthPrompt: Boolean(e.matchCharacterDepthPrompt),
+              matchScenario: Boolean(e.matchScenario),
+              matchCreatorNotes: Boolean(e.matchCreatorNotes),
+              triggers: Array.isArray(e.triggers) ? e.triggers : [],
+            };
+            sections.push(
+              `### worldbook.entry uid=${uid}\nMETA: ${JSON.stringify(meta)}\nCONTENT:\n${e.content ?? ''}`,
+            );
+          }
+          summaryParts.push(`世界书条目(uid=${req.uids.join(',')})`);
+        }
+        continue;
+      }
+
+      if (!targetWb) {
+        sections.push('### worldbook_catalog\n（目标世界书未绑定或文件缺失）');
+      } else {
+        const entries = asset
+          ? getSortedWorldbookEntries(asset)
+          : Object.values(targetWb.entries ?? {})
+              .filter((e): e is RawWorldbookEntry => Boolean(e && typeof e === 'object'))
+              .sort((a, b) => (a.uid ?? 0) - (b.uid ?? 0));
+        const start = (req.page - 1) * req.pageSize;
+        const slice = entries.slice(start, start + req.pageSize);
+        const lines = [
+          `### worldbook_catalog page=${req.page} pageSize=${req.pageSize} (共 ${entries.length} 条，显示 ${slice.length} 条)`,
+        ];
+        for (const e of slice) {
+          lines.push(formatWorldbookCatalogLine(e).trim());
+        }
+        sections.push(lines.join('\n'));
+        summaryParts.push(`世界书目录(第${req.page}页)`);
+      }
+      continue;
+    }
+
     if (!asset) {
       errors.push(`当前会话未绑定角色卡，无法查阅 ${req.target}`);
       sections.push(`### ${req.target}\n（当前会话未绑定角色卡）`);
@@ -1675,77 +2018,6 @@ export function executeReadRequests(
       if (readLabels.length > 0) {
         summaryParts.push(`角色字段(${readLabels.join(', ')})`);
       }
-    } else if (req.target === 'worldbook_entries') {
-      if (asset.primaryWorldbookStatus !== 'loaded' || !asset.worldbook) {
-        errors.push('主世界书未绑定或缺失，无法读取条目');
-        sections.push('### worldbook_entries\n（主世界书未绑定或文件缺失）');
-      } else {
-        for (const uid of req.uids) {
-          const key = findWorldbookEntryKey(asset.worldbook, uid);
-          if (!key) {
-            sections.push(`### worldbook.entry uid=${uid}\n（条目不存在）`);
-            continue;
-          }
-          const e = asset.worldbook.entries[key];
-          const meta: Record<string, unknown> = {
-            uid: e.uid,
-            comment: e.comment,
-            constant: e.constant,
-            disable: e.disable,
-            key: e.key,
-            keysecondary: e.keysecondary,
-            selective: e.selective,
-            selectiveLogic: e.selectiveLogic,
-            position: e.position,
-            depth: e.depth,
-            role: e.role,
-            order: e.order,
-            scanDepth: e.scanDepth,
-            excludeRecursion: e.excludeRecursion,
-            preventRecursion: e.preventRecursion,
-            delayUntilRecursion: e.delayUntilRecursion,
-            sticky: e.sticky ?? null,
-            cooldown: e.cooldown ?? null,
-            delay: e.delay ?? null,
-            probability: e.probability ?? 100,
-            useProbability: e.useProbability ?? true,
-            group: e.group ?? '',
-            groupOverride: e.groupOverride ?? false,
-            groupWeight: e.groupWeight ?? 100,
-            outletName: e.outletName ?? '',
-            caseSensitive: e.caseSensitive ?? null,
-            matchWholeWords: e.matchWholeWords ?? null,
-            useGroupScoring: e.useGroupScoring ?? null,
-            matchPersonaDescription: Boolean(e.matchPersonaDescription),
-            matchCharacterDescription: Boolean(e.matchCharacterDescription),
-            matchCharacterPersonality: Boolean(e.matchCharacterPersonality),
-            matchCharacterDepthPrompt: Boolean(e.matchCharacterDepthPrompt),
-            matchScenario: Boolean(e.matchScenario),
-            matchCreatorNotes: Boolean(e.matchCreatorNotes),
-            triggers: Array.isArray(e.triggers) ? e.triggers : [],
-          };
-          sections.push(
-            `### worldbook.entry uid=${uid}\nMETA: ${JSON.stringify(meta)}\nCONTENT:\n${e.content ?? ''}`,
-          );
-        }
-        summaryParts.push(`世界书条目(uid=${req.uids.join(',')})`);
-      }
-    } else if (req.target === 'worldbook_catalog') {
-      if (asset.primaryWorldbookStatus !== 'loaded' || !asset.worldbook) {
-        sections.push('### worldbook_catalog\n（主世界书未绑定或文件缺失）');
-      } else {
-        const entries = getSortedWorldbookEntries(asset);
-        const start = (req.page - 1) * req.pageSize;
-        const slice = entries.slice(start, start + req.pageSize);
-        const lines = [
-          `### worldbook_catalog page=${req.page} pageSize=${req.pageSize} (共 ${entries.length} 条，显示 ${slice.length} 条)`,
-        ];
-        for (const e of slice) {
-          lines.push(formatWorldbookCatalogLine(e).trim());
-        }
-        sections.push(lines.join('\n'));
-        summaryParts.push(`世界书目录(第${req.page}页)`);
-      }
     } else if (req.target === 'regex_scripts') {
       const regexes = getCardScopedRegexes(asset.card);
       const all = req.ids.includes('*');
@@ -1822,12 +2094,19 @@ export function compressHistoricalPatchBlocks(
   assistantContent: string,
   patchSummary?: string,
 ): string {
-  const regex = new RegExp(CW_PATCH_REGEX.source, 'gi');
-  if (!regex.test(assistantContent)) {
+  const scanned = scanExecutableProtocolBlocks(assistantContent);
+  if (scanned.patchBlocks.length === 0) {
     return assistantContent;
   }
   const summaryNote = patchSummary?.trim()
     ? `[历史改卡提案已折叠：${patchSummary.trim()}]`
     : '[历史改卡提案已折叠，详情见 Staging Diff 队列]';
-  return assistantContent.replace(new RegExp(CW_PATCH_REGEX.source, 'gi'), summaryNote);
+  let result = '';
+  let lastPos = 0;
+  for (const block of scanned.patchBlocks) {
+    result += assistantContent.slice(lastPos, block.rawStart) + summaryNote;
+    lastPos = block.rawEnd;
+  }
+  result += assistantContent.slice(lastPos);
+  return result;
 }

@@ -4,6 +4,8 @@ import { getHostContext } from './hostContext';
 export interface HostMacroSubstituteParams {
   content: string;
   boundCardName?: string;
+  /** Phase 7A: Forces `name2Override: ''` on card-free modes so main-chat RP character never leaks into `{{char}}` */
+  neutralCharScope?: boolean;
 }
 
 export interface HostMacroSubstituteOutcome {
@@ -49,7 +51,7 @@ export function createHostMacroBridge(
       return { ...raw };
     },
 
-    substitute({ content, boundCardName }: HostMacroSubstituteParams): HostMacroSubstituteOutcome {
+    substitute({ content, boundCardName, neutralCharScope }: HostMacroSubstituteParams): HostMacroSubstituteOutcome {
       if (!content || !content.includes('{{')) {
         return { text: content, changed: false, ok: true, degraded: false };
       }
@@ -68,7 +70,9 @@ export function createHostMacroBridge(
       const options: SubstituteParamsOptions = {
         replaceCharacterCard: false,
       };
-      if (typeof boundCardName === 'string' && boundCardName.trim()) {
+      if (neutralCharScope) {
+        options.name2Override = '';
+      } else if (typeof boundCardName === 'string' && boundCardName.trim()) {
         options.name2Override = boundCardName.trim();
       }
 

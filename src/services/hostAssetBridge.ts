@@ -5,6 +5,7 @@ import type {
   RawCharacterCard,
   RawWorldbookData,
   SillyTavernContext,
+  StandaloneWorldbookState,
 } from '@/types';
 import { deepClone, DEFAULT_UNSET_SENTINEL } from '@/domain/diffEngine';
 import { computeFingerprint } from '@/domain/fingerprint';
@@ -584,6 +585,47 @@ export class HostAssetBridge {
   }
 
   /**
+   * Phase 7B (§4.1): Direct fresh server read of a standalone worldbook with ZERO `/api/characters/*` requests.
+   * Always preserves `worldbookName` when missing so callers display retry/rebind/recreate instead of silently unbinding.
+   */
+  public async readFreshStandaloneWorldbook(
+    worldbookName: string,
+  ): Promise<StandaloneWorldbookState> {
+    const cleanName = typeof worldbookName === 'string' ? worldbookName.trim() : '';
+    if (!cleanName) {
+      return {
+        worldbookName: '',
+        status: 'none',
+        worldbook: null,
+        worldbookFingerprint: null,
+        loadedAt: Date.now(),
+        externalModified: false,
+      };
+    }
+
+    const wbResult = await this.readFreshWorldbook(cleanName);
+    if (wbResult.status === 'missing') {
+      return {
+        worldbookName: cleanName,
+        status: 'missing',
+        worldbook: null,
+        worldbookFingerprint: null,
+        loadedAt: Date.now(),
+        externalModified: false,
+      };
+    }
+
+    return {
+      worldbookName: cleanName,
+      status: 'loaded',
+      worldbook: wbResult.worldbook,
+      worldbookFingerprint: computeFingerprint(wbResult.worldbook),
+      loadedAt: Date.now(),
+      externalModified: false,
+    };
+  }
+
+  /**
    * Losslessly merges character card attributes via `/api/characters/merge-attributes`
    * (single-card mode), then syncs host memory via `getOneCharacter`, emits `CHARACTER_EDITED`,
    * and safely refreshes the active native editor form ONLY if this exact card is currently open.
@@ -823,26 +865,49 @@ export class HostAssetBridge {
         throw new Error(`创建世界书「${candidate}」失败（HTTP ${createResp.status}）`);
       }
 
-      const refreshedNames = await this.listWorldbookNames({ refresh: true });
+      let refreshedNames: string[];
+      try {
+        refreshedNames = await this.listWorldbookNames({ refresh: true });
+      } catch (err) {
+        throw new PostWriteReadbackError(
+          `新建世界书「${candidate}」创建请求已发出，但刷新世界书列表失败（${err instanceof Error ? err.message : String(err)}）`,
+        );
+      }
       if (!refreshedNames.includes(candidate)) {
-        throw new Error(
-          `新建世界书「${candidate}」未出现在宿主世界书列表中（名称可能被服务端文件名清洗修改），已中止绑定`,
+        throw new PostWriteReadbackError(
+          `新建世界书「${candidate}」未出现在宿主世界书列表中（名称可能被服务端文件名清洗修改），请刷新核实后再决定是否重试`,
         );
       }
 
       // Read-back verification
-      const verifyResp = await this.fetchImpl('/api/worldinfo/get', {
-        method: 'POST',
-        headers: this.buildJsonHeaders(),
-        body: JSON.stringify({ name: candidate }),
-      });
-      if (!verifyResp.ok) {
-        throw new Error(`新建世界书「${candidate}」回读校验失败（HTTP ${verifyResp.status}）`);
+      let verifyResp: Response;
+      try {
+        verifyResp = await this.fetchImpl('/api/worldinfo/get', {
+          method: 'POST',
+          headers: this.buildJsonHeaders(),
+          body: JSON.stringify({ name: candidate }),
+        });
+      } catch (err) {
+        throw new PostWriteReadbackError(
+          `新建世界书「${candidate}」回读网络异常（${err instanceof Error ? err.message : String(err)}）`,
+        );
       }
-      const readBack = (await verifyResp.json()) as RawWorldbookData;
+      if (!verifyResp.ok) {
+        throw new PostWriteReadbackError(
+          `新建世界书「${candidate}」回读校验失败（HTTP ${verifyResp.status}）`,
+        );
+      }
+      let readBack: RawWorldbookData;
+      try {
+        readBack = (await verifyResp.json()) as RawWorldbookData;
+      } catch (err) {
+        throw new PostWriteReadbackError(
+          `新建世界书「${candidate}」回读 JSON 解析失败（${err instanceof Error ? err.message : String(err)}）`,
+        );
+      }
       const actualFingerprint = computeFingerprint(readBack);
       if (actualFingerprint !== expectedFingerprint) {
-        throw new Error(`新建世界书「${candidate}」回读指纹不匹配，已中止绑定`);
+        throw new PostWriteReadbackError(`新建世界书「${candidate}」回读指纹不匹配，写入未确认`);
       }
 
       const liveCtx = this.getContext();

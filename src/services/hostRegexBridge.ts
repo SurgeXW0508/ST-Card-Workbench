@@ -11,6 +11,8 @@ export interface HostRegexFormatParams {
   source: Extract<TavernRegexSource, 'user_input' | 'ai_output'>;
   depth: number;
   boundCardName?: string;
+  /** Phase 7A: Forces `character_name: ''` on card-free modes so main-chat RP card regexes never execute */
+  neutralCharScope?: boolean;
 }
 
 export interface HostRegexFormatOutcome {
@@ -96,7 +98,7 @@ export function createHostRegexBridge(deps: {
     },
 
     formatHistoryMessage(params: HostRegexFormatParams): HostRegexFormatOutcome {
-      const { messageId, content, source, depth, boundCardName } = params;
+      const { messageId, content, source, depth, boundCardName, neutralCharScope } = params;
       if (!content) {
         return { text: content, changed: false, ok: true, degraded: false, cacheHit: false };
       }
@@ -113,11 +115,13 @@ export function createHostRegexBridge(deps: {
         };
       }
 
-      const charName = typeof boundCardName === 'string' && boundCardName.trim()
-        ? boundCardName.trim()
-        : undefined;
+      const charName = neutralCharScope
+        ? ''
+        : typeof boundCardName === 'string' && boundCardName.trim()
+          ? boundCardName.trim()
+          : undefined;
       const cfgVersion = computeConfigVersion();
-      const cacheKey = `${messageId ?? ''}|${source}|${depth}|${charName ?? ''}|${cfgVersion}|${content.length}:${quickHash(content)}`;
+      const cacheKey = `${messageId ?? ''}|${source}|${depth}|${neutralCharScope ? '__neutral__' : (charName ?? '')}|${cfgVersion}|${content.length}:${quickHash(content)}`;
 
       if (cache.has(cacheKey)) {
         const cached = cache.get(cacheKey)!;
@@ -133,7 +137,7 @@ export function createHostRegexBridge(deps: {
       try {
         const result = helper.formatAsTavernRegexedString(content, source, 'prompt', {
           depth,
-          ...(charName ? { character_name: charName } : {}),
+          ...(charName !== undefined ? { character_name: charName } : {}),
         });
         if (typeof result !== 'string') {
           return {

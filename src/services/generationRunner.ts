@@ -4,6 +4,7 @@ import type {
   ChatCompletionPayload,
   RolePrompt,
   StagingDiffItem,
+  StandaloneWorldbookState,
   StopStringPolicy,
   ThreadDocument,
   ThreadsIndexDocument,
@@ -14,10 +15,20 @@ import { generateSafeId } from '@/domain/fingerprint';
 import {
   executeReadRequests,
   parseAssistantProtocolContent,
+  type CwReadRequest,
 } from '@/domain/protocolParser';
+import { BUILTIN_CARD_PROFILE_ID } from '@/domain/taskProfiles';
+import {
+  scanExecutableProtocolBlocks,
+  type ResponseEnvelopeOptions,
+  type TextRange,
+} from '@/domain/responseEnvelope';
 import {
   ChatCompletionChannel,
   defaultChatCompletionChannel,
+  isMultimodalPrefill400Error,
+  isPreDispatchAbortError,
+  type ChannelImageHydrationRequest,
 } from './chatCompletionChannel';
 import {
   backfillPendingDiffTargetAvatar,
@@ -56,6 +67,9 @@ export interface HopPromptBuildResult {
     payload: ChatCompletionPayload,
     signal: AbortSignal,
   ) => Promise<ChatCompletionPayload>;
+  /** Phase 7C: Per-hop post-hook Fail-Closed multimodal hydration anchored to `turnRootUserMessageId` */
+  imageHydration?: ChannelImageHydrationRequest;
+  onBeforeNetworkDispatch?: (sanitizedFinalPrompts: RolePrompt[]) => void;
 }
 
 export type HopPromptBuilderOutput =
@@ -87,6 +101,21 @@ export interface ProtocolContinuationConfig {
   onDiffItemsStaged?: (threadId: string, items: StagingDiffItem[]) => void;
   /** Optional session-scoped set of manually unlocked protected large card script IDs */
   getUnlockedScriptIds?: () => ReadonlySet<string>;
+  /** Phase 7 (§3.1–3.2): locked response envelope options for raw-coordinate protocol & continuation scanning */
+  envelopeOptions?: ResponseEnvelopeOptions;
+  /** Phase 7A: active profile ID locked when this turn started */
+  profileId?: string;
+  /** Phase 7B: standalone worldbook name locked when this turn started */
+  standaloneWorldbookName?: string | null;
+  /** Phase 7B: standalone worldbook snapshot locked when this turn started */
+  standaloneWorldbook?: StandaloneWorldbookState | null;
+  /** Phase 7A: when false (`protocolPolicy === 'none'`), skips protocol scanning while still preserving continuationScope */
+  protocolEnabled?: boolean;
+  /** Phase 7A: unified read target whitelist */
+  allowedReadTargets?: ReadonlySet<CwReadRequest['target']>;
+  /** Phase 7A: unified patch capability gates */
+  canStageCardPatches?: boolean;
+  canStageWorldbookPatches?: boolean;
 }
 
 export interface SendRunParams {
@@ -95,6 +124,8 @@ export interface SendRunParams {
   assistantMessage: WorkbenchMessage;
   orderedPrompts: readonly RolePrompt[];
   protocol?: ProtocolContinuationConfig;
+  /** Phase 7A (§2.2): decoupled continuation scope key even when protocol is disabled (`none`) */
+  continuationScopeKey?: string;
   /** Phase 5A: optional workbench-only `max_tokens` payload override */
   maxTokensOverride?: number | null;
   /** Phase 6A: stop string policy */
@@ -105,6 +136,11 @@ export interface SendRunParams {
     payload: ChatCompletionPayload,
     signal: AbortSignal,
   ) => Promise<ChatCompletionPayload>;
+  /** Phase 7C: Post-hook Fail-Closed multimodal hydration for hop 0 */
+  imageHydration?: ChannelImageHydrationRequest;
+  onBeforeNetworkDispatch?: (sanitizedFinalPrompts: RolePrompt[]) => void;
+  /** Phase 7C: Called when hop 0 aborts pre-dispatch (0 network calls) or hits multimodal+prefill 400 and rolls back the pushed turn */
+  onSendRolledBack?: (err: Error) => void;
 }
 
 export interface RegenerateRunParams {
@@ -112,6 +148,8 @@ export interface RegenerateRunParams {
   assistantMessage: WorkbenchMessage;
   orderedPrompts: readonly RolePrompt[];
   protocol?: ProtocolContinuationConfig;
+  /** Phase 7A (§2.2): decoupled continuation scope key even when protocol is disabled (`none`) */
+  continuationScopeKey?: string;
   /** Explicit message range `[startIndex, endIndex)` for whole-chain lossless regenerate */
   chainRange?: { startIndex: number; endIndex: number };
   /** Phase 5A: optional workbench-only `max_tokens` payload override */
@@ -124,6 +162,10 @@ export interface RegenerateRunParams {
     payload: ChatCompletionPayload,
     signal: AbortSignal,
   ) => Promise<ChatCompletionPayload>;
+  /** Phase 7C: Post-hook Fail-Closed multimodal hydration for hop 0 */
+  imageHydration?: ChannelImageHydrationRequest;
+  onBeforeNetworkDispatch?: (sanitizedFinalPrompts: RolePrompt[]) => void;
+  onPreDispatchError?: (err: Error) => void;
 }
 
 export interface ContinueRunParams {
@@ -131,6 +173,8 @@ export interface ContinueRunParams {
   assistantMessage: WorkbenchMessage;
   orderedPrompts: readonly RolePrompt[];
   protocol?: ProtocolContinuationConfig;
+  /** Phase 7A (§2.2): decoupled continuation scope key even when protocol is disabled (`none`) */
+  continuationScopeKey?: string;
   /** Phase 5A: optional workbench-only `max_tokens` payload override */
   maxTokensOverride?: number | null;
   /** Phase 6A: stop string policy */
@@ -141,13 +185,36 @@ export interface ContinueRunParams {
     payload: ChatCompletionPayload,
     signal: AbortSignal,
   ) => Promise<ChatCompletionPayload>;
+  /** Phase 7C: Post-hook Fail-Closed multimodal hydration for hop 0 */
+  imageHydration?: ChannelImageHydrationRequest;
+  onBeforeNetworkDispatch?: (sanitizedFinalPrompts: RolePrompt[]) => void;
+  onPreDispatchError?: (err: Error) => void;
 }
 
 export function continuationScope(
   asset: Pick<BoundAssetState, 'avatar' | 'primaryWorldbookName'> | null,
   mode: AuthoringMode,
+  profileId = BUILTIN_CARD_PROFILE_ID,
+  standaloneWorldbookName?: string | null,
 ): string {
-  return JSON.stringify([asset?.avatar ?? null, asset?.primaryWorldbookName ?? null, mode]);
+  const wbName = standaloneWorldbookName ?? asset?.primaryWorldbookName ?? null;
+  return JSON.stringify([profileId || BUILTIN_CARD_PROFILE_ID, asset?.avatar ?? null, wbName, mode]);
+}
+
+function resolveRunContinuationScope(
+  continuationScopeKey: string | undefined,
+  protocol: ProtocolContinuationConfig | undefined,
+): string | undefined {
+  if (typeof continuationScopeKey === 'string' && continuationScopeKey) {
+    return continuationScopeKey;
+  }
+  if (!protocol) return undefined;
+  return continuationScope(
+    protocol.boundAsset,
+    protocol.authoringMode,
+    protocol.profileId ?? BUILTIN_CARD_PROFILE_ID,
+    protocol.standaloneWorldbookName,
+  );
 }
 
 export interface GenerationRunState {
@@ -205,6 +272,16 @@ export function cloneThreadForPersistence(thread: ThreadDocument): ThreadDocumen
   const compatLevel = normalizeCompatLevel(thread.compatLevel);
   if (compatLevel !== undefined) {
     cloned.compatLevel = compatLevel;
+  }
+
+  if (typeof thread.profileId === 'string' && thread.profileId.trim()) {
+    cloned.profileId = thread.profileId.trim();
+  }
+
+  if (thread.boundWorldbookName === null) {
+    cloned.boundWorldbookName = null;
+  } else if (typeof thread.boundWorldbookName === 'string' && thread.boundWorldbookName.trim()) {
+    cloned.boundWorldbookName = thread.boundWorldbookName.trim();
   }
 
   return cloned;
@@ -314,15 +391,26 @@ export class GenerationRunner {
     assistantMessage: WorkbenchMessage,
     protocol: ProtocolContinuationConfig,
     hopCount: number,
-    processedChars = 0,
+    processedRawRanges?: ReadonlyArray<readonly [number, number]>,
   ): { nextReadMessage: WorkbenchMessage | null } {
-    assistantMessage.continuationScope = continuationScope(protocol.boundAsset, protocol.authoringMode);
+    if (protocol.protocolEnabled === false) {
+      return { nextReadMessage: null };
+    }
     const parsed = parseAssistantProtocolContent(
       assistantMessage.content,
       protocol.authoringMode,
       protocol.boundAsset,
       assistantMessage.id,
-      { processedChars, unlockedScriptIds: protocol.getUnlockedScriptIds?.() },
+      {
+        processedRawRanges,
+        envelopeOptions: protocol.envelopeOptions,
+        protocolEnabled: protocol.protocolEnabled,
+        allowedReadTargets: protocol.allowedReadTargets,
+        canStageCardPatches: protocol.canStageCardPatches,
+        canStageWorldbookPatches: protocol.canStageWorldbookPatches,
+        standaloneWorldbook: protocol.standaloneWorldbook,
+        unlockedScriptIds: protocol.getUnlockedScriptIds?.(),
+      },
     );
 
     // 1. Handle <cw_patch>
@@ -383,6 +471,7 @@ export class GenerationRunner {
       unlimited: protocol.unlimitedRead,
       manualOverrides: protocol.manualOverrides,
       threadMessages: target.thread.messages,
+      standaloneWorldbook: protocol.standaloneWorldbook,
     });
 
     if (readOutcome.errors.length > 0) {
@@ -432,20 +521,34 @@ export class GenerationRunner {
       stopStringPolicy,
       beforeBuildPayload,
       beforeSendPayload,
+      imageHydration,
+      onBeforeNetworkDispatch,
+      onSendRolledBack,
     } = params;
     const controller = new AbortController();
+    const previousUpdatedAt = target.thread.updatedAt;
+    const insertedStartIndex = target.thread.messages.length;
 
     target.thread.messages.push(userMessage, assistantMessage);
     target.thread.updatedAt = Date.now();
 
     const settlement = (async () => {
-      // Persist user message + assistant placeholder immediately on send.
-      await this.persistBoundThreadAndIndex(target);
+      let persistedInitialTurn = false;
+      let rolledBack = false;
+
+      // Persist user message + assistant placeholder immediately on non-multimodal sends;
+      // for multimodal turns, persist once post-hook Fail-Closed hydration passes right before `sendRequest`.
+      if (!imageHydration) {
+        await this.persistBoundThreadAndIndex(target);
+        persistedInitialTurn = true;
+      }
 
       let currentAssistant = assistantMessage;
       let currentPrompts: readonly RolePrompt[] = orderedPrompts;
       let currentBeforeBuild = beforeBuildPayload;
       let currentBeforeSend = beforeSendPayload;
+      let currentImageHydration = imageHydration;
+      let currentOnBeforeDispatch = onBeforeNetworkDispatch;
       let hopCount = 0;
 
       try {
@@ -457,6 +560,14 @@ export class GenerationRunner {
             stopStringPolicy,
             beforeBuildPayload: currentBeforeBuild,
             beforeSendPayload: currentBeforeSend,
+            imageHydration: currentImageHydration,
+            onBeforeNetworkDispatch: (sanitized) => {
+              currentOnBeforeDispatch?.(sanitized);
+              if (!persistedInitialTurn) {
+                persistedInitialTurn = true;
+                void this.persistBoundThreadAndIndex(target);
+              }
+            },
             onProgress: ({ content, reasoning }) => {
               // Hot path: memory-only text updates; never run protocol parsing or fingerprinting here.
               if (content) {
@@ -482,8 +593,12 @@ export class GenerationRunner {
           currentAssistant.errorMessage = undefined;
           currentAssistant.finishReason = outcome.finishReason;
           currentAssistant.truncatedByLength = outcome.truncatedByLength ? true : undefined;
+          const settledScope = resolveRunContinuationScope(params.continuationScopeKey, protocol);
+          if (settledScope) {
+            currentAssistant.continuationScope = settledScope;
+          }
 
-          if (!protocol) {
+          if (!protocol || protocol.protocolEnabled === false) {
             break;
           }
 
@@ -547,19 +662,40 @@ export class GenerationRunner {
           currentPrompts = hopBuilt.orderedPrompts;
           currentBeforeBuild = hopBuilt.beforeBuildPayload;
           currentBeforeSend = hopBuilt.beforeSendPayload;
+          currentImageHydration = hopBuilt.imageHydration;
+          currentOnBeforeDispatch = hopBuilt.onBeforeNetworkDispatch;
           currentAssistant = nextAssistant;
         }
       } catch (err) {
         if (controller.signal.aborted) {
           currentAssistant.status = 'stopped';
           currentAssistant.errorMessage = undefined;
+        } else if (
+          hopCount === 0 &&
+          (isPreDispatchAbortError(err) || isMultimodalPrefill400Error(err))
+        ) {
+          // Fail-Closed hydration/capability abort (0 network calls) or multimodal+prefill 400:
+          // roll back the uncommitted turn cleanly so draft text, images, and prior cache stay intact!
+          if (
+            target.thread.messages[insertedStartIndex]?.id === userMessage.id &&
+            target.thread.messages[insertedStartIndex + 1]?.id === assistantMessage.id
+          ) {
+            target.thread.messages.splice(insertedStartIndex, 2);
+          }
+          target.thread.updatedAt = previousUpdatedAt;
+          rolledBack = true;
+          onSendRolledBack?.(err instanceof Error ? err : new Error(String(err)));
         } else {
           currentAssistant.status = 'error';
           currentAssistant.errorMessage = err instanceof Error ? err.message : String(err);
         }
       } finally {
-        target.thread.updatedAt = Date.now();
-        await this.persistBoundThreadAndIndex(target);
+        if (!rolledBack || persistedInitialTurn) {
+          if (!rolledBack) {
+            target.thread.updatedAt = Date.now();
+          }
+          await this.persistBoundThreadAndIndex(target);
+        }
       }
     })();
 
@@ -591,13 +727,14 @@ export class GenerationRunner {
   }
 
   public startContinue(params: ContinueRunParams): Promise<void> {
-    const { target, assistantMessage, protocol } = params;
+    const { target, assistantMessage, protocol, continuationScopeKey } = params;
     const index = target.thread.messages.indexOf(assistantMessage);
     if (index < 0 || assistantMessage.role !== 'assistant') {
       return Promise.reject(new Error('未找到原回复'));
     }
-    if (protocol && assistantMessage.continuationScope !== continuationScope(protocol.boundAsset, protocol.authoringMode)) {
-      assistantMessage.errorMessage = '原回复的卡片、主世界书或创作模式已变化，或旧消息缺少来源。请核对后重新提问。';
+    const expectedScope = resolveRunContinuationScope(continuationScopeKey, protocol);
+    if (expectedScope && assistantMessage.continuationScope !== expectedScope) {
+      assistantMessage.errorMessage = '原回复的模式、绑定目标或创作状态已变化，或旧消息缺少来源。请核对后重新提问。';
       return Promise.resolve();
     }
     return this.replaceChain({ ...params, chainRange: { startIndex: index, endIndex: index + 1 } }, true);
@@ -617,6 +754,9 @@ export class GenerationRunner {
       stopStringPolicy,
       beforeBuildPayload,
       beforeSendPayload,
+      imageHydration,
+      onBeforeNetworkDispatch,
+      onPreDispatchError,
     } = params;
     const controller = new AbortController();
 
@@ -661,9 +801,7 @@ export class GenerationRunner {
       ? deepClone(target.thread.stagingDiff)
       : undefined;
 
-    // On full regeneration (not continuation), drop unapplied non-pendingBinding proposals from
-    // the replaced chain so discarded proposals never mix with newly regenerated ops under the
-    // reused message ID. Abort/error still restores `originalStagingDiff` completely.
+    // Phase 7B (§3.3): preserve user-edited pending proposals on regeneration so manual tweaks are never silently discarded.
     if (!append && Array.isArray(target.thread.stagingDiff)) {
       const replacedIds = new Set(originalChain.map((m) => m.id));
       target.thread.stagingDiff = target.thread.stagingDiff.filter(
@@ -671,6 +809,7 @@ export class GenerationRunner {
           !item.sourceMessageId ||
           !replacedIds.has(item.sourceMessageId) ||
           item.status === 'applied' ||
+          item.userEdited === true ||
           (item.op.kind === 'worldbook_add' && Boolean(item.op.pendingBinding)),
       );
     }
@@ -690,6 +829,16 @@ export class GenerationRunner {
           };
 
     const prefix = append ? originalChain[0].content : '';
+    const priorClosedRawRanges: TextRange[] = [];
+    if (append && prefix) {
+      const priorScan = scanExecutableProtocolBlocks(prefix, protocol?.envelopeOptions);
+      for (const b of priorScan.readBlocks) {
+        priorClosedRawRanges.push([b.rawStart, b.rawEnd]);
+      }
+      for (const b of priorScan.patchBlocks) {
+        priorClosedRawRanges.push([b.rawStart, b.rawEnd]);
+      }
+    }
     const previousReasoning = append ? originalChain[0].reasoning ?? '' : '';
     const action = append ? '续写' : '重生成';
     firstAssistant.content = prefix;
@@ -770,6 +919,8 @@ export class GenerationRunner {
       let currentPrompts: readonly RolePrompt[] = orderedPrompts;
       let currentBeforeBuild = beforeBuildPayload;
       let currentBeforeSend = beforeSendPayload;
+      let currentImageHydration = imageHydration;
+      let currentOnBeforeDispatch = onBeforeNetworkDispatch;
       let hopCount = 0;
 
       try {
@@ -781,6 +932,8 @@ export class GenerationRunner {
             stopStringPolicy,
             beforeBuildPayload: currentBeforeBuild,
             beforeSendPayload: currentBeforeSend,
+            imageHydration: currentImageHydration,
+            onBeforeNetworkDispatch: currentOnBeforeDispatch,
             onProgress: ({ content, reasoning }) => {
               if (content) {
                 currentAssistant.content = (currentAssistant === firstAssistant ? prefix : '') + content;
@@ -811,8 +964,12 @@ export class GenerationRunner {
           currentAssistant.finishReason = outcome.finishReason;
           currentAssistant.truncatedByLength = outcome.truncatedByLength ? true : undefined;
           currentAssistant.createdAt = Date.now();
+          const settledScope = resolveRunContinuationScope(params.continuationScopeKey, protocol);
+          if (settledScope) {
+            currentAssistant.continuationScope = settledScope;
+          }
 
-          if (!protocol) {
+          if (!protocol || protocol.protocolEnabled === false) {
             target.thread.updatedAt = Date.now();
             replaced = true;
             return;
@@ -823,7 +980,7 @@ export class GenerationRunner {
             currentAssistant,
             protocol,
             hopCount,
-            currentAssistant === firstAssistant ? prefix.length : 0,
+            currentAssistant === firstAssistant && append ? priorClosedRawRanges : undefined,
           );
 
           if (!nextReadMessage) {
@@ -887,10 +1044,15 @@ export class GenerationRunner {
           currentPrompts = hopBuilt.orderedPrompts;
           currentBeforeBuild = hopBuilt.beforeBuildPayload;
           currentBeforeSend = hopBuilt.beforeSendPayload;
+          currentImageHydration = hopBuilt.imageHydration;
+          currentOnBeforeDispatch = hopBuilt.onBeforeNetworkDispatch;
           currentAssistant = nextAssistant;
         }
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
+        if (isPreDispatchAbortError(err) || isMultimodalPrefill400Error(err)) {
+          onPreDispatchError?.(err instanceof Error ? err : new Error(reason));
+        }
         restoreOriginalChain(
           controller.signal.aborted
             ? action + '已停止，已保留原有回复。'

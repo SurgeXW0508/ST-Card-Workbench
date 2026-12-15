@@ -67,6 +67,32 @@ export interface ReferenceDocAttachment {
   collapsed?: boolean;
 }
 
+/** Phase 7C (§5.1): Lightweight persisted metadata for ephemeral single-turn multimodal images (ZERO Base64) */
+export interface ImageAttachmentMeta {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  bytes: number;
+  estimatedTokens: number;
+}
+
+/** Phase 7C (§5.1): In-memory only image payload held in composer draft or ephemeral TurnImageCache */
+export interface EphemeralTurnImage {
+  meta: ImageAttachmentMeta;
+  dataUrl: string;
+}
+
+export interface LastSentImageHydrationInfo {
+  status: 'none' | 'hydrated' | 'failed';
+  targetRole?: PromptRole;
+  targetIndex?: number;
+  imageCount: number;
+  images: ImageAttachmentMeta[];
+  failureReason?: string;
+}
+
 export interface WorkbenchMessage {
   id: string;
   role: PromptRole;
@@ -92,6 +118,41 @@ export interface WorkbenchMessage {
   continuationScope?: string;
   /** Local reference documents attached to a user turn */
   attachments?: ReferenceDocAttachment[];
+  /** Phase 7C lightweight persisted metadata for single-turn images (NEVER stores Base64 or anchors) */
+  imageAttachmentsMeta?: ImageAttachmentMeta[];
+}
+
+export type TaskProfileBindingKind = 'character_card' | 'standalone_worldbook' | 'unbound';
+
+export type TaskProfileProtocolPolicy = 'card_full' | 'worldbook_only' | 'manuals_only' | 'none';
+
+export type TaskProfileOutputParserId =
+  | 'none'
+  | 'worldbook_toolbox'
+  | 'image_prompt'
+  | 'labeled_sections';
+
+export interface TaskProfile {
+  id: string;
+  name: string;
+  badge?: string;
+  description?: string;
+  builtin?: boolean;
+  order: number;
+  updatedAt: number;
+  bindingKind: TaskProfileBindingKind;
+  /** Non-empty system instructions injected into Slot 2 (Before History) as workbench-owned text */
+  systemPrompt: string;
+  /** Complete global card-writing context inheritance switch (all 3 pack slots + confirmed scratchpad + blueprints + pack quick prompts) */
+  inheritGlobalCardContext: boolean;
+  /** Zero-token local read-only welcome card displayed at top of thread (never sent to API) */
+  greeting?: string;
+  protocolPolicy: TaskProfileProtocolPolicy;
+  outputParserId: TaskProfileOutputParserId;
+  /** Optional legal outer content container tag names (protocol & reasoning tags forbidden) */
+  outerContentTags?: string[];
+  /** Profile-scoped quick prompt capsules (prefs keyed by `profile:<profileId>:<capsuleId>`) */
+  quickPrompts: QuickPromptCapsule[];
 }
 
 export interface ThreadSummary {
@@ -102,6 +163,9 @@ export interface ThreadSummary {
   /** Phase 2 optional card binding metadata for zero-load card switching */
   boundCardAvatar?: string;
   boundCardName?: string;
+  /** Phase 7 optional task profile & standalone worldbook metadata */
+  profileId?: string;
+  boundWorldbookName?: string;
 }
 
 export interface ThreadsIndexDocument {
@@ -142,6 +206,10 @@ export interface ThreadDocument {
   activeBlueprintId?: string | null;
   /** Phase 6 optional per-thread host compatibility level (defaults to 'standard' when omitted) */
   compatLevel?: CompatLevel;
+  /** Phase 7 optional task profile ID (omitted on legacy Phase 1-6 threads -> defaults to builtin_profile_card) */
+  profileId?: string;
+  /** Phase 7B optional standalone worldbook target name (mutually exclusive with boundCard) */
+  boundWorldbookName?: string | null;
 }
 
 export type ScratchpadStatus = 'confirmed' | 'proposed' | 'open' | 'rejected';
@@ -195,7 +263,15 @@ export type WorkbenchTab = 'chat' | 'assets' | 'diff' | 'preview' | 'audition' |
 
 export type WorkbenchRightTab = 'assets' | 'diff' | 'preview' | 'audition' | 'config';
 
-export type ConfigSubTab = 'preset' | 'packs' | 'blueprints' | 'manuals' | 'scratchpad' | 'compat' | 'storage';
+export type ConfigSubTab =
+  | 'profiles'
+  | 'preset'
+  | 'packs'
+  | 'blueprints'
+  | 'manuals'
+  | 'scratchpad'
+  | 'compat'
+  | 'storage';
 
 export type AssetSubTab = 'card' | 'worldbook' | 'regex' | 'scripts' | 'mvu' | 'audit' | 'snapshots';
 
@@ -232,6 +308,10 @@ export interface WorkbenchConfigDocument {
   customQuickPrompts?: CustomQuickPrompt[];
   /** Phase 6 polish optional quick-prompt bar pinning, hiding, ordering, and maxVisible cap */
   quickPromptPrefs?: QuickPromptBarPrefs;
+  /** Phase 7A optional task profiles library */
+  taskProfiles?: TaskProfile[];
+  /** Phase 7A optional one-time seeding ledger for built-in task profiles */
+  seededBuiltinProfileIds?: string[];
 }
 
 export interface WorkbenchHostSettings {
@@ -246,6 +326,7 @@ export interface RolePrompt {
 
 export type AssembledPromptSource =
   | 'preset_pre'
+  | 'profile_system'
   | 'pack_before_history'
   | 'protocol_guide'
   | 'confirmed_scratchpad'
@@ -261,7 +342,7 @@ export interface AssembledPromptItem extends RolePrompt {
   source: AssembledPromptSource;
   /** Phase 6A canonical pipeline origin tag for stage routing (never guess by content) */
   segmentOrigin?: PromptSegmentOrigin;
-  sourceBadge: 'Preset' | 'Pack' | 'Protocol' | 'Scratchpad' | 'Card' | 'History' | 'Blueprint' | 'User';
+  sourceBadge: 'Preset' | 'Profile' | 'Pack' | 'Protocol' | 'Scratchpad' | 'Card' | 'History' | 'Blueprint' | 'User';
   sourceName: string;
   placementLabel: string;
   charCount: number;
@@ -274,6 +355,10 @@ export interface AssembledPromptItem extends RolePrompt {
   rawHistoryText?: string;
   historyAttachments?: readonly ReferenceDocAttachment[];
   historyTurnNumber?: number;
+  /** Phase 7C: Lightweight metadata for live single-turn images anchored to this exact prompt segment */
+  attachedImagesMeta?: readonly ImageAttachmentMeta[];
+  /** Phase 7C: Internal one-time anchor token for post-hook hydration (NEVER persisted or shown in preview) */
+  imageAnchorToken?: string;
 }
 
 export interface AssembledPromptResult {
@@ -314,6 +399,8 @@ export interface ContextBudgetMetrics {
   usageRatio: number | null;
   isNearLimit: boolean;
   isOverLimit: boolean;
+  /** Phase 7C: Total estimated vision tokens included once in `estimatedTokens` / `measuredTokens` */
+  imageEstimatedTokens?: number;
 }
 
 export interface PromptPipelineResult {
@@ -353,6 +440,8 @@ export interface LastSentPromptSnapshot {
   settingsMutatedKeys: string[];
   warnings: PipelineWarning[];
   metrics: ContextBudgetMetrics;
+  /** Phase 7C: Sanitized multimodal hydration summary (ZERO Base64, ZERO internal anchors) */
+  imageHydration?: LastSentImageHydrationInfo;
 }
 
 export type ContextOverflowAction =

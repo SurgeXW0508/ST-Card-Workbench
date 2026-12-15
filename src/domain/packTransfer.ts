@@ -12,20 +12,24 @@ import type {
   QuickPromptCapsule,
   ScratchpadStatus,
   SnapshotBackupBundle,
+  TaskProfile,
   ThreadDocument,
   WorkbenchConfigDocument,
   WorkbenchMessage,
 } from '@/types';
+import { STANDALONE_WORLDBOOK_SNAPSHOT_PREFIX } from '@/types';
 import {
   backfillPendingDiffTargetAvatar,
   normalizeAuthoringMode,
   normalizeCardBinding,
+  normalizeCompatLevel,
   normalizeMessageAttachments,
   normalizeStagingDiff,
 } from '@/services/storage/threadRepository';
 import { validateAuthoringBlueprint } from './authoringBlueprints';
 import { getBuiltinManualById } from './builtinManuals';
-import { generateSafeId } from './fingerprint';
+import { deriveCardKey, generateSafeId } from './fingerprint';
+import { validateTaskProfile } from './taskProfiles';
 
 const VALID_ROLES = new Set<PromptRole>(['system', 'user', 'assistant']);
 const VALID_PLACEMENTS = new Set<PromptPlacement>(['before_history', 'after_history', 'post_user']);
@@ -335,6 +339,38 @@ function parseSnapshotBackupBundle(
       errors.push(`snapshots.indexes[${idx}]: invalid snapshot index`);
       return;
     }
+
+    const rawScope = item.targetScope;
+    const isWbPrefix = item.avatar.startsWith(STANDALONE_WORLDBOOK_SNAPSHOT_PREFIX);
+    if (rawScope !== undefined && rawScope !== 'character_card' && rawScope !== 'standalone_worldbook') {
+      errors.push(`snapshots.indexes[${idx}].targetScope: invalid scope "${String(rawScope)}"`);
+      return;
+    }
+
+    if (rawScope === 'standalone_worldbook' || isWbPrefix) {
+      if (rawScope !== 'standalone_worldbook') {
+        errors.push(`snapshots.indexes[${idx}]: wb:// snapshot index must declare targetScope="standalone_worldbook"`);
+        return;
+      }
+      const wbName = typeof item.worldbookName === 'string' ? item.worldbookName.trim() : '';
+      const expectedAvatar = `${STANDALONE_WORLDBOOK_SNAPSHOT_PREFIX}${wbName}`;
+      if (!wbName || item.avatar !== expectedAvatar) {
+        errors.push(`snapshots.indexes[${idx}]: standalone worldbook snapshot avatar must match "wb://<worldbookName>"`);
+        return;
+      }
+      const expectedKey = deriveCardKey(expectedAvatar);
+      if (item.cardKey !== expectedKey) {
+        errors.push(`snapshots.indexes[${idx}]: standalone worldbook cardKey mismatch for "${wbName}"`);
+        return;
+      }
+    } else {
+      const expectedKey = deriveCardKey(item.avatar);
+      if (item.cardKey !== expectedKey) {
+        errors.push(`snapshots.indexes[${idx}]: card snapshot cardKey mismatch for "${item.avatar}"`);
+        return;
+      }
+    }
+
     indexes.push(JSON.parse(JSON.stringify(item)) as CardSnapshotIndex);
   });
 
@@ -347,10 +383,58 @@ function parseSnapshotBackupBundle(
       typeof item.cardKey !== 'string' ||
       !/^[a-zA-Z0-9_-]{4,64}$/.test(item.cardKey) ||
       typeof item.avatar !== 'string' ||
-      !item.avatar.trim() ||
-      !isRecord(item.card)
+      !item.avatar.trim()
     ) {
       errors.push(`snapshots.documents[${idx}]: invalid snapshot document`);
+      return;
+    }
+
+    const rawScope = item.targetScope;
+    const isWbPrefix = item.avatar.startsWith(STANDALONE_WORLDBOOK_SNAPSHOT_PREFIX);
+    if (rawScope !== undefined && rawScope !== 'character_card' && rawScope !== 'standalone_worldbook') {
+      errors.push(`snapshots.documents[${idx}].targetScope: invalid scope "${String(rawScope)}"`);
+      return;
+    }
+
+    if (rawScope === 'standalone_worldbook' || isWbPrefix) {
+      if (rawScope !== 'standalone_worldbook') {
+        errors.push(`snapshots.documents[${idx}]: wb:// snapshot document must declare targetScope="standalone_worldbook"`);
+        return;
+      }
+      const wbName = typeof item.worldbookName === 'string' ? item.worldbookName.trim() : '';
+      const expectedAvatar = `${STANDALONE_WORLDBOOK_SNAPSHOT_PREFIX}${wbName}`;
+      if (!wbName || item.avatar !== expectedAvatar) {
+        errors.push(`snapshots.documents[${idx}]: standalone worldbook snapshot avatar must match "wb://<worldbookName>"`);
+        return;
+      }
+      if (item.cardKey !== deriveCardKey(expectedAvatar)) {
+        errors.push(`snapshots.documents[${idx}]: standalone worldbook snapshot cardKey mismatch for "${wbName}"`);
+        return;
+      }
+      if (item.card !== null && item.card !== undefined) {
+        errors.push(`snapshots.documents[${idx}]: standalone worldbook snapshot must not contain a character card`);
+        return;
+      }
+      if (!isRecord(item.worldbook) || !isRecord(item.worldbook.entries)) {
+        errors.push(`snapshots.documents[${idx}]: standalone worldbook snapshot requires a valid worldbook object`);
+        return;
+      }
+      const cloned = JSON.parse(JSON.stringify(item)) as CardSnapshotDocument;
+      cloned.card = null;
+      cloned.targetScope = 'standalone_worldbook';
+      cloned.worldbookName = wbName;
+      cloned.primaryWorldbookName = wbName;
+      documents.push(cloned);
+      return;
+    }
+
+    // Standard character_card snapshot
+    if (!isRecord(item.card)) {
+      errors.push(`snapshots.documents[${idx}]: character card snapshot requires a valid card object`);
+      return;
+    }
+    if (item.cardKey !== deriveCardKey(item.avatar)) {
+      errors.push(`snapshots.documents[${idx}]: character card snapshot cardKey mismatch for "${item.avatar}"`);
       return;
     }
     documents.push(JSON.parse(JSON.stringify(item)) as CardSnapshotDocument);
@@ -525,6 +609,18 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
         } else if (typeof rawThread.activeBlueprintId === 'string' && rawThread.activeBlueprintId.trim()) {
           threadDoc.activeBlueprintId = rawThread.activeBlueprintId.trim();
         }
+        const compatLevel = normalizeCompatLevel(rawThread.compatLevel);
+        if (compatLevel !== undefined) {
+          threadDoc.compatLevel = compatLevel;
+        }
+        if (typeof rawThread.profileId === 'string' && rawThread.profileId.trim()) {
+          threadDoc.profileId = rawThread.profileId.trim();
+        }
+        if (rawThread.boundWorldbookName === null) {
+          threadDoc.boundWorldbookName = null;
+        } else if (typeof rawThread.boundWorldbookName === 'string' && rawThread.boundWorldbookName.trim()) {
+          threadDoc.boundWorldbookName = rawThread.boundWorldbookName.trim();
+        }
 
         threads.push(threadDoc);
       });
@@ -685,6 +781,40 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
     }
   }
 
+  let taskProfiles: TaskProfile[] | undefined;
+  if (rawConfig.taskProfiles !== undefined) {
+    if (!Array.isArray(rawConfig.taskProfiles)) {
+      errors.push('config.taskProfiles: must be an array');
+    } else {
+      taskProfiles = [];
+      const seenProfileIds = new Set<string>();
+      rawConfig.taskProfiles.forEach((rawProf, idx) => {
+        const res = validateTaskProfile(rawProf, `config.taskProfiles[${idx}]`);
+        if (res.errors.length > 0) {
+          errors.push(...res.errors);
+        } else if (res.profile) {
+          if (seenProfileIds.has(res.profile.id)) {
+            errors.push(`config.taskProfiles[${idx}].id: duplicate profile ID "${res.profile.id}"`);
+          } else {
+            seenProfileIds.add(res.profile.id);
+            taskProfiles!.push(res.profile);
+          }
+        }
+      });
+    }
+  }
+
+  let seededBuiltinProfileIds: string[] | undefined;
+  if (Array.isArray(rawConfig.seededBuiltinProfileIds)) {
+    seededBuiltinProfileIds = Array.from(
+      new Set(
+        rawConfig.seededBuiltinProfileIds.filter(
+          (id): id is string => typeof id === 'string' && id.trim().length > 0,
+        ),
+      ),
+    );
+  }
+
   if (errors.length > 0) {
     return { ok: false, errors };
   }
@@ -721,6 +851,12 @@ export function parseWorkbenchBackupJson(jsonText: string): BackupImportResult {
   }
   if (quickPromptPrefs !== undefined) {
     parsedConfig.quickPromptPrefs = quickPromptPrefs;
+  }
+  if (taskProfiles !== undefined) {
+    parsedConfig.taskProfiles = taskProfiles;
+  }
+  if (seededBuiltinProfileIds !== undefined) {
+    parsedConfig.seededBuiltinProfileIds = seededBuiltinProfileIds;
   }
 
   return {

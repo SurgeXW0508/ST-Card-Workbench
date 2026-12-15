@@ -10,6 +10,7 @@ import type {
   ScratchpadItem,
   SnapshotBackupBundle,
   StorageMode,
+  TaskProfile,
   ThreadDocument,
   ThreadsIndexDocument,
   ThreadSummary,
@@ -19,6 +20,11 @@ import type {
 import { validateAuthoringBlueprint } from './authoringBlueprints';
 import { getBuiltinManualById } from './builtinManuals';
 import { validatePromptPack } from './packTransfer';
+import {
+  cloneTaskProfile,
+  deriveConflictingProfileRemapId,
+  validateTaskProfile,
+} from './taskProfiles';
 import {
   backfillPendingDiffTargetAvatar,
   getThreadFileName,
@@ -137,6 +143,14 @@ function cloneThread(thread: ThreadDocument): ThreadDocument {
   if (compatLevel !== undefined) {
     cloned.compatLevel = compatLevel;
   }
+  if (typeof thread.profileId === 'string' && thread.profileId.trim()) {
+    cloned.profileId = thread.profileId.trim();
+  }
+  if (thread.boundWorldbookName === null) {
+    cloned.boundWorldbookName = null;
+  } else if (typeof thread.boundWorldbookName === 'string' && thread.boundWorldbookName.trim()) {
+    cloned.boundWorldbookName = thread.boundWorldbookName.trim();
+  }
   return cloned;
 }
 
@@ -196,6 +210,25 @@ export function validateTransferData(data: IncomingTransferData): ValidationOutc
           const res = validateAuthoringBlueprint(bp, `config.authoringBlueprints[${idx}]`);
           if (res.errors.length > 0) {
             errors.push(...res.errors);
+          }
+        });
+      }
+    }
+
+    if (config.taskProfiles !== undefined) {
+      if (!Array.isArray(config.taskProfiles)) {
+        errors.push('config.taskProfiles: must be an array');
+      } else {
+        const seenProfIds = new Set<string>();
+        config.taskProfiles.forEach((prof, idx) => {
+          const res = validateTaskProfile(prof, `config.taskProfiles[${idx}]`);
+          if (res.errors.length > 0) {
+            errors.push(...res.errors);
+          } else if (res.profile) {
+            if (seenProfIds.has(res.profile.id)) {
+              errors.push(`config.taskProfiles[${idx}].id: duplicate profile ID "${res.profile.id}"`);
+            }
+            seenProfIds.add(res.profile.id);
           }
         });
       }
@@ -336,9 +369,81 @@ export function mergeWorkbenchData(
     incoming.config.presetProfiles ?? {},
   );
 
+  // Phase 7A (§2.3): Merge TaskProfiles cleanly.
+  // On same ID + DIFFERENT `bindingKind`, preserve existing local definition, deterministically
+  // remap the conflicting incoming profile ID, and rewrite incoming threads' `profileId` references
+  // (idempotent across repeated imports — never creates duplicate profiles).
+  const profileIdRemap = new Map<string, string>();
+  const hasExistingProfiles = Array.isArray(existingConfig?.taskProfiles);
+  const hasIncomingProfiles = Array.isArray(incoming.config.taskProfiles);
+  let mergedTaskProfiles: TaskProfile[] | undefined;
+
+  if (hasExistingProfiles || hasIncomingProfiles) {
+    const profileMap = new Map<string, TaskProfile>();
+    for (const prof of existingConfig?.taskProfiles ?? []) {
+      profileMap.set(prof.id, cloneTaskProfile(prof));
+    }
+
+    for (const inc of incoming.config.taskProfiles ?? []) {
+      const clonedInc = cloneTaskProfile(inc);
+      const prev = profileMap.get(clonedInc.id);
+      if (!prev) {
+        profileMap.set(clonedInc.id, clonedInc);
+        continue;
+      }
+      if (prev.bindingKind === clonedInc.bindingKind) {
+        const prevTs = Number.isFinite(prev.updatedAt) ? prev.updatedAt : 0;
+        const nextTs = Number.isFinite(clonedInc.updatedAt) ? clonedInc.updatedAt : 0;
+        if (nextTs >= prevTs) {
+          profileMap.set(clonedInc.id, clonedInc);
+        }
+      } else {
+        // Conflicting bindingKind under same ID -> keep local `prev`, remap incoming deterministically
+        let remappedId = deriveConflictingProfileRemapId(clonedInc);
+        const existingRemapped = profileMap.get(remappedId);
+        if (existingRemapped && existingRemapped.bindingKind !== clonedInc.bindingKind) {
+          let suffix = 2;
+          while (
+            profileMap.has(`${remappedId}_${suffix}`) &&
+            profileMap.get(`${remappedId}_${suffix}`)!.bindingKind !== clonedInc.bindingKind
+          ) {
+            suffix++;
+          }
+          remappedId = `${remappedId}_${suffix}`;
+        }
+        profileIdRemap.set(clonedInc.id, remappedId);
+        const prevRemapped = profileMap.get(remappedId);
+        const remappedProfile: TaskProfile = {
+          ...clonedInc,
+          id: remappedId,
+          builtin: undefined,
+          name: clonedInc.name.includes('（导入）') ? clonedInc.name : `${clonedInc.name}（导入）`,
+        };
+        if (
+          !prevRemapped ||
+          (Number.isFinite(remappedProfile.updatedAt) ? remappedProfile.updatedAt : 0) >=
+            (Number.isFinite(prevRemapped.updatedAt) ? prevRemapped.updatedAt : 0)
+        ) {
+          profileMap.set(remappedId, remappedProfile);
+        }
+      }
+    }
+    mergedTaskProfiles = Array.from(profileMap.values()).sort(
+      (a, b) => (a.order ?? 100) - (b.order ?? 100),
+    );
+  }
+
+  const incomingThreadsAdjusted = incoming.threads.map((t) => {
+    const cloned = cloneThread(t);
+    if (cloned.profileId && profileIdRemap.has(cloned.profileId)) {
+      cloned.profileId = profileIdRemap.get(cloned.profileId)!;
+    }
+    return cloned;
+  });
+
   const mergedThreads = mergeById(
     existing.threads,
-    incoming.threads,
+    incomingThreadsAdjusted,
     cloneThread,
   ).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 
@@ -352,6 +457,12 @@ export function mergeWorkbenchData(
     if (t.boundCard?.avatar) {
       summary.boundCardAvatar = t.boundCard.avatar;
       summary.boundCardName = t.boundCard.displayName;
+    }
+    if (t.profileId) {
+      summary.profileId = t.profileId;
+    }
+    if (typeof t.boundWorldbookName === 'string' && t.boundWorldbookName.trim()) {
+      summary.boundWorldbookName = t.boundWorldbookName.trim();
     }
     return summary;
   });
@@ -456,6 +567,23 @@ export function mergeWorkbenchData(
     mergedConfig.quickPromptPrefs = qpPrefs;
   }
 
+  // Phase 7A: Carry merged TaskProfiles and union of seededBuiltinProfileIds
+  if (mergedTaskProfiles !== undefined) {
+    mergedConfig.taskProfiles = mergedTaskProfiles;
+  }
+  const hasExistingSeededProfiles = Array.isArray(existingConfig?.seededBuiltinProfileIds);
+  const hasIncomingSeededProfiles = Array.isArray(incoming.config.seededBuiltinProfileIds);
+  if (hasExistingSeededProfiles || hasIncomingSeededProfiles) {
+    const unionSeededProfiles = new Set<string>();
+    for (const id of existingConfig?.seededBuiltinProfileIds ?? []) {
+      if (typeof id === 'string' && id.trim()) unionSeededProfiles.add(id.trim());
+    }
+    for (const id of incoming.config.seededBuiltinProfileIds ?? []) {
+      if (typeof id === 'string' && id.trim()) unionSeededProfiles.add(id.trim());
+    }
+    mergedConfig.seededBuiltinProfileIds = Array.from(unionSeededProfiles);
+  }
+
   const mergedIndex: ThreadsIndexDocument = {
     schemaVersion: 1,
     activeThreadId,
@@ -494,23 +622,42 @@ export function mergeSnapshotBundles(
     }
   }
 
-  // Group indexes & metadata by cardKey
+  // Group indexes & metadata by cardKey (strictly preserving targetScope & worldbookName)
   const indexMap = new Map<
     string,
-    { avatar: string; metas: Map<string, CardSnapshotMeta>; updatedAt: number }
+    {
+      avatar: string;
+      targetScope: 'character_card' | 'standalone_worldbook';
+      worldbookName?: string;
+      metas: Map<string, CardSnapshotMeta>;
+      updatedAt: number;
+    }
   >();
 
+  const normalizeScope = (
+    rawScope: CardSnapshotIndex['targetScope'] | CardSnapshotDocument['targetScope'],
+    avatar: string,
+  ): 'character_card' | 'standalone_worldbook' =>
+    rawScope === 'standalone_worldbook' || avatar.startsWith('wb://')
+      ? 'standalone_worldbook'
+      : 'character_card';
+
   const ingestIndex = (idx: CardSnapshotIndex) => {
+    const scope = normalizeScope(idx.targetScope, idx.avatar);
     let bucket = indexMap.get(idx.cardKey);
     if (!bucket) {
       bucket = {
         avatar: idx.avatar,
+        targetScope: scope,
+        ...(scope === 'standalone_worldbook' && idx.worldbookName
+          ? { worldbookName: idx.worldbookName }
+          : {}),
         metas: new Map<string, CardSnapshotMeta>(),
         updatedAt: idx.updatedAt ?? Date.now(),
       };
       indexMap.set(idx.cardKey, bucket);
-    } else if (bucket.avatar !== idx.avatar) {
-      // Skip mismatched avatar collision
+    } else if (bucket.avatar !== idx.avatar || bucket.targetScope !== scope) {
+      // Skip mismatched avatar/scope collision
       return;
     } else {
       bucket.updatedAt = Math.max(bucket.updatedAt, idx.updatedAt ?? 0);
@@ -531,16 +678,21 @@ export function mergeSnapshotBundles(
 
   // Also ensure any document whose meta wasn't in an index gets synthesized
   for (const doc of docMap.values()) {
+    const scope = normalizeScope(doc.targetScope, doc.avatar);
     let bucket = indexMap.get(doc.cardKey);
     if (!bucket) {
       bucket = {
         avatar: doc.avatar,
+        targetScope: scope,
+        ...(scope === 'standalone_worldbook' && doc.worldbookName
+          ? { worldbookName: doc.worldbookName }
+          : {}),
         metas: new Map<string, CardSnapshotMeta>(),
         updatedAt: doc.createdAt ?? Date.now(),
       };
       indexMap.set(doc.cardKey, bucket);
     }
-    if (bucket.avatar === doc.avatar && !bucket.metas.has(doc.id)) {
+    if (bucket.avatar === doc.avatar && bucket.targetScope === scope && !bucket.metas.has(doc.id)) {
       const wbCount = doc.worldbook?.entries ? Object.keys(doc.worldbook.entries).length : 0;
       bucket.metas.set(doc.id, {
         id: doc.id,
@@ -553,6 +705,9 @@ export function mergeSnapshotBundles(
         primaryWorldbookName: doc.primaryWorldbookName,
         worldbookEntryCount: wbCount,
         approxBytes: JSON.stringify(doc).length,
+        ...(scope === 'standalone_worldbook'
+          ? { targetScope: 'standalone_worldbook', worldbookName: doc.worldbookName }
+          : {}),
       });
     }
   }
@@ -561,25 +716,46 @@ export function mergeSnapshotBundles(
   const mergedDocs: CardSnapshotDocument[] = [];
 
   for (const [cardKey, bucket] of indexMap.entries()) {
-    // Only keep metadata entries that have a matching document
+    // Only keep metadata entries that have a matching document with exact avatar & scope
     const validMetas: CardSnapshotMeta[] = [];
     for (const meta of bucket.metas.values()) {
       const doc = docMap.get(makeKey(cardKey, meta.id));
-      if (doc && doc.avatar === bucket.avatar) {
-        validMetas.push({ ...meta });
+      if (
+        doc &&
+        doc.avatar === bucket.avatar &&
+        normalizeScope(doc.targetScope, doc.avatar) === bucket.targetScope
+      ) {
+        validMetas.push({
+          ...meta,
+          ...(bucket.targetScope === 'standalone_worldbook'
+            ? { targetScope: 'standalone_worldbook', worldbookName: bucket.worldbookName ?? doc.worldbookName }
+            : {}),
+        });
       }
     }
 
-    // Resolve single locked Initial Baseline: preserve the earliest createdAt
+    // Resolve single locked Initial Baseline: preserve the earliest createdAt,
+    // and deduplicate secondary baselines whose contentHash is identical to the chosen baseline.
     const baselines = validMetas
       .filter((m) => m.isBaseline)
       .sort((a, b) => a.createdAt - b.createdAt);
 
-    const chosenBaselineId = baselines.length > 0 ? baselines[0].id : null;
+    const chosenBaseline = baselines.length > 0 ? baselines[0] : null;
+    const chosenBaselineId = chosenBaseline ? chosenBaseline.id : null;
+    const keptMetas: CardSnapshotMeta[] = [];
 
     for (const meta of validMetas) {
+      if (
+        chosenBaseline &&
+        meta.id !== chosenBaselineId &&
+        meta.isBaseline &&
+        meta.contentHash === chosenBaseline.contentHash
+      ) {
+        continue;
+      }
       const shouldBeBaseline = meta.id === chosenBaselineId;
       meta.isBaseline = shouldBeBaseline;
+      keptMetas.push(meta);
       const doc = docMap.get(makeKey(cardKey, meta.id));
       if (doc) {
         doc.isBaseline = shouldBeBaseline;
@@ -587,8 +763,8 @@ export function mergeSnapshotBundles(
       }
     }
 
-    // Sort: baseline first, then newest rolling snapshots descending
-    validMetas.sort((a, b) => {
+    // Sort: baseline first, then newest rolling snapshots descending (zero silent truncation on restore per §4.1)
+    keptMetas.sort((a, b) => {
       if (a.isBaseline !== b.isBaseline) return a.isBaseline ? -1 : 1;
       return b.createdAt - a.createdAt;
     });
@@ -597,8 +773,14 @@ export function mergeSnapshotBundles(
       schemaVersion: 1,
       cardKey,
       avatar: bucket.avatar,
+      ...(bucket.targetScope === 'standalone_worldbook'
+        ? {
+            targetScope: 'standalone_worldbook' as const,
+            worldbookName: bucket.worldbookName,
+          }
+        : {}),
       baselineId: chosenBaselineId,
-      snapshots: validMetas,
+      snapshots: keptMetas,
       updatedAt: Math.max(bucket.updatedAt, Date.now()),
     });
   }

@@ -20,11 +20,29 @@ const copyTargetSnapshotId = ref<string | null>(null);
 const showCopyForm = ref(false);
 const showAdvanced = ref(false);
 
-const snapshotList = computed(() => props.store.cardSnapshotsIndex.value?.snapshots ?? []);
+const isStandaloneMode = computed(
+  () => props.store.threadProfileState.value.bindingKind === 'standalone_worldbook',
+);
+const standaloneWbName = computed(() => props.store.activeThread.value.boundWorldbookName ?? '');
+const canCreateSnapshot = computed(() =>
+  isStandaloneMode.value
+    ? props.store.standaloneWorldbookAsset.value?.status === 'loaded'
+    : Boolean(props.store.boundAsset.value),
+);
+
+const snapshotList = computed(() =>
+  isStandaloneMode.value
+    ? (props.store.standaloneWorldbookSnapshotsIndex.value?.snapshots ?? [])
+    : (props.store.cardSnapshotsIndex.value?.snapshots ?? []),
+);
 
 async function handleCreateManualSnapshot(): Promise<void> {
   try {
-    const id = await props.store.createManualSnapshot(manualSnapLabel.value.trim() || undefined);
+    const id = isStandaloneMode.value
+      ? await props.store.createManualStandaloneWorldbookSnapshot(
+          manualSnapLabel.value.trim() || undefined,
+        )
+      : await props.store.createManualSnapshot(manualSnapLabel.value.trim() || undefined);
     manualSnapLabel.value = '';
     emit('feedback', {
       type: 'info',
@@ -41,6 +59,22 @@ async function handleCreateManualSnapshot(): Promise<void> {
 function handleExecuteRollback(snapshotId: string): void {
   props.runGuarded(async () => {
     confirmRollbackId.value = null;
+    if (isStandaloneMode.value) {
+      const res = await props.store.rollbackStandaloneWorldbookToSnapshot(snapshotId);
+      if (res.status === 'ok') {
+        emit('feedback', {
+          type: 'info',
+          text: `独立世界书「${standaloneWbName.value}」回滚已完成（已自动留存回滚前快照）。`,
+        });
+      } else {
+        emit('feedback', {
+          type: 'danger',
+          text: `回滚失败：${res.status === 'conflict' ? '存在冲突' : res.error}`,
+        });
+      }
+      return;
+    }
+
     const res = await props.store.rollbackToSnapshot(snapshotId);
     if (res.status === 'ok') {
       emit('feedback', {
@@ -51,6 +85,14 @@ function handleExecuteRollback(snapshotId: string): void {
       });
     }
   });
+}
+
+function handleDeleteSnapshot(snapshotId: string): void {
+  if (isStandaloneMode.value) {
+    void props.store.deleteStandaloneWorldbookRollingSnapshot(snapshotId);
+  } else {
+    void props.store.deleteRollingSnapshot(snapshotId);
+  }
 }
 
 function openCopyForm(snapshotId: string | null): void {
@@ -97,9 +139,16 @@ defineExpose({
     </span>
   </div>
 
+  <!-- Standalone Worldbook Whole-Book Overwrite & Shared-Book Transparency (§4.1) -->
+  <div v-if="isStandaloneMode" class="st-cw-banner st-cw-banner--warn">
+    <span>
+      ⚠️ 回滚会覆盖整本独立世界书「{{ standaloneWbName || '未绑定' }}」的全部条目与元数据。该世界书可能同时被角色卡或全局挂载引用；若刚在酒馆原生世界书面板手动改过该书，请确认酒馆已保存后再刷新回滚。
+    </span>
+  </div>
+
   <div class="st-cw-card">
     <div class="st-cw-toolbar-row st-cw-justify-between">
-      <strong>快照管理与另存副本</strong>
+      <strong>{{ isStandaloneMode ? `独立世界书快照：${standaloneWbName}` : '快照管理与另存副本' }}</strong>
       <div class="st-cw-toolbar-row">
         <label class="st-cw-advanced-toggle" title="显示内容哈希与存储体积">
           <input v-model="showAdvanced" type="checkbox" class="st-cw-checkbox" />
@@ -109,7 +158,7 @@ defineExpose({
       </div>
     </div>
 
-    <div v-if="store.boundAsset.value" class="st-cw-toolbar-row">
+    <div v-if="canCreateSnapshot" class="st-cw-toolbar-row">
       <input
         v-model="manualSnapLabel"
         class="st-cw-input st-cw-flex-1"
@@ -125,6 +174,7 @@ defineExpose({
         立即存快照
       </button>
       <button
+        v-if="!isStandaloneMode"
         type="button"
         class="st-cw-btn st-cw-btn--sm"
         :disabled="store.isWritingAsset.value"
@@ -180,7 +230,7 @@ defineExpose({
 
       <div class="st-cw-toolbar-row">
         <button
-          v-if="store.boundAsset.value"
+          v-if="canCreateSnapshot || (isStandaloneMode && standaloneWbName)"
           type="button"
           class="st-cw-btn st-cw-btn--sm"
           :disabled="store.isWritingAsset.value"
@@ -189,6 +239,7 @@ defineExpose({
           一键回滚
         </button>
         <button
+          v-if="!isStandaloneMode"
           type="button"
           class="st-cw-btn st-cw-btn--sm"
           :disabled="store.isWritingAsset.value"
@@ -200,7 +251,7 @@ defineExpose({
           v-if="!snap.isBaseline"
           label="删除"
           confirm-label="确认删除"
-          @confirm="store.deleteRollingSnapshot(snap.id)"
+          @confirm="handleDeleteSnapshot(snap.id)"
         />
       </div>
     </div>
@@ -210,7 +261,11 @@ defineExpose({
       v-if="confirmRollbackId === snap.id"
       class="st-cw-banner st-cw-banner--warn st-cw-banner--col"
     >
-      <span>
+      <span v-if="isStandaloneMode">
+        <strong>确认整书回滚独立世界书「{{ standaloneWbName }}」？</strong>
+        将先自动留存当前态快照，再将「{{ standaloneWbName }}」的全部条目（共恢复 {{ snap.worldbookEntryCount }} 条）与顶层元数据整体恢复至此快照。注意：该世界书可能同时被角色卡或全局挂载引用，整书覆盖将同步影响所有引用方；若刚在酒馆原生世界书面板手动改过该书，请确认酒馆已保存后再执行回滚。
+      </span>
+      <span v-else>
         <strong>确认回滚到此快照？</strong>
         将先自动留存当前态快照，再恢复该快照的内容字段、遗留字段、局部正则、卡内脚本与主世界书全量条目（保留头像、收藏及聊天指针）。注意：主世界书将整体恢复，若该世界书被其他角色卡共用也会受影响。
       </span>

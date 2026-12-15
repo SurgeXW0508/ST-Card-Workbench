@@ -85,6 +85,15 @@ export interface ChatCompletionStreamChunk {
 
 export type ChatCompletionStreamFactory = () => AsyncGenerator<ChatCompletionStreamChunk, void, unknown>;
 
+export type ChatCompletionContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
+export interface ChatCompletionWireMessage {
+  role: PromptRole;
+  content: string | ChatCompletionContentPart[];
+}
+
 export interface ChatCompletionPayload {
   stream?: boolean;
   messages: RolePrompt[];
@@ -92,6 +101,10 @@ export interface ChatCompletionPayload {
   max_tokens?: number;
   include_reasoning?: boolean;
   [key: string]: unknown;
+}
+
+export interface ChatCompletionOutboundPayload extends Omit<ChatCompletionPayload, 'messages'> {
+  messages: ChatCompletionWireMessage[];
 }
 
 export interface ChatCompletionServiceApi {
@@ -298,7 +311,16 @@ export interface SillyTavernContext {
   getTokenCountAsync?: (text: string, padding?: number) => Promise<number>;
   substituteParams?: (content: string, options?: SubstituteParamsOptions) => string;
   streamingProcessor?: { isFinished?: boolean; isStopped?: boolean; [key: string]: unknown } | null;
-  powerUserSettings?: { persona_description?: string; [key: string]: unknown };
+  powerUserSettings?: {
+    persona_description?: string;
+    reasoning?: {
+      prefix?: string;
+      suffix?: string;
+      auto_parse?: boolean;
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
   ChatCompletionService?: ChatCompletionServiceApi;
   extractMessageFromData?: (data: unknown, activeApi: string) => string;
   chatCompletionSettings?: ChatCompletionSettings;

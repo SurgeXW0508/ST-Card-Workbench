@@ -2,6 +2,7 @@ import type {
   AuthoringMode,
   CardBinding,
   CompatLevel,
+  ImageAttachmentMeta,
   ReferenceDocAttachment,
   ReferenceDocFileType,
   StagingDiffItem,
@@ -70,6 +71,26 @@ export function normalizeStagingDiff(raw: unknown): StagingDiffItem[] | undefine
     } else {
       delete cloned.targetAvatar;
     }
+    if (rec.targetScope === 'character_card' || rec.targetScope === 'standalone_worldbook') {
+      cloned.targetScope = rec.targetScope;
+    } else {
+      delete cloned.targetScope;
+    }
+    if (typeof rec.reviewNote === 'string' && rec.reviewNote.trim()) {
+      cloned.reviewNote = rec.reviewNote.trim();
+    } else {
+      delete cloned.reviewNote;
+    }
+    if (typeof rec.localBlockKey === 'string' && rec.localBlockKey.trim()) {
+      cloned.localBlockKey = rec.localBlockKey.trim();
+    } else {
+      delete cloned.localBlockKey;
+    }
+    if (rec.userEdited === true) {
+      cloned.userEdited = true;
+    } else {
+      delete cloned.userEdited;
+    }
     cloned.selected = typeof cloned.selected === 'boolean' ? cloned.selected : true;
     cloned.status =
       cloned.status === 'applied' || cloned.status === 'conflict' || cloned.status === 'pending'
@@ -98,7 +119,11 @@ export function backfillPendingDiffTargetAvatar(
   const avatar = typeof boundAvatar === 'string' ? boundAvatar.trim() : '';
   if (!avatar || !Array.isArray(stagingDiff)) return;
   for (const item of stagingDiff) {
-    if (item.status !== 'applied' && (!item.targetAvatar || !item.targetAvatar.trim())) {
+    if (
+      item.status !== 'applied' &&
+      item.targetScope !== 'standalone_worldbook' &&
+      (!item.targetAvatar || !item.targetAvatar.trim())
+    ) {
       item.targetAvatar = avatar;
     }
   }
@@ -138,10 +163,43 @@ export function normalizeMessageAttachments(
   return out.length > 0 ? out : undefined;
 }
 
+export function normalizeMessageImageMeta(
+  raw: unknown,
+): ImageAttachmentMeta[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: ImageAttachmentMeta[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== 'string' || !rec.id.trim()) continue;
+    if (typeof rec.fileName !== 'string' || !rec.fileName.trim()) continue;
+    if (typeof rec.mimeType !== 'string' || !rec.mimeType.trim()) continue;
+    const width = typeof rec.width === 'number' && Number.isFinite(rec.width) && rec.width > 0 ? Math.round(rec.width) : 0;
+    const height = typeof rec.height === 'number' && Number.isFinite(rec.height) && rec.height > 0 ? Math.round(rec.height) : 0;
+    const bytes = typeof rec.bytes === 'number' && Number.isFinite(rec.bytes) && rec.bytes >= 0 ? Math.round(rec.bytes) : 0;
+    const estimatedTokens =
+      typeof rec.estimatedTokens === 'number' && Number.isFinite(rec.estimatedTokens) && rec.estimatedTokens >= 0
+        ? Math.round(rec.estimatedTokens)
+        : 0;
+    if (width <= 0 || height <= 0) continue;
+    // Strictly whitelist lightweight metadata ONLY (zero dataUrl / base64 ever persisted)
+    out.push({
+      id: rec.id.trim(),
+      fileName: rec.fileName.trim(),
+      mimeType: rec.mimeType.trim(),
+      width,
+      height,
+      bytes,
+      estimatedTokens,
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 /**
  * Pure normalization applied on every load and import path:
  * converts any stale `'streaming'` message status to `'stopped'` while carrying through
- * all Phase 2 & Phase 5A optional fields.
+ * all Phase 2, Phase 5A & Phase 7C optional fields.
  */
 export function normalizeThreadMessages(
   messages: readonly WorkbenchMessage[],
@@ -169,6 +227,8 @@ export function normalizeThreadMessages(
     if (msg.truncatedByLength === true) out.truncatedByLength = true;
     const attachments = normalizeMessageAttachments(msg.attachments);
     if (attachments) out.attachments = attachments;
+    const imageMeta = normalizeMessageImageMeta(msg.imageAttachmentsMeta);
+    if (imageMeta) out.imageAttachmentsMeta = imageMeta;
     return out;
   });
 }
@@ -211,6 +271,16 @@ export function normalizeThreadDocument(raw: ThreadDocument): ThreadDocument {
   const compatLevel = normalizeCompatLevel(raw.compatLevel);
   if (compatLevel !== undefined) {
     normalized.compatLevel = compatLevel;
+  }
+
+  if (typeof raw.profileId === 'string' && raw.profileId.trim()) {
+    normalized.profileId = raw.profileId.trim();
+  }
+
+  if (raw.boundWorldbookName === null) {
+    normalized.boundWorldbookName = null;
+  } else if (typeof raw.boundWorldbookName === 'string' && raw.boundWorldbookName.trim()) {
+    normalized.boundWorldbookName = raw.boundWorldbookName.trim();
   }
 
   return normalized;

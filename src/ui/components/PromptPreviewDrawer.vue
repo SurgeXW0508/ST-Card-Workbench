@@ -98,23 +98,32 @@ const displayedPreviewItems = computed(() => {
       regexApplied: false,
       hasVolatileMacros: false,
       hasEjs: false,
+      attachedImagesMeta: item.attachedImagesMeta ?? [],
     }));
   }
   if (previewStage.value === 'last_sent') {
     const snap = props.store.lastSentPromptSnapshot.value;
     if (!snap) return [];
+    const hydratedTargetIdx =
+      snap.imageHydration && snap.imageHydration.imageCount > 0
+        ? snap.imageHydration.targetIndex
+        : undefined;
     return snap.finalPrompts.map((msg, idx) => ({
       key: `sent-${idx}-${msg.role}`,
       sourceBadge: 'History' as const,
       role: msg.role,
       sourceName: snap.processedItems[idx]?.sourceName ?? `发送消息 #${idx + 1}`,
-      placementLabel: snap.hookApplied ? '已执行宿主钩子' : '最终发送',
+      placementLabel: snap.hookApplied ? '经宿主 Hook 处理后' : '最终发送结构',
       content: msg.content,
       charCount: msg.content.length,
       macroStatus: snap.processedItems[idx]?.macroStatus ?? ('skipped' as const),
       regexApplied: snap.processedItems[idx]?.regexApplied ?? false,
       hasVolatileMacros: snap.processedItems[idx]?.hasVolatileMacros ?? false,
       hasEjs: snap.processedItems[idx]?.hasEjs ?? false,
+      attachedImagesMeta:
+        hydratedTargetIdx === idx && snap.imageHydration
+          ? snap.imageHydration.images
+          : [],
     }));
   }
   return props.store.assembledPreview.value.items.map((seg, idx) => ({
@@ -129,6 +138,7 @@ const displayedPreviewItems = computed(() => {
     regexApplied: seg.regexApplied,
     hasVolatileMacros: seg.hasVolatileMacros,
     hasEjs: seg.hasEjs,
+    attachedImagesMeta: seg.attachedImagesMeta ?? [],
   }));
 });
 
@@ -206,8 +216,24 @@ function sourceBadgeClass(badge: string): string {
         >
           {{ presetSummaryLabel }}
         </span>
-        <span class="st-cw-badge st-cw-badge--success" title="当前启用的提示词积木数">
-          积木 {{ store.enabledPacks.value.length }}
+        <span
+          class="st-cw-badge"
+          :class="
+            store.threadProfileState.value.inheritGlobalCardContext
+              ? 'st-cw-badge--success'
+              : ''
+          "
+          :title="
+            store.threadProfileState.value.inheritGlobalCardContext
+              ? '当前启用的全局提示词积木数'
+              : '当前任务模式已隔离全局写卡积木，不向模型注入全局积木'
+          "
+        >
+          {{
+            store.threadProfileState.value.inheritGlobalCardContext
+              ? `积木 ${store.enabledPacks.value.length}`
+              : '积木 已隔离'
+          }}
         </span>
         <span
           class="st-cw-badge"
@@ -241,7 +267,12 @@ function sourceBadgeClass(badge: string): string {
         <summary class="st-cw-drawer-section-summary">
           <span>1. 提示词来源</span>
           <span class="st-cw-text-xs st-cw-text-muted">
-            {{ store.resolvedPresetName.value || '未读取预设' }} · 积木 {{ store.enabledPacks.value.length }}
+            {{ store.resolvedPresetName.value || '未读取预设' }} ·
+            {{
+              store.threadProfileState.value.inheritGlobalCardContext
+                ? `积木 ${store.enabledPacks.value.length}`
+                : '全局积木已隔离'
+            }}
           </span>
         </summary>
         <div class="st-cw-drawer-section-body">
@@ -392,7 +423,7 @@ function sourceBadgeClass(badge: string): string {
                 :class="{ 'st-cw-filter-pill--active': previewStage === 'raw' }"
                 @click="previewStage = 'raw'"
               >
-                原文
+                工作台组装 · 原文
               </button>
               <button
                 type="button"
@@ -400,7 +431,7 @@ function sourceBadgeClass(badge: string): string {
                 :class="{ 'st-cw-filter-pill--active': previewStage === 'processed' }"
                 @click="previewStage = 'processed'"
               >
-                宏和正则处理后
+                工作台组装 · 宏与正则后
               </button>
               <button
                 type="button"
@@ -409,7 +440,7 @@ function sourceBadgeClass(badge: string): string {
                 :disabled="!store.lastSentPromptSnapshot.value"
                 @click="previewStage = 'last_sent'"
               >
-                上次发送
+                上次最终发送（含 Hook 后结构）
               </button>
             </div>
             <span
@@ -447,6 +478,37 @@ function sourceBadgeClass(badge: string): string {
                 class="st-cw-badge st-cw-badge--warn"
               >
                 {{ store.lastSentPromptSnapshot.value.hookTimedOut ? '钩子超时已回退' : '钩子异常已回退' }}
+              </span>
+            </div>
+            <div
+              v-if="
+                store.lastSentPromptSnapshot.value.imageHydration &&
+                store.lastSentPromptSnapshot.value.imageHydration.imageCount > 0
+              "
+              class="st-cw-banner"
+              :class="
+                store.lastSentPromptSnapshot.value.imageHydration.status === 'failed'
+                  ? 'st-cw-banner--danger'
+                  : 'st-cw-banner--info'
+              "
+            >
+              <span>
+                🖼️ 多模态水合状态：
+                <strong>
+                  {{
+                    store.lastSentPromptSnapshot.value.imageHydration.status === 'hydrated'
+                      ? `已水合 ${store.lastSentPromptSnapshot.value.imageHydration.imageCount} 张图片（挂载至 ${store.lastSentPromptSnapshot.value.imageHydration.targetRole ?? 'user'} #${(store.lastSentPromptSnapshot.value.imageHydration.targetIndex ?? 0) + 1}）`
+                      : store.lastSentPromptSnapshot.value.imageHydration.status === 'failed'
+                        ? `校验失败已拦截（0 网络请求）：${store.lastSentPromptSnapshot.value.imageHydration.failureReason || '未知原因'}`
+                        : `待水合 ${store.lastSentPromptSnapshot.value.imageHydration.imageCount} 张图片`
+                  }}
+                </strong>
+                ·
+                {{
+                  store.lastSentPromptSnapshot.value.imageHydration.images
+                    .map((i) => `${i.width}×${i.height}`)
+                    .join(', ')
+                }}
               </span>
             </div>
             <div
@@ -521,6 +583,19 @@ function sourceBadgeClass(badge: string): string {
                   </span>
                   <span v-if="item.hasVolatileMacros" class="st-cw-badge st-cw-badge--warn">
                     每次发送会变化
+                  </span>
+                  <span
+                    v-if="item.attachedImagesMeta.length > 0"
+                    class="st-cw-badge st-cw-badge--accent"
+                    :title="
+                      item.attachedImagesMeta
+                        .map((i) => `${i.fileName} (${i.width}×${i.height}, ~${i.estimatedTokens} tok)`)
+                        .join(' / ')
+                    "
+                  >
+                    🖼️ {{ item.attachedImagesMeta.length }} 图 ({{
+                      item.attachedImagesMeta.map((i) => `${i.width}×${i.height}`).join(', ')
+                    }})
                   </span>
                 </div>
                 <span class="st-cw-badge">

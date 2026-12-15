@@ -11,6 +11,8 @@ import {
 import { normalizeCardScriptsReadOnly } from '@/domain/cardScriptsNormalizer';
 import {
   applyTextEdit,
+  canRebaselineDiffItemAgainstCard,
+  canRebaselineDiffItemAgainstStandaloneWorldbook,
   computeDiffShrinkWarning,
   computeParagraphDiff,
   findWorldbookEntryKey,
@@ -39,10 +41,27 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'open-card-picker'): void;
+  (e: 'open-standalone-wb-picker'): void;
   (e: 'open-snapshots'): void;
   (e: 'open-preview'): void;
   (e: 'open-audition'): void;
 }>();
+
+const isStandaloneMode = computed(
+  () => props.store.threadProfileState.value.bindingKind === 'standalone_worldbook',
+);
+const hasWritableTarget = computed(() =>
+  isStandaloneMode.value
+    ? props.store.standaloneWorldbookAsset.value?.status === 'loaded'
+    : Boolean(props.store.boundAsset.value),
+);
+const activeWorldbookForPreview = computed(() =>
+  isStandaloneMode.value
+    ? (props.store.standaloneWorldbookAsset.value?.status === 'loaded'
+        ? props.store.standaloneWorldbookAsset.value.worldbook
+        : null)
+    : (props.store.boundAsset.value?.worldbook ?? null),
+);
 
 function runGuarded(action: () => void | Promise<void>): void {
   if (props.guardUnsaved) {
@@ -161,7 +180,7 @@ const groupedItems = computed(() => {
   }
   return [
     { key: 'card', title: '角色卡与开场白', list: card },
-    { key: 'worldbook', title: '主世界书条目', list: worldbook },
+    { key: 'worldbook', title: isStandaloneMode.value ? '独立世界书条目' : '主世界书条目', list: worldbook },
     { key: 'regex', title: '卡级局部正则', list: regex },
     { key: 'scripts', title: '卡级脚本与变量', list: scripts },
   ].filter((g) => g.list.length > 0);
@@ -218,9 +237,10 @@ function getTextDiffPreview(item: StagingDiffItem): {
     const hasContentChange = op.contentEdit !== undefined || typeof op.fields.content === 'string';
     if (!hasContentChange) return null;
     let before = typeof op.expectedBefore.content === 'string' ? op.expectedBefore.content : '';
-    if (!before && asset?.worldbook) {
-      const key = findWorldbookEntryKey(asset.worldbook, op.uid);
-      if (key) before = asset.worldbook.entries[key].content ?? '';
+    const wb = activeWorldbookForPreview.value;
+    if (!before && wb) {
+      const key = findWorldbookEntryKey(wb, op.uid);
+      if (key) before = wb.entries[key].content ?? '';
     }
     if (op.contentEdit) {
       const applied = applyTextEdit(before, op.contentEdit);
@@ -732,14 +752,47 @@ function handleApplySelected(options?: {
 }): void {
   runGuarded(async () => {
     actionNotice.value = null;
+    if (isStandaloneMode.value) {
+      const res = await props.store.applySelectedStandaloneWorldbookDiff(options);
+      if (res.status === 'ok') {
+        actionNotice.value = {
+          type: 'info',
+          text: `已安全写入 ${res.appliedIds.length} 项独立世界书提案至「${res.freshWorldbook.worldbookName}」（已留存写前快照）。`,
+        };
+      }
+      return;
+    }
     await props.store.applySelectedStagingDiff(options);
   });
 }
 
+function canRebaselineItem(item: StagingDiffItem): boolean {
+  if (isStandaloneMode.value) {
+    const wbName = props.store.standaloneWorldbookAsset.value?.worldbookName ?? '';
+    return canRebaselineDiffItemAgainstStandaloneWorldbook(item, wbName);
+  }
+  const asset = props.store.boundAsset.value;
+  if (!asset) return false;
+  return canRebaselineDiffItemAgainstCard(item, asset).ok;
+}
+
 function handleForceOverwriteConflicts(): void {
+  if (isStandaloneMode.value) {
+    const outcome = props.store.lastStandaloneWriteOutcome.value;
+    if (!outcome || outcome.status !== 'conflict') return;
+    const conflictIds = outcome.conflicts
+      .filter((c) => !c.nonOverridable && !c.pendingBinding)
+      .map((c) => c.diffId);
+    if (conflictIds.length === 0) return;
+    handleApplySelected({ forceOverwriteConflictIds: conflictIds });
+    return;
+  }
   const outcome = props.store.lastWriteOutcome.value;
   if (!outcome || outcome.status !== 'conflict') return;
-  const conflictIds = outcome.conflicts.map((c) => c.diffId);
+  const conflictIds = outcome.conflicts
+    .filter((c) => !c.nonOverridable && !c.pendingBinding)
+    .map((c) => c.diffId);
+  if (conflictIds.length === 0) return;
   handleApplySelected({ forceOverwriteConflictIds: conflictIds });
 }
 
@@ -825,13 +878,14 @@ function getKindLabel(op: PatchOperation): string {
               selectedPendingCount === 0 ||
               store.isWritingAsset.value ||
               store.isGenerating.value ||
-              !store.boundAsset.value
+              !hasWritableTarget
             "
             @click="handleApplySelected()"
           >
             {{ store.isWritingAsset.value ? '正在写入…' : `✓ 写入选中项 (${selectedPendingCount})` }}
           </button>
           <button
+            v-if="!isStandaloneMode"
             type="button"
             class="st-cw-btn st-cw-btn--sm"
             :disabled="!store.boundAsset.value"
@@ -884,9 +938,84 @@ function getKindLabel(op: PatchOperation): string {
         </button>
       </div>
 
+      <!-- Phase 7B: Standalone Worldbook Write Conflict / Snapshot Failed / Error Banners -->
+      <div
+        v-if="isStandaloneMode && store.lastStandaloneWriteOutcome.value?.status === 'conflict'"
+        class="st-cw-banner st-cw-banner--warn st-cw-banner--col"
+      >
+        <div>
+          <strong>独立世界书写入需要核对，确认前请勿重复写入：</strong>
+          <ul class="st-cw-conflict-list">
+            <li v-for="c in store.lastStandaloneWriteOutcome.value.conflicts" :key="c.diffId">
+              <strong>{{ c.summary }}</strong>：{{ c.reason }}
+            </li>
+          </ul>
+        </div>
+        <div class="st-cw-toolbar-row">
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :disabled="store.isWritingAsset.value || store.isGenerating.value"
+            @click="handleRefreshLatest"
+          >
+            重新加载最新世界书
+          </button>
+          <TwoStepConfirm
+            v-if="
+              store.lastStandaloneWriteOutcome.value.conflicts.length > 0 &&
+              store.lastStandaloneWriteOutcome.value.conflicts.every((c) => !c.nonOverridable && !c.pendingBinding)
+            "
+            label="仅对冲突项强制覆盖"
+            confirm-label="确认强制覆盖"
+            :disabled="store.isWritingAsset.value || store.isGenerating.value"
+            @confirm="handleForceOverwriteConflicts"
+          />
+        </div>
+      </div>
+
+      <div
+        v-else-if="isStandaloneMode && store.lastStandaloneWriteOutcome.value?.status === 'snapshot_failed'"
+        class="st-cw-banner st-cw-banner--danger st-cw-banner--col"
+      >
+        <span>写前快照保存失败，已中止写入：{{ store.lastStandaloneWriteOutcome.value.error }}</span>
+        <div class="st-cw-toolbar-row">
+          <TwoStepConfirm
+            label="不留快照继续写入"
+            confirm-label="确认跳过快照"
+            :disabled="store.isWritingAsset.value || store.isGenerating.value"
+            @confirm="handleSkipSnapshotAndApply"
+          />
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            @click="store.clearLastStandaloneWriteOutcome()"
+          >
+            取消
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-else-if="
+          isStandaloneMode &&
+          (store.lastStandaloneWriteOutcome.value?.status === 'error' ||
+            store.lastStandaloneWriteOutcome.value?.status === 'worldbook_missing')
+        "
+        class="st-cw-banner st-cw-banner--danger"
+      >
+        <span>{{ store.lastStandaloneWriteOutcome.value.error }}</span>
+        <button
+          type="button"
+          class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost"
+          @click="store.clearLastStandaloneWriteOutcome()"
+        >
+          ✕
+        </button>
+      </div>
+
       <!-- Post-Write Success Next Steps (§4.4) -->
       <WriteOutcomeBar
-        v-if="store.lastWriteOutcome.value?.status === 'ok'"
+        v-if="!isStandaloneMode && store.lastWriteOutcome.value?.status === 'ok'"
         :outcome="store.lastWriteOutcome.value"
         @dismiss="store.clearLastWriteOutcome()"
         @open-preview="emit('open-preview')"
@@ -925,7 +1054,10 @@ function getKindLabel(op: PatchOperation): string {
             2. 另存为新角色卡副本
           </button>
           <TwoStepConfirm
-            v-if="!store.lastWriteOutcome.value.conflicts.some((c) => c.pendingBinding)"
+            v-if="
+              store.lastWriteOutcome.value.conflicts.length > 0 &&
+              store.lastWriteOutcome.value.conflicts.every((c) => !c.nonOverridable && !c.pendingBinding)
+            "
             label="3. 仅对冲突项强制覆盖"
             confirm-label="确认强制覆盖"
             :disabled="store.isWritingAsset.value || store.isGenerating.value"
@@ -1016,8 +1148,34 @@ function getKindLabel(op: PatchOperation): string {
     </div>
 
     <div class="st-cw-panel-scroll">
+      <div
+        v-if="isStandaloneMode && store.activeThread.value.boundWorldbookName && items.length > 0"
+        class="st-cw-banner st-cw-banner--info st-cw-mb-sm"
+      >
+        <span>
+          📘 当前目标：独立世界书「{{ store.activeThread.value.boundWorldbookName }}」。该世界书可能同时被角色卡或全局挂载引用；若刚在酒馆原生世界书面板手动改过该书，请确认酒馆已保存后再刷新写入。
+        </span>
+      </div>
+
       <EmptyState
-        v-if="!store.activeThread.value.boundCard"
+        v-if="isStandaloneMode && !store.activeThread.value.boundWorldbookName"
+        title="尚未绑定目标独立世界书"
+        description="选择或新建独立世界书后，你既可在对话卡片点击「转为世界书写入提案」（纯本地零请求），也可在提案模式下让模型提交新增/更新/删除提案。"
+        :is-dual-pane="isDualPane"
+      >
+        <template #actions>
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--primary"
+            @click="emit('open-standalone-wb-picker')"
+          >
+            📚 选择或新建独立世界书
+          </button>
+        </template>
+      </EmptyState>
+
+      <EmptyState
+        v-else-if="!isStandaloneMode && !store.activeThread.value.boundCard"
         title="尚未绑定目标角色卡"
         description="选择角色卡并在{chat}切换为「改卡模式」后，AI 生成的结构化修改提案会集中进入这里供逐条审阅与写入。"
         :is-dual-pane="isDualPane"
@@ -1090,13 +1248,17 @@ function getKindLabel(op: PatchOperation): string {
               </div>
             </div>
 
+            <div v-if="item.reviewNote" class="st-cw-banner st-cw-banner--info">
+              <span class="st-cw-pre-wrap st-cw-text-xs">📝 人工核对提示：{{ item.reviewNote }}</span>
+            </div>
+
             <div
               v-if="item.status === 'conflict' && item.conflictReason"
               class="st-cw-banner st-cw-banner--warn"
             >
               <span>{{ item.conflictReason }}</span>
               <button
-                v-if="item.op.kind !== 'worldbook_add' || !item.op.pendingBinding"
+                v-if="canRebaselineItem(item)"
                 type="button"
                 class="st-cw-btn st-cw-btn--sm"
                 :disabled="store.isGenerating.value"

@@ -5,6 +5,7 @@ import type {
   RawCharacterCard,
   RawWorldbookEntry,
   RegexScriptData,
+  StandaloneWorldbookState,
 } from '@/types';
 import { normalizeCardScriptsReadOnly } from './cardScriptsNormalizer';
 import { parseCardInitVar } from './initVarParser';
@@ -392,6 +393,92 @@ export function getBuiltInProtocolGuide(mode: AuthoringMode): string {
 
 export function getUnboundManualProtocolGuide(): string {
   return UNBOUND_READ_PROTOCOL_GUIDE;
+}
+
+// --- Phase 7B: Standalone Worldbook Resident Catalog & Protocol Guide ---
+
+export function buildResidentStandaloneWorldbookCatalog(
+  state: StandaloneWorldbookState,
+  options: CatalogBuildOptions = {},
+): ResidentCatalogResult {
+  const maxChars = options.maxChars ?? DEFAULT_CATALOG_MAX_CHARS;
+  const unlimited = Boolean(options.unlimited);
+
+  if (state.status !== 'loaded' || !state.worldbook) {
+    return {
+      text: `[独立世界书目录]\n- 目标独立世界书：「${state.worldbookName || '未绑定'}」（状态：${state.status === 'missing' ? '宿主文件缺失' : '未绑定'}）`,
+      omittedWorldbookEntries: 0,
+      truncated: false,
+    };
+  }
+
+  const wbEntries = Object.values(state.worldbook.entries ?? {})
+    .filter((e): e is RawWorldbookEntry => Boolean(e && typeof e === 'object'))
+    .sort((a, b) => (a.uid ?? 0) - (b.uid ?? 0));
+
+  const lines: string[] = [
+    `[常驻独立世界书目录（只读索引，按需用 <cw_read> 查全文）]`,
+    `- 目标独立世界书：「${state.worldbookName}」（共 ${wbEntries.length} 条）`,
+  ];
+
+  let omittedWorldbookEntries = 0;
+  let truncated = false;
+  if (wbEntries.length > 0) {
+    lines.push(`- 条目目录 (按 uid 升序，含 order / 次词 / group 互斥组):`);
+    let currentLen = lines.join('\n').length;
+    for (let i = 0; i < wbEntries.length; i++) {
+      const entryLine = formatWorldbookCatalogLine(wbEntries[i]);
+      if (!unlimited && currentLen + entryLine.length + 120 > maxChars) {
+        omittedWorldbookEntries = wbEntries.length - i;
+        truncated = true;
+        lines.push(
+          `  ... (目录达到软上限 ${maxChars} 字，已省略后续 ${omittedWorldbookEntries} 条；请使用 <cw_read> 按 worldbook_catalog 分页或 uid 读取)`,
+        );
+        break;
+      }
+      lines.push(entryLine);
+      currentLen += entryLine.length + 1;
+    }
+  }
+
+  return {
+    text: lines.join('\n'),
+    omittedWorldbookEntries,
+    truncated,
+  };
+}
+
+const STANDALONE_WB_READ_GUIDE = [
+  '[独立世界书协议 — 按需查阅 (<cw_read>)]',
+  '当目录摘要不足、需查看已有世界书条目完整原文或查阅内置手册时，可在回复末尾输出 JSON 动作块（勿写在思考过程内）：',
+  '<cw_read>',
+  '{"requests":[',
+  '  {"target":"worldbook_entries","uids":[0,1]},',
+  '  {"target":"worldbook_catalog","page":2,"pageSize":50},',
+  '  {"target":"manual","ids":["st_worldbook_official"]},',
+  '  {"target":"archived_history","turnRange":[1,10]}',
+  ']}',
+  '</cw_read>',
+  MANUAL_DIRECTORY_LINES,
+].join('\n');
+
+const STANDALONE_WB_PATCH_GUIDE = [
+  '[独立世界书协议 — 条目修改提案 (<cw_patch>)]',
+  '当前处于独立世界书提案模式，仅允许提交针对本独立世界书的条目新增/更新/删除提案（严禁输出角色卡字段/正则/脚本提案）：',
+  '<cw_patch>',
+  '{"ops":[',
+  '  {"kind":"worldbook_add","fields":{"comment":"标题","constant":false,"selective":true,"key":["主词"],"keysecondary":[],"selectiveLogic":0,"content":"正文","position":0,"depth":4,"role":0,"order":100,"scanDepth":null,"excludeRecursion":true,"preventRecursion":true,"delayUntilRecursion":0,"sticky":null,"cooldown":null,"delay":null},"summary":"..."},',
+  '  {"kind":"worldbook_update","uid":0,"fields":{...},"contentEdit":{"mode":"anchor","find":"唯一片段","replace":"替换片段"},"summary":"..."},',
+  '  {"kind":"worldbook_delete","uid":0,"summary":"..."}',
+  ']}',
+  '</cw_patch>',
+].join('\n');
+
+export function getStandaloneWorldbookProtocolGuide(mode: AuthoringMode): string {
+  if (mode === 'patch') {
+    return `${STANDALONE_WB_READ_GUIDE}\n\n${STANDALONE_WB_PATCH_GUIDE}`;
+  }
+  return `${STANDALONE_WB_READ_GUIDE}\n\n当前处于讨论/提炼模式，请直接输出结构化条目正文与配置建议，勿输出 <cw_patch>。`;
 }
 
 // Re-export logic labels used by catalog helpers if needed by callers

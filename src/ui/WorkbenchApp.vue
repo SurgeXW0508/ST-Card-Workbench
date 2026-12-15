@@ -319,7 +319,11 @@ const minimizedPillLabel = computed(() => {
   if (props.store.isBoundCardInLiveAudition.value) {
     return `试演中${floorSuffix}`;
   }
-  return `写卡工作台${floorSuffix}`;
+  const boundName = props.store.activeThread.value.boundCard?.displayName;
+  if (props.store.isBoundCardActiveInHost.value && floor >= 0) {
+    return `${boundName || '写卡工作台'} · #${floor}`;
+  }
+  return boundName ? `写卡工作台 · ${boundName}` : '写卡工作台';
 });
 
 // Layout dropdown menu items (Phase 6 §4.1: docked width presets folded into layout menu)
@@ -614,7 +618,7 @@ const boundCardLabel = computed(() => {
     :class="overlayModeClass"
     :style="dockedOverlayStyle"
     role="dialog"
-    aria-modal="true"
+    :aria-modal="isDualPane || isMobileViewport ? 'true' : 'false'"
     aria-label="写卡工作台"
   >
     <!-- Docked Left-Edge Drag Resize Handle (§4.1) -->

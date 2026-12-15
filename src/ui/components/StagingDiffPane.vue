@@ -346,12 +346,28 @@ function getMetaFieldLabel(rawKey: string): string {
   return META_FIELD_LABELS[rawKey] ?? rawKey;
 }
 
+const REGEX_PLACEMENT_LABELS: Record<number, string> = {
+  0: 'MD 显示',
+  1: '用户输入',
+  2: 'AI 输出',
+  3: '斜杠命令',
+  5: '世界书',
+  6: '思维链',
+};
+
+const SUBSTITUTE_REGEX_LABELS: Record<number, string> = {
+  0: '不替换宏',
+  1: '替换宏（原文）',
+  2: '替换宏（转义）',
+};
+
 function formatMetaValue(field: string, value: unknown): string {
   if (value === undefined) return '（未设置）';
   if (value === null) return '默认(null)';
   if (field === 'constant') return value ? '蓝灯常驻' : '绿灯关键词';
   if (field === 'disable' || field === 'disabled') return value ? '禁用' : '启用';
   if (field === 'enabled') return value ? '启用' : '禁用';
+  if (typeof value === 'boolean') return value ? '是' : '否';
   if (field === 'position' && typeof value === 'number') {
     return WORLDBOOK_POSITION_LABELS[value] ?? String(value);
   }
@@ -360,6 +376,16 @@ function formatMetaValue(field: string, value: unknown): string {
   }
   if (field === 'role' && typeof value === 'number') {
     return WORLDBOOK_ROLE_LABELS[value] ?? String(value);
+  }
+  if (field === 'substituteRegex' && typeof value === 'number') {
+    return SUBSTITUTE_REGEX_LABELS[value] ?? String(value);
+  }
+  if (field === 'placement' && Array.isArray(value)) {
+    return (
+      value
+        .map((v) => (typeof v === 'number' ? (REGEX_PLACEMENT_LABELS[v] ?? String(v)) : String(v)))
+        .join('、') || '（空）'
+    );
   }
   if (Array.isArray(value)) return value.join(', ') || '（空）';
   if (typeof value === 'object') {

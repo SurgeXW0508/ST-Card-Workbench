@@ -450,4 +450,77 @@ describe('Phase 6D: Right Panes, Write Safety Model, Split Assets & Consistency'
     appAssetsBound.unmount();
     await store.dispose();
   });
+
+  it('Live-audit polish: formats boolean & regex placement metadata in Chinese and ensures CompatAndBudgetPane inputs pass HTML5 step validity', async () => {
+    const { default: CompatAndBudgetPane } = await import('@/ui/components/CompatAndBudgetPane.vue');
+    const { store } = makeTestHarness();
+    await store.initialize();
+    await store.bindActiveThreadToExistingCard('Alice.png', 'Alice');
+
+    store.stageDiffItems([
+      {
+        id: 'diff_rx_meta',
+        targetAvatar: 'Alice.png',
+        op: {
+          kind: 'regex_add',
+          script: {
+            scriptName: '状态栏显示',
+            findRegex: '/<status>/g',
+            replaceString: '<div>ok</div>',
+            trimStrings: [],
+            placement: [2],
+            disabled: false,
+            markdownOnly: true,
+            promptOnly: false,
+            runOnEdit: true,
+            substituteRegex: 0,
+            minDepth: null,
+            maxDepth: null,
+          },
+        },
+        summary: '新增状态栏显示正则',
+        selected: true,
+        status: 'pending',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ]);
+
+    const appDiff = createApp(StagingDiffPane, { store, isDualPane: true });
+    appDiff.mount(mountEl);
+    await flushUi();
+
+    const diffText = mountEl.querySelector('.st-cw-meta-diff')?.textContent ?? '';
+    expect(diffText).toContain('AI 输出');
+    expect(diffText).toContain('不替换宏');
+    expect(diffText).toContain('是');
+    expect(diffText).toContain('否');
+    expect(diffText).not.toContain('true');
+    expect(diffText).not.toContain('false');
+    appDiff.unmount();
+
+    // Verify CompatAndBudgetPane HTML5 step validity & full-compat radio stays synced before confirmation
+    const appCompat = createApp(CompatAndBudgetPane, { store });
+    appCompat.mount(mountEl);
+    await flushUi();
+
+    const readCharsInput = mountEl.querySelector('#st_cw_cfg_read_chars') as HTMLInputElement;
+    expect(readCharsInput.checkValidity()).toBe(true);
+    const maxOutInput = mountEl.querySelector('#st_cw_cfg_max_out') as HTMLInputElement;
+    maxOutInput.value = '8192';
+    expect(maxOutInput.checkValidity()).toBe(true);
+
+    const fullRadio = mountEl.querySelector('input[type="radio"][value="full"]') as HTMLInputElement;
+    const stdRadio = mountEl.querySelector('input[type="radio"][value="standard"]') as HTMLInputElement;
+    fullRadio.checked = true;
+    fullRadio.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+    // Before clicking '确认开启完整档', native radio state must snap back to 'standard'!
+    expect(fullRadio.checked).toBe(false);
+    expect(stdRadio.checked).toBe(true);
+    expect(mountEl.textContent).toContain('确认开启完整档');
+
+    appCompat.unmount();
+    await store.dispose();
+  });
 });

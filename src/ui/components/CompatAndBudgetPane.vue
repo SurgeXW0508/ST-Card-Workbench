@@ -30,13 +30,23 @@ const COMPAT_OPTIONS: Array<{ value: CompatLevel; label: string; desc: string }>
   },
 ];
 
-function handleSelectCompat(level: CompatLevel): void {
+function handleSelectCompat(level: CompatLevel, event?: Event): void {
   if (
     level === 'full' &&
     !props.store.uiPrefs.fullCompatWarningAck &&
     props.store.activeCompatLevel.value !== 'full'
   ) {
     pendingFullConfirm.value = true;
+    const input = event?.target as HTMLInputElement | null;
+    if (input) {
+      input.checked = false;
+      const activeVal = props.store.activeCompatLevel.value;
+      const group = input.closest('[role="radiogroup"]');
+      const activeRadio = group?.querySelector<HTMLInputElement>(
+        `input[type="radio"][value="${activeVal}"]`,
+      );
+      if (activeRadio) activeRadio.checked = true;
+    }
     return;
   }
   pendingFullConfirm.value = false;
@@ -126,7 +136,7 @@ function handleRetainReadTurnsInput(event: Event): void {
               :value="opt.value"
               :checked="store.activeCompatLevel.value === opt.value"
               :disabled="store.isGenerating.value"
-              @change="handleSelectCompat(opt.value)"
+              @change="handleSelectCompat(opt.value, $event)"
             />
             <span class="st-cw-compat-radio-body">
               <strong>{{ opt.label }}</strong>
@@ -251,7 +261,7 @@ function handleRetainReadTurnsInput(event: Event): void {
               class="st-cw-input"
               type="number"
               min="256"
-              step="1024"
+              step="256"
               :value="store.contextBudget.value.maxOutputTokensOverride ?? ''"
               placeholder="留空则跟随宿主"
               @change="handleMaxTokensOverrideInput"
@@ -291,7 +301,7 @@ function handleRetainReadTurnsInput(event: Event): void {
               class="st-cw-input"
               type="number"
               min="2000"
-              step="4000"
+              step="2000"
               :disabled="store.contextBudget.value.unlimitedPassThrough"
               :value="store.contextBudget.value.readMaxChars"
               @change="handleReadMaxCharsInput"

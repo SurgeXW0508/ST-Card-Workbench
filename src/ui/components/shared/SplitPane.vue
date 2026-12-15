@@ -78,6 +78,7 @@ function onPointerUp(): void {
 function handlePointerDown(event: PointerEvent): void {
   if (event.button !== 0) return;
   event.preventDefault();
+  (event.currentTarget as HTMLElement | null)?.focus();
   dragRatio.value = clampSplitRatio(props.ratio);
   dragCollapsed.value = props.collapsedPane;
   isDragging.value = true;

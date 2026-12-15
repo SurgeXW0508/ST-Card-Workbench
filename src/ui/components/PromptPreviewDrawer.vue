@@ -107,13 +107,23 @@ const displayedPreviewItems = computed(() => {
   }));
 });
 
-function handleSelectCompatLevel(level: CompatLevel): void {
+function handleSelectCompatLevel(level: CompatLevel, event?: Event): void {
   if (
     level === 'full' &&
     !props.store.uiPrefs.fullCompatWarningAck &&
     props.store.activeCompatLevel.value !== 'full'
   ) {
     pendingFullCompatConfirm.value = true;
+    const input = event?.target as HTMLInputElement | null;
+    if (input) {
+      input.checked = false;
+      const activeVal = props.store.activeCompatLevel.value;
+      const group = input.closest('[role="radiogroup"]');
+      const activeRadio = group?.querySelector<HTMLInputElement>(
+        `input[type="radio"][value="${activeVal}"]`,
+      );
+      if (activeRadio) activeRadio.checked = true;
+    }
     return;
   }
   pendingFullCompatConfirm.value = false;
@@ -295,7 +305,7 @@ function sourceBadgeClass(badge: string): string {
                 :value="opt.value"
                 :checked="store.activeCompatLevel.value === opt.value"
                 :disabled="store.isGenerating.value"
-                @change="handleSelectCompatLevel(opt.value)"
+                @change="handleSelectCompatLevel(opt.value, $event)"
               />
               <span class="st-cw-compat-radio-body">
                 <strong>{{ opt.label }}</strong>

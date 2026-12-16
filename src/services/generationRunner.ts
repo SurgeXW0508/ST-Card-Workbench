@@ -301,6 +301,24 @@ function appendNotice(existing: string | undefined, addition: string): string {
   return `${existing.trim()}\n${trimmed}`;
 }
 
+// A regenerated reply can reuse the assistant id. Retained work belongs to the old version.
+export function detachMessageProposals(
+  thread: ThreadDocument,
+  replacedIds: ReadonlySet<string>,
+  keepAll = false,
+): void {
+  if (!thread.stagingDiff) return;
+  thread.stagingDiff = thread.stagingDiff.filter((item) => {
+    if (!item.sourceMessageId || !replacedIds.has(item.sourceMessageId)) return true;
+    if (!keepAll && item.status !== 'applied' && !item.userEdited &&
+        !(item.op.kind === 'worldbook_add' && item.op.pendingBinding)) return false;
+    delete item.sourceMessageId;
+    delete item.localBlockKey;
+    item.selected = false;
+    return true;
+  });
+}
+
 /**
  * Single-active-generation runner enforcing:
  * - At most ONE in-flight generation per workbench instance.
@@ -801,18 +819,7 @@ export class GenerationRunner {
       ? deepClone(target.thread.stagingDiff)
       : undefined;
 
-    // Phase 7B (§3.3): preserve user-edited pending proposals on regeneration so manual tweaks are never silently discarded.
-    if (!append && Array.isArray(target.thread.stagingDiff)) {
-      const replacedIds = new Set(originalChain.map((m) => m.id));
-      target.thread.stagingDiff = target.thread.stagingDiff.filter(
-        (item) =>
-          !item.sourceMessageId ||
-          !replacedIds.has(item.sourceMessageId) ||
-          item.status === 'applied' ||
-          item.userEdited === true ||
-          (item.op.kind === 'worldbook_add' && Boolean(item.op.pendingBinding)),
-      );
-    }
+    if (!append) detachMessageProposals(target.thread, new Set(originalChain.map((m) => m.id)));
 
     // Anchor object for hop 0 (reuse `assistantMessage` when single-message regen so external refs stay synced)
     const firstAssistant: WorkbenchMessage =

@@ -103,6 +103,58 @@ export type CreateStandaloneWorldbookOutcome =
       error: string;
     };
 
+// All proposals are checked against one fresh snapshot. Reject overlapping writes
+// before any snapshot or host change, including when forcing an external conflict.
+function overlappingWriteError(items: readonly StagingDiffItem[]): string | null {
+  const seen = new Map<string, Set<string>>();
+  for (const { op } of items) {
+    let target: string;
+    let fields = ['*'];
+    switch (op.kind) {
+      case 'card_field_update':
+        target = 'card:' + op.field;
+        break;
+      case 'greeting_set_main':
+        target = 'card:first_mes';
+        break;
+      case 'greeting_update':
+      case 'greeting_delete':
+        target = 'greeting:' + op.index;
+        break;
+      case 'worldbook_update':
+      case 'worldbook_delete':
+        target = 'worldbook:' + op.uid;
+        if (op.kind === 'worldbook_update') {
+          fields = Object.keys(op.fields);
+          if (op.contentEdit) fields.push('content');
+        }
+        break;
+      case 'regex_update':
+      case 'regex_delete':
+        target = 'regex:' + op.id;
+        if (op.kind === 'regex_update') fields = Object.keys(op.patch);
+        break;
+      case 'card_script_update':
+      case 'card_script_delete':
+        target = 'script:' + op.id;
+        if (op.kind === 'card_script_update') {
+          fields = Object.keys(op.patch);
+          if (op.contentEdit) fields.push('content');
+        }
+        break;
+      default:
+        continue;
+    }
+    const previous = seen.get(target) ?? new Set<string>();
+    if (previous.has('*') || fields.some((f) => previous.has(f) || (f === '*' && previous.size))) {
+      return '多项提案修改了同一目标的相同字段，请只勾选其中一项后再写入。';
+    }
+    for (const field of fields) previous.add(field);
+    seen.set(target, previous);
+  }
+  return null;
+}
+
 /**
  * Serialized host asset write transaction coordinator (Phase 2 §2.2, §2.4 & Pre-Merge Safety Hardening).
  * Ensures:
@@ -195,6 +247,8 @@ export class AssetWriteTransaction {
    * Unified transaction for Manual Editor Save & Staging Diff Apply.
    */
   public async executeOps(params: ExecuteOpsParams): Promise<AssetWriteOutcome> {
+    const overlap = overlappingWriteError(params.items);
+    if (overlap) return { status: 'error', error: overlap };
     if (params.items.length === 0) {
       return { status: 'error', error: '没有待写入的修改项' };
     }
@@ -1022,6 +1076,8 @@ export class AssetWriteTransaction {
   public async executeStandaloneWorldbookOps(
     params: ExecuteStandaloneWorldbookOpsParams,
   ): Promise<StandaloneWorldbookWriteOutcome> {
+    const overlap = overlappingWriteError(params.items);
+    if (overlap) return { status: 'error', error: overlap };
     if (params.items.length === 0) {
       return { status: 'error', error: '没有待写入的独立世界书修改项' };
     }

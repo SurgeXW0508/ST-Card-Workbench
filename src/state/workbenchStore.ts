@@ -1,3 +1,4 @@
+import { computeFingerprint } from '@/domain/fingerprint';
 import { computed, reactive, ref } from 'vue';
 import type {
   AssetSubTab,
@@ -197,6 +198,7 @@ import { TurnImageCache } from '@/services/turnImageCache';
 import {
   continuationScope,
   GenerationRunner,
+  detachMessageProposals,
   type BoundGenerationTarget,
   type ProtocolContinuationConfig,
 } from '@/services/generationRunner';
@@ -634,6 +636,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   let storage: WorkbenchStorageProvider = storageFactory(initialStorageMode);
   let persistenceQueue = new PersistenceQueue(storage);
+  let initialUnsavedThreadId: string | null = null;
   let threadRepo = new ThreadRepository(storage);
   let snapshotRepo = new SnapshotRepository(storage);
   const writeTx = new AssetWriteTransaction(hostAssetBridge, () => snapshotRepo);
@@ -2159,6 +2162,15 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     return !disposed && coreReadError.value === null;
   }
 
+  function assetWriteBlockReason(kind: 'character_card' | 'standalone_worldbook'): string | null {
+    const profile = threadProfileState.value;
+    if (!canMutate() || threadReadError.value !== null || profile.status !== 'ok' ||
+        profile.bindingKind !== kind) {
+      return profile.blockReason || '当前对话只读或目标类型不匹配，无法写入资产。';
+    }
+    return null;
+  }
+
   function blockIfWritingAsset(actionLabel?: string): boolean {
     if (!isWritingAsset.value) return false;
     threadActionError.value = actionLabel
@@ -2600,6 +2612,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   function enqueueActiveThreadSave(immediate = false): Promise<void> {
     if (!canMutate() || threadReadError.value !== null) return Promise.resolve();
     syncActiveThreadSummaryInMemory();
+    initialUnsavedThreadId = null;
     const threadSnap = snapshotThread(activeThread.value);
     const indexSnap = snapshotThreadsIndex();
     return Promise.all([
@@ -3246,6 +3259,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
       applyConfigDocument(loadedConfig);
 
+      initialUnsavedThreadId = null;
       if (loadedIndex && loadedIndex.threads.length > 0) {
         threadsIndex.threads = loadedIndex.threads.map((t) => ({ ...t }));
         const targetId = loadedIndex.activeThreadId ?? loadedIndex.threads[0].id;
@@ -3259,6 +3273,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
         clearBoundAssetProjection();
         const fresh = createDefaultThread();
         activeThread.value = fresh;
+        initialUnsavedThreadId = fresh.id;
         threadsIndex.threads = [];
         syncActiveThreadSummaryInMemory();
       }
@@ -3765,9 +3780,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       outputParserId: TaskProfileOutputParserId;
     },
   ): { ok: true; profile: TaskProfile } | { ok: false; errors: string[] } {
-    if (!canMutate()) {
+    if (!canMutate() || blockIfWritingAsset('修改模式') || blockIfGenerating('修改模式')) {
       return { ok: false, errors: ['工作台处于只读错误态，禁止修改模式配置。'] };
     }
+    invalidatePreFlightGeneration();
     const existingList = config.taskProfiles ?? [];
     const existingIdx = draft.id ? existingList.findIndex((p) => p.id === draft.id) : -1;
     const existing = existingIdx >= 0 ? existingList[existingIdx] : null;
@@ -3844,12 +3860,13 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function deleteTaskProfile(profileId: string): { ok: boolean; error?: string; affectedThreadCount?: number } {
-    if (!canMutate()) {
+    if (!canMutate() || blockIfWritingAsset('修改模式') || blockIfGenerating('修改模式')) {
       return { ok: false, error: '工作台处于只读错误态，禁止删除模式。' };
     }
     if (isProtectedBuiltinProfileId(profileId)) {
       return { ok: false, error: '默认「角色卡创作」模式受保护，不可删除。' };
     }
+    invalidatePreFlightGeneration();
     const list = config.taskProfiles ?? [];
     const idx = list.findIndex((p) => p.id === profileId);
     if (idx < 0) {
@@ -3880,7 +3897,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function resetBuiltinTaskProfile(profileId: string): boolean {
-    if (!canMutate()) return false;
+    if (!canMutate() || blockIfWritingAsset('修改模式') || blockIfGenerating('修改模式')) return false;
+    invalidatePreFlightGeneration();
     const builtin = getBuiltinTaskProfileById(profileId);
     if (!builtin) return false;
     if (!Array.isArray(config.taskProfiles)) {
@@ -3917,9 +3935,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   function importTaskProfilesFromJson(
     jsonText: string,
   ): { ok: true; importedCount: number; updatedCount: number } | { ok: false; errors: string[] } {
-    if (!canMutate()) {
+    if (!canMutate() || blockIfWritingAsset('修改模式') || blockIfGenerating('修改模式')) {
       return { ok: false, errors: ['工作台处于只读错误态，禁止导入模式配置。'] };
     }
+    invalidatePreFlightGeneration();
     const parsed = parseImportedTaskProfilesJson(jsonText);
     if (!parsed.ok) {
       return parsed;
@@ -4246,9 +4265,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     }
 
     invalidatePreFlightGeneration();
-    await generationRunner.stopAndWait();
-    await persistenceQueue.flushAll();
-    if (disposed || blockIfWritingAsset('切换目标角色卡')) return;
+    if (!(await prepareThreadCreation())) return;
 
     const matching = threadsIndex.threads
       .filter((t) => t.boundCardAvatar === avatar)
@@ -4272,6 +4289,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     assetLoading.value = true;
     draftInput.value = '';
     clearPendingAttachments();
+    clearPendingImages();
     threadReadError.value = null;
     threadActionError.value = null;
     try {
@@ -4704,6 +4722,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       snapshotLabel?: string;
     } = {},
   ): Promise<StandaloneWorldbookWriteOutcome> {
+    const blocked = assetWriteBlockReason('standalone_worldbook');
+    if (blocked) return { status: 'error', error: blocked };
     const originThread = activeThread.value;
     const originWbName = originThread.boundWorldbookName?.trim() || '';
     const originStorage = storage;
@@ -4816,6 +4836,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       snapshotLabel?: string;
     } = {},
   ): Promise<StandaloneWorldbookWriteOutcome> {
+    const blocked = assetWriteBlockReason('standalone_worldbook');
+    if (blocked) return { status: 'error', error: blocked };
     const originThread = activeThread.value;
     const originWbName = originThread.boundWorldbookName?.trim() || '';
     const originStorage = storage;
@@ -4944,6 +4966,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     snapshotId: string,
     options: { skipSnapshotOnFailure?: boolean } = {},
   ): Promise<StandaloneWorldbookWriteOutcome> {
+    const blocked = assetWriteBlockReason('standalone_worldbook');
+    if (blocked) return { status: 'error', error: blocked };
     const originThread = activeThread.value;
     const originWbName = originThread.boundWorldbookName?.trim() || '';
     const originStorage = storage;
@@ -5047,21 +5071,14 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     const comment = (fields.comment || params.block.title || params.block.tagName).trim();
     fields.comment = comment;
 
-    // Idempotency guard: match same `(sourceMessageId, localBlockKey)` OR equivalent existing `worldbook_add`
-    const existing = list.find((item) => {
-      if (item.sourceMessageId === params.sourceMessageId && item.localBlockKey === params.block.blockKey) {
-        return true;
-      }
-      if (
-        item.op.kind === 'worldbook_add' &&
-        (item.op.worldbookName ?? '') === targetWorldbookName &&
-        (item.op.fields.comment ?? '').trim() === comment &&
-        item.op.fields.content === fields.content
-      ) {
-        return true;
-      }
-      return false;
-    });
+    const fingerprint = computeFingerprint(fields);
+    const existing = list.find((item) =>
+      item.op.kind === 'worldbook_add' &&
+      item.targetScope === targetScope && item.targetAvatar === targetAvatar &&
+      (item.op.worldbookName ?? '') === targetWorldbookName &&
+      ((item.sourceMessageId === params.sourceMessageId && item.localBlockKey === params.block.blockKey) ||
+        computeFingerprint(item.op.fields) === fingerprint),
+    );
     if (existing) {
       return {
         status: 'duplicate',
@@ -5164,6 +5181,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   function setAuthoringMode(mode: AuthoringMode): void {
     if (!canMutate() || threadReadError.value !== null || blockIfGenerating('切换写卡模式')) return;
+    invalidatePreFlightGeneration();
     activeThread.value.authoringMode = mode;
     activeThread.value.updatedAt = Date.now();
     void enqueueActiveThreadSave();
@@ -5247,9 +5265,11 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
   function stageDiffItems(items: readonly StagingDiffItem[]): number {
     if (!canMutate() || blockIfGenerating('推入待审提案')) return 0;
-    if (!items.length) return 0;
+    const kind = threadProfileState.value.bindingKind;
+    if (!items.length || (kind !== 'character_card' && kind !== 'standalone_worldbook') ||
+        assetWriteBlockReason(kind) || items.some((item) => item.targetScope && item.targetScope !== kind)) return 0;
     const list = ensureStagingDiffArray();
-    const isStandalone = threadProfileState.value.bindingKind === 'standalone_worldbook';
+    const isStandalone = kind === 'standalone_worldbook';
     const avatar = isStandalone
       ? undefined
       : (boundAsset.value?.avatar ?? activeThread.value.boundCard?.avatar);
@@ -5257,7 +5277,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     for (const raw of items) {
       const cloned = deepClone(raw);
       cloned.id = cloned.id || generateSafeId('diff');
-      if (isStandalone || cloned.targetScope === 'standalone_worldbook') {
+      if (isStandalone) {
         cloned.targetScope = 'standalone_worldbook';
         delete cloned.targetAvatar;
       } else {
@@ -5453,6 +5473,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       snapshotLabel?: string;
     } = {},
   ): Promise<AssetWriteOutcome> {
+    const blocked = assetWriteBlockReason('character_card');
+    if (blocked) return { status: 'error', error: blocked };
     const originThread = activeThread.value;
     const originAvatar = originThread.boundCard?.avatar;
     const originStorage = storage;
@@ -5651,6 +5673,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
       snapshotLabel?: string;
     } = {},
   ): Promise<AssetWriteOutcome> {
+    const blocked = assetWriteBlockReason('character_card');
+    if (blocked) return { status: 'error', error: blocked };
     const originThread = activeThread.value;
     const originAvatar = originThread.boundCard?.avatar;
     const originStorage = storage;
@@ -5757,6 +5781,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   async function bindOrCreatePrimaryWorldbook(
     params: Omit<BindWorldbookParams, 'avatar'>,
   ): Promise<AssetWriteOutcome> {
+    const blocked = assetWriteBlockReason('character_card');
+    if (blocked) return { status: 'error', error: blocked };
     const originThread = activeThread.value;
     const originAvatar = originThread.boundCard?.avatar;
     const originStorage = storage;
@@ -5886,6 +5912,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     snapshotId: string,
     options: { skipSnapshotOnFailure?: boolean } = {},
   ): Promise<AssetWriteOutcome> {
+    const blocked = assetWriteBlockReason('character_card');
+    if (blocked) return { status: 'error', error: blocked };
     const originThread = activeThread.value;
     const originAvatar = originThread.boundCard?.avatar;
     const originStorage = storage;
@@ -5977,6 +6005,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     switchThreadToCopy?: boolean;
     worldbookBaseName?: string;
   }): Promise<SaveAsNewCardCopyOutcome> {
+    const blocked = assetWriteBlockReason('character_card');
+    if (blocked) return { ok: false, error: blocked };
     const originThread = activeThread.value;
     const sourceAvatar = originThread.boundCard?.avatar;
     const originStorage = storage;
@@ -6066,6 +6096,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   }
 
   function authorizeCardRegex(avatar?: string): boolean {
+    if (assetWriteBlockReason('character_card')) return false;
     const targetAvatar = avatar ?? pendingRegexAuthAvatar.value ?? boundAsset.value?.avatar;
     if (!targetAvatar) return false;
     const ok = hostAssetBridge.authorizeCardRegex(targetAvatar);
@@ -6310,24 +6341,54 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     };
   }
 
+  // Flush actual edits, never save an old window's cached copy just because we leave it.
+  async function prepareThreadCreation(): Promise<boolean> {
+    const origin = activeThread.value;
+    const repo = threadRepo;
+    const queue = persistenceQueue;
+    const valid = () => canMutate() && repo === threadRepo && activeThread.value === origin &&
+      !isWritingAsset.value && !generationRunner.isRunning();
+    await generationRunner.stopAndWait();
+    try {
+      const flushed = await queue.flushAll();
+      if (!valid()) return false;
+      if (!flushed.ok) throw new Error(flushed.errors.map((e) => e.message).join('；'));
+      const latest = await repo.loadThreadsIndex();
+      if (!valid()) return false;
+      if (!latest && initialUnsavedThreadId === null && threadsIndex.threads.length > 0) {
+        throw new Error('对话索引已不存在，请刷新后重试。');
+      }
+      const summaries = latest?.threads ?? [];
+      // Only the empty first-run thread can exist solely in memory.
+      if (origin.id === initialUnsavedThreadId && !summaries.some((t) => t.id === origin.id)) {
+        const previous = await repo.loadThread(origin.id);
+        if (!valid()) return false;
+        if (previous.status === 'missing' && initialUnsavedThreadId === origin.id) {
+          await queue.enqueue(getThreadFileName(origin.id), snapshotThread(origin), { immediate: true });
+          if (!valid()) return false;
+          const saved = await queue.flushAll();
+          if (!valid()) return false;
+          if (!saved.ok) throw new Error(saved.errors.map((e) => e.message).join('；'));
+          const summary = threadsIndex.threads.find((t) => t.id === origin.id);
+          if (summary) summaries.push(summary);
+        }
+      }
+      threadsIndex.threads = summaries;
+      return true;
+    } catch (err) {
+      if (valid()) threadActionError.value = '新建对话失败，已保留当前对话。' + String(err);
+      return false;
+    }
+  }
+
   async function createThread(
     title?: string,
     options?: { profileId?: string },
   ): Promise<void> {
     if (!canMutate() || blockIfWritingAsset('新建对话')) return;
     invalidatePreFlightGeneration();
-    await generationRunner.stopAndWait();
-    await persistenceQueue.flushAll();
-    if (disposed || blockIfWritingAsset('新建对话')) return;
-
+    if (!(await prepareThreadCreation())) return;
     saveActiveThreadComposerDraft();
-    if (threadReadError.value === null && activeThread.value?.id) {
-      await persistenceQueue.enqueue(
-        getThreadFileName(activeThread.value.id),
-        generationRunner.cloneThreadSafeForPersistence(activeThread.value),
-        { immediate: true },
-      );
-    }
     threadReadError.value = null;
     threadActionError.value = null;
 
@@ -6612,6 +6673,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     const isPreFlightStillValid = (): boolean =>
       !disposed &&
+      threadProfileState.value.status === 'ok' &&
       preFlightSeq === preFlightGenerationSeq &&
       storage === originStorage &&
       activeThread.value === originThread &&
@@ -7060,6 +7122,8 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     const isPreFlightStillValid = (): boolean =>
       !disposed &&
+      originThread.messages[idx] === targetMsg &&
+      threadProfileState.value.status === 'ok' &&
       preFlightSeq === preFlightGenerationSeq &&
       storage === originStorage &&
       activeThread.value === originThread &&
@@ -7246,6 +7310,7 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
 
     const isPreFlightStillValid = (): boolean =>
       !disposed &&
+      threadProfileState.value.status === 'ok' &&
       preFlightSeq === preFlightGenerationSeq &&
       storage === originStorage &&
       activeThread.value === originThread &&
@@ -7358,7 +7423,10 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   function editMessage(messageId: string, newContent: string): void {
     if (!canMutate() || threadReadError.value !== null || blockIfGenerating('编辑消息')) return;
     const msg = activeThread.value.messages.find((m) => m.id === messageId);
-    if (!msg || msg.content === newContent) return;
+    if (!msg || msg.content === newContent || blockIfWritingAsset('编辑消息')) return;
+    invalidatePreFlightGeneration();
+    detachMessageProposals(activeThread.value, new Set([messageId]), true);
+    delete msg.patchSummary;
     msg.content = newContent;
     delete msg.continuationScope;
     delete msg.truncatedByLength;
@@ -7375,21 +7443,12 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
   function deleteMessage(messageId: string): void {
     if (!canMutate() || threadReadError.value !== null || blockIfGenerating('删除消息')) return;
     const idx = activeThread.value.messages.findIndex((m) => m.id === messageId);
-    if (idx < 0) return;
+    if (idx < 0 || blockIfWritingAsset('删除消息')) return;
+    invalidatePreFlightGeneration();
     activeThread.value.messages.splice(idx, 1);
     turnImageCache.clearMessage(activeThread.value.id, messageId);
     turnImageCacheRevision.value++;
-    if (pendingReleasedImageConfirm.value?.messageId === messageId || pendingReleasedImageConfirm.value?.rootUserMessageId === messageId) {
-      pendingReleasedImageConfirm.value = null;
-    }
-    if (Array.isArray(activeThread.value.stagingDiff)) {
-      activeThread.value.stagingDiff = activeThread.value.stagingDiff.filter(
-        (item) =>
-          item.sourceMessageId !== messageId ||
-          item.status === 'applied' ||
-          (item.op.kind === 'worldbook_add' && Boolean(item.op.pendingBinding)),
-      );
-    }
+    detachMessageProposals(activeThread.value, new Set([messageId]));
     activeThread.value.updatedAt = Date.now();
     void enqueueActiveThreadSave();
   }

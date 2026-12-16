@@ -219,7 +219,7 @@ function isBlockquoteLine(text: string, lineStart: number, limit: number): boole
 
 function containsProtectedArtifactBefore(prefix: string): boolean {
   if (/<cw_(?:read|patch)\b/i.test(prefix)) return true;
-  if (/<[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+(?:\s[^>]*)?>/.test(prefix)) return true;
+  if (/<[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_\u4e00-\u9fff-]+(?:\s[^>]*)?>/.test(prefix)) return true;
   if (/【(?:配置建议|正面提示词|负面提示词|酒馆工具箱资料信息|生成参数|基础提示词)】/.test(prefix)) {
     return true;
   }
@@ -633,7 +633,7 @@ function scanInsideCleanSlice(
       }
 
       // Paired non-protocol XML/business tag (e.g. <Item_Sword>...</Item_Sword>, <example>...</example>, <think>...</think>)
-      const otherTagMatch = /^<([A-Za-z][A-Za-z0-9_:-]*)(?:\s[^>]*)?>/.exec(probe);
+      const otherTagMatch = /^<([A-Za-z][A-Za-z0-9_:\u4e00-\u9fff-]*)(?:\s[^>]*)?>/.exec(probe);
       if (otherTagMatch && !/\/\s*>$/.test(otherTagMatch[0])) {
         const tagName = otherTagMatch[1];
         const lower = tagName.toLowerCase();

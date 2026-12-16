@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue';
 import type {
   PatchOperation,
+  RawWorldbookEntry,
   StagingDiffItem,
 } from '@/types';
 import {
@@ -50,11 +51,11 @@ const emit = defineEmits<{
 const isStandaloneMode = computed(
   () => props.store.threadProfileState.value.bindingKind === 'standalone_worldbook',
 );
-const hasWritableTarget = computed(() =>
-  isStandaloneMode.value
-    ? props.store.standaloneWorldbookAsset.value?.status === 'loaded'
-    : Boolean(props.store.boundAsset.value),
-);
+const hasWritableTarget = computed(() => {
+  const profile = props.store.threadProfileState.value;
+  return profile.status === 'ok' &&
+    (isStandaloneMode.value ? profile.canEditWorldbookAssets : profile.canEditCardAssets);
+});
 const activeWorldbookForPreview = computed(() =>
   isStandaloneMode.value
     ? (props.store.standaloneWorldbookAsset.value?.status === 'loaded'
@@ -574,6 +575,7 @@ function canInlineTweak(op: PatchOperation): boolean {
   );
 }
 
+let tweakBaseline: RawWorldbookEntry | undefined;
 let initialEditComment = '';
 let initialEditKeys = '';
 let initialEditText = '';
@@ -602,9 +604,14 @@ function startTweak(item: StagingDiffItem): void {
     editKeysDraft.value = Array.isArray(op.fields.key) ? op.fields.key.join(', ') : '';
     editTextDraft.value = op.fields.content ?? '';
   } else if (op.kind === 'worldbook_update') {
-    const asset = props.store.boundAsset.value;
-    const wbKey = asset?.worldbook ? findWorldbookEntryKey(asset.worldbook, op.uid) : null;
-    const currentEntry = wbKey && asset?.worldbook ? asset.worldbook.entries[wbKey] : undefined;
+    const wb = activeWorldbookForPreview.value;
+    const key = wb && canRebaselineItem(item) ? findWorldbookEntryKey(wb, op.uid) : null;
+    const currentEntry = key != null && wb ? wb.entries[key] : undefined;
+    if (!currentEntry) {
+      editingDiffId.value = null;
+      return;
+    }
+    tweakBaseline = { ...currentEntry, key: [...(currentEntry.key ?? [])] };
     editCommentDraft.value =
       typeof op.fields.comment === 'string'
         ? op.fields.comment
@@ -677,6 +684,11 @@ function saveTweak(item: StagingDiffItem): void {
     }
   }
 
+  if (item.op.kind === 'worldbook_update' &&
+      (!tweakBaseline || !canRebaselineItem(item) || editingDiffId.value !== item.id)) {
+    editError.value = '目标世界书已变化，请重新打开微调。';
+    return;
+  }
   props.store.updateDiffItem(item.id, (clone) => {
     const op = clone.op;
     if (
@@ -692,9 +704,7 @@ function saveTweak(item: StagingDiffItem): void {
       op.fields.key = splitWorldbookKeywords(editKeysDraft.value);
       op.fields.content = editTextDraft.value;
     } else if (op.kind === 'worldbook_update') {
-      const asset = props.store.boundAsset.value;
-      const wbKey = asset?.worldbook ? findWorldbookEntryKey(asset.worldbook, op.uid) : null;
-      const currentEntry = wbKey && asset?.worldbook ? asset.worldbook.entries[wbKey] : undefined;
+      const currentEntry = tweakBaseline;
       if (editCommentDraft.value !== initialEditComment) {
         if (op.expectedBefore.comment === undefined && currentEntry) {
           op.expectedBefore.comment = currentEntry.comment;
@@ -1403,7 +1413,8 @@ function getKindLabel(op: PatchOperation): string {
 
               <div class="st-cw-toolbar-row st-cw-justify-end">
                 <button
-                  v-if="item.status !== 'applied' && canInlineTweak(item.op)"
+                  v-if="item.status !== 'applied' && canInlineTweak(item.op) &&
+                    (item.op.kind !== 'worldbook_update' || canRebaselineItem(item))"
                   type="button"
                   class="st-cw-btn st-cw-btn--sm"
                   :disabled="store.isGenerating.value"

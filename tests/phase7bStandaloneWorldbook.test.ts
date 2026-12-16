@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import StagingDiffPane from '@/ui/components/StagingDiffPane.vue';
+import { getThreadFileName } from '@/services/storage/types';
 import { createApp, nextTick } from 'vue';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
@@ -1178,6 +1180,200 @@ describe('Phase 7B: Native Standalone Worldbook, Zero-LLM Toolbox Proposals & Ho
     expect(auditHost.textContent).not.toContain('全卡体检');
     auditApp.unmount();
 
+    await store.dispose();
+  });
+});
+
+describe('Phase 7 review regressions', () => {
+  async function setup(replies: string[], storage = createMemoryStorage('server_files')) {
+    const server = createMockHostServer();
+    server.diskWorldbooks.set('Book', { entries: { '3': makeWorldbookEntry(3, {
+      comment: 'original title', content: 'original body', key: ['original key'], order: 111,
+    }) } });
+    const { channel, sendSpy } = makeMockChannel(replies.map((content) => ({ content })));
+    const store = createWorkbenchStore({
+      channel, hostAssetBridge: server.bridge, storageFactory: () => storage,
+      presetSync: new HostPresetSync({ getContext: () => null }),
+    });
+    await store.initialize();
+    async function bindBook() {
+      await store.createThread(undefined, { profileId: BUILTIN_WORLDBOOK_PROFILE_ID });
+      await store.bindActiveThreadToStandaloneWorldbook('Book');
+    }
+    return { store, storage, server, channel, sendSpy, bindBook };
+  }
+
+  it('creates from a stale window without replacing newer messages or dropping new threads', async () => {
+    const { store, storage } = await setup(['A1']);
+    await store.sendUserMessage('Q1');
+    await store.flushSaves();
+    const id = store.activeThread.value.id;
+    const second = await setup(['A2'], storage);
+    await second.store.sendUserMessage('Q2');
+    await second.store.createThread('other window');
+    const otherId = second.store.activeThread.value.id;
+    await second.store.dispose();
+    await store.createThread('this window');
+    expect(JSON.parse(storage.files.get(getThreadFileName(id))!).messages).toHaveLength(4);
+    expect(store.threadsIndex.threads.map((t) => t.id)).toContain(otherId);
+    await store.dispose();
+  });
+
+  it.each(['delete', 'edit'])('cancels regeneration on %s during token counting', async (action) => {
+    const { store, channel, sendSpy } = await setup(['A1', 'A2', 'stale']);
+    await store.sendUserMessage('Q1');
+    await store.sendUserMessage('Q2');
+    const id = store.activeThread.value.messages[1].id;
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    channel.hasExactTokenizer = () => true;
+    channel.countTokensAsync = async () => { entered(); await gate; return 1; };
+    const pending = store.regenerateAssistantMessage(id);
+    await started;
+    if (action === 'delete') store.deleteMessage(id);
+    else store.editMessage(id, 'edited');
+    release();
+    await pending;
+    await store.refreshLatestState();
+    expect(sendSpy).toHaveBeenCalledTimes(2);
+    expect(store.activeThread.value.messages.map((m) => m.content)).toEqual(
+      action === 'delete' ? ['Q1', 'Q2', 'A2'] : ['Q1', 'edited', 'Q2', 'A2'],
+    );
+    await store.dispose();
+  });
+
+  it('loads standalone order tweak fields and protects the body against newer revisions', async () => {
+    const { store, server, bindBook } = await setup([]);
+    await bindBook();
+    store.stageDiffItems(orderProposalsForStandaloneWorldbook(store.standaloneWorldbookAsset.value!));
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const app = createApp(StagingDiffPane, { store });
+    app.mount(root);
+    const click = async (label: string) => {
+      Array.from(root.querySelectorAll('button')).find((b) => b.textContent?.includes(label))!.click();
+      await flushUi();
+    };
+    try {
+      await click('微调内容');
+      const values = Array.from(root.querySelectorAll('input')).map((input) => input.value);
+      expect(values).toContain('original title');
+      expect(values).toContain('original key');
+      const area = root.querySelector('textarea')!;
+      expect(area.value).toBe('original body');
+      area.value = 'manual';
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+      await nextTick();
+      await click('保存微调');
+      const entry = server.diskWorldbooks.get('Book')!.entries['3'];
+      entry.content = 'external';
+      expect((await store.applySelectedStandaloneWorldbookDiff()).status).toBe('conflict');
+      expect(server.diskWorldbooks.get('Book')!.entries['3'].content).toBe('external');
+    } finally {
+      app.unmount();
+      root.remove();
+      await store.dispose();
+    }
+  });
+
+  it('detaches old manual edits and rejects competing writes even when reselected', async () => {
+    const replies = ['first', 'second'].map((content) =>
+      '<cw_patch>' + JSON.stringify({ kind: 'worldbook_update', uid: 3, fields: { content } }) + '</cw_patch>');
+    const { store, server, bindBook } = await setup(replies);
+    await bindBook();
+    store.setAuthoringMode('patch');
+    await store.sendUserMessage('change entry');
+    const oldId = store.stagingDiffItems.value[0].id;
+    store.updateDiffItem(oldId, (item) => {
+      if (item.op.kind === 'worldbook_update') {
+        item.op.contentEdit = { mode: 'full', value: 'manual' };
+        delete item.op.fields.content;
+      }
+      return item;
+    });
+    await store.regenerateAssistantMessage(store.activeThread.value.messages[1].id);
+    expect(store.stagingDiffItems.value).toHaveLength(2);
+    const old = store.stagingDiffItems.value.find((item) => item.id === oldId)!;
+    expect(old.sourceMessageId).toBeUndefined();
+    expect(old.selected).toBe(false);
+    store.setAllDiffItemsSelected(true);
+    expect((await store.applySelectedStandaloneWorldbookDiff()).status).toBe('error');
+    expect(server.diskWorldbooks.get('Book')!.entries['3'].content).toBe('original body');
+    store.toggleDiffItemSelected(oldId);
+    await store.applySelectedStandaloneWorldbookDiff();
+    expect(server.diskWorldbooks.get('Book')!.entries['3'].content).toBe('second');
+    await store.dispose();
+  });
+
+  it('converts a regenerated block with the same tag and writes only the new version from the bubble', async () => {
+    const { store, bindBook, server } = await setup(['<Item_Box>old</Item_Box>', '<Item_Box>new</Item_Box>']);
+    await bindBook();
+    await store.sendUserMessage('generate');
+    const convert = () => {
+      const msg = store.activeThread.value.messages[1];
+      const parsed = parseAssistantStructuredOutput(msg.content, 'worldbook_toolbox');
+      if (parsed?.parserId !== 'worldbook_toolbox') throw new Error('missing entry');
+      return store.stageLocalWorldbookProposal({ sourceMessageId: msg.id, block: parsed.entries[0] });
+    };
+    expect(convert().status).toBe('staged');
+    const oldId = store.stagingDiffItems.value[0].id;
+    store.updateDiffItem(oldId, (item) => {
+      if (item.op.kind === 'worldbook_add') item.op.fields.content = 'manual';
+      return item;
+    });
+    expect(convert().status).toBe('duplicate');
+    await store.regenerateAssistantMessage(store.activeThread.value.messages[1].id);
+    expect(convert().status).toBe('staged');
+    expect(convert().status).toBe('duplicate');
+    await store.flushSaves();
+    await store.refreshLatestState();
+    expect((await store.applyDiffItemsByMessageId(store.activeThread.value.messages[1].id)).status).toBe('ok');
+    const entries = Object.values(server.diskWorldbooks.get('Book')!.entries);
+    expect(entries.map((entry) => entry.content).sort()).toEqual(['<Item_Box>new</Item_Box>', 'original body']);
+    expect(store.stagingDiffItems.value.find((item) => item.id === oldId)?.selected).toBe(false);
+    await store.dispose();
+  });
+
+  it('shields Chinese entry tags from protocol execution and isolates config sections', async () => {
+    const reply = [
+      '<Lore_日记>', '<cw_read>{"target":"archived_history","turnRange":[1,1]}</cw_read>',
+      '<cw_patch>{"kind":"worldbook_add","fields":{"content":"example"}}</cw_patch>',
+      '</Lore_日记>', '【配置建议】', '排序顺序（order）：70',
+      '<Item_Box>', '顺序：999', '【配置建议】', '顺序：888', '</Item_Box>', '【配置建议】', '顺序：80',
+    ].join('\n');
+    const { store, bindBook, sendSpy } = await setup([reply]);
+    await bindBook();
+    store.setAuthoringMode('patch');
+    await store.sendUserMessage('generate');
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(store.stagingDiffItems.value).toHaveLength(0);
+    const result = parseAssistantStructuredOutput(reply, 'worldbook_toolbox');
+    if (result?.parserId !== 'worldbook_toolbox') throw new Error('missing entries');
+    expect(result.entries.map((e) => e.fields.order)).toEqual([70, 80]);
+    expect(result.entries[0].rawConfigNote).not.toContain('Item_Box');
+    await store.dispose();
+  });
+
+  it('blocks staged and manual host writes after deleting the active profile', async () => {
+    const { store, server } = await setup([
+      '<cw_patch>{"kind":"worldbook_add","fields":{"comment":"demo","content":"value"}}</cw_patch>',
+    ]);
+    const profile = store.cloneTaskProfileById('builtin_profile_card')!;
+    await store.createThread('custom', { profileId: profile.id });
+    server.diskCards.set('Alice.png', makeCard('Alice', 'Book'));
+    await store.bindActiveThreadToExistingCard('Alice.png', 'Alice');
+    store.setAuthoringMode('patch');
+    await store.sendUserMessage('test');
+    expect(store.stagingDiffItems.value).toHaveLength(1);
+    expect(store.deleteTaskProfile(profile.id).ok).toBe(true);
+    expect((await store.applySelectedStagingDiff()).status).toBe('error');
+    expect((await store.applyManualAssetOps(store.stagingDiffItems.value)).status).toBe('error');
+    expect(Object.keys(server.diskWorldbooks.get('Book')!.entries)).toEqual(['3']);
+    expect((await store.repairThreadBindProfile('builtin_profile_card')).ok).toBe(true);
+    expect((await store.applySelectedStagingDiff()).status).toBe('ok');
+    expect(Object.keys(server.diskWorldbooks.get('Book')!.entries)).toHaveLength(2);
     await store.dispose();
   });
 });

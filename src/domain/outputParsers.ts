@@ -573,7 +573,7 @@ export function parseWorldbookConfigSuggestions(
         continue;
       }
 
-      if (/^(?:排序|顺序|排序顺序|order|insertion_order)$/i.test(k)) {
+      if (/^(?:排序|顺序|排序顺序(?:[（(]order[）)])?|order|insertion_order)$/i.test(k)) {
         const o = parseOptionalInt(v);
         if (o !== null) fields.order = o;
         continue;
@@ -752,7 +752,16 @@ export function parseToolboxMetadataCard(rawSection: string): ParsedToolboxMetad
 
 export function parseWorldbookToolboxOutput(cleanBody: string): ParsedWorldbookToolboxOutput | null {
   const { blocks, ambiguous, ambiguousReason } = extractBusinessTagBlocks(cleanBody);
-  const sections = splitTopLevelBracketSections(cleanBody);
+  // Parse only the gaps. A heading or config-looking line in entry content is literal data.
+  const sections: ReturnType<typeof splitTopLevelBracketSections> = [];
+  let offset = 0;
+  for (let i = 0; i <= blocks.length; i++) {
+    const end = blocks[i]?.start ?? cleanBody.length;
+    for (const sec of splitTopLevelBracketSections(cleanBody.slice(offset, end))) {
+      sections.push({ ...sec, start: offset + sec.start, end: offset + sec.end });
+    }
+    offset = blocks[i]?.end ?? end;
+  }
 
   let toolboxCard: ParsedToolboxMetadataCard | null = null;
   const configSections: Array<{ body: string; start: number; end: number }> = [];

@@ -733,12 +733,7 @@ export function resolveThreadProfileState(params: {
     canEditCardAssets: false,
     canEditWorldbookAssets: false,
     inheritGlobalCardContext: false,
-    visibleRightTabs:
-      inferredBindingKind === 'character_card'
-        ? CARD_TABS
-        : inferredBindingKind === 'standalone_worldbook'
-          ? STANDALONE_WB_TABS
-          : UNBOUND_TABS,
+    visibleRightTabs: UNBOUND_TABS,
     passBoundCardNameToHostBridges: false,
     inferredBindingKind,
   });

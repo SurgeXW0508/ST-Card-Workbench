@@ -201,7 +201,11 @@ watch(
   ],
   ([standalone]) => {
     if (standalone) {
-      if (draft.activeSubTab !== 'worldbook' && draft.activeSubTab !== 'snapshots') {
+      if (
+        draft.activeSubTab !== 'worldbook' &&
+        draft.activeSubTab !== 'audit' &&
+        draft.activeSubTab !== 'snapshots'
+      ) {
         draft.activeSubTab = 'worldbook';
       }
       props.store.syncAssetEditorDraftWithStandaloneWorldbook(false);
@@ -576,7 +580,7 @@ defineExpose({
       </template>
     </EmptyState>
 
-    <!-- Phase 7B: Standalone Worldbook Bound Workspace (Only Worldbook + Snapshots) -->
+    <!-- Phase 7B: Standalone Worldbook Bound Workspace (Worldbook + Worldbook Audit + Snapshots) -->
     <template v-else-if="isStandaloneMode">
       <nav class="st-cw-subtabs" aria-label="独立世界书资产子面板">
         <button
@@ -586,6 +590,15 @@ defineExpose({
           @click="activeSubTab = 'worldbook'"
         >
           📚 世界书 ({{ worldbookCount }})
+        </button>
+        <button
+          type="button"
+          class="st-cw-subtab"
+          :class="{ 'st-cw-subtab--active': activeSubTab === 'audit' }"
+          :disabled="store.standaloneWorldbookAsset.value?.status !== 'loaded'"
+          @click="activeSubTab = 'audit'"
+        >
+          🩺 检查
         </button>
         <button
           type="button"
@@ -668,6 +681,14 @@ defineExpose({
           @open-diff="emit('open-diff')"
           @open-standalone-wb-picker="emit('open-standalone-wb-picker')"
           @feedback="(f) => (feedback = f)"
+        />
+
+        <InspectionSection
+          v-else-if="activeSubTab === 'audit'"
+          :store="store"
+          @open-worldbook-entry="openWorldbookEntry"
+          @insert-to-chat="(t) => emit('insert-to-chat', t)"
+          @send-to-chat="(t) => emit('send-to-chat', t)"
         />
 
         <SnapshotsSection

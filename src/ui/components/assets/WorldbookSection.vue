@@ -450,11 +450,32 @@ defineExpose({
       </div>
 
       <input
+        v-if="!topology"
         v-model="wbSearch"
         class="st-cw-input"
         type="search"
         placeholder="按编号、标题、关键词或正文筛选条目…"
       />
+    </div>
+
+    <div v-if="isWorldbookLoaded" class="st-cw-toolbar-row">
+      <button
+        type="button"
+        class="st-cw-btn st-cw-btn--sm"
+        :class="{ 'st-cw-btn--primary': !topology }"
+        @click="topology = false"
+      >
+        列表
+      </button>
+      <button
+        type="button"
+        class="st-cw-btn st-cw-btn--sm"
+        :class="{ 'st-cw-btn--primary': topology }"
+        title="按注入位置与触发条件查看独立世界书条目分布、容量占比、中性句误触与一键重排"
+        @click="topology = true"
+      >
+        条目分布
+      </button>
     </div>
 
     <WorldbookEntryEditor
@@ -467,7 +488,15 @@ defineExpose({
       @cancel="editingWbUid = null"
     />
 
-    <template v-if="isWorldbookLoaded">
+    <WorldbookTopologyPane
+      v-if="topology && isWorldbookLoaded && standaloneState"
+      :store="store"
+      :standalone-worldbook="standaloneState"
+      @edit="openEntryByUid"
+      @diff="emit('open-diff')"
+    />
+
+    <template v-else-if="isWorldbookLoaded">
       <article v-for="entry in filteredWorldbookEntries" :key="entry.uid" class="st-cw-card">
         <div class="st-cw-card-head">
           <div>

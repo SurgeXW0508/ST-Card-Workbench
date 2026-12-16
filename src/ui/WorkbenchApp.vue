@@ -101,7 +101,14 @@ function guardUnsavedAction(
     pendingGuardedAction.value = {
       action,
       onDiscard:
-        options?.onDiscard ?? (() => props.store.syncAssetEditorDraftWithBoundAsset(true)),
+        options?.onDiscard ??
+        (() => {
+          if (profileState.value.bindingKind === 'standalone_worldbook') {
+            props.store.syncAssetEditorDraftWithStandaloneWorldbook(true);
+          } else {
+            props.store.syncAssetEditorDraftWithBoundAsset(true);
+          }
+        }),
       message: options?.message ?? DEFAULT_GUARD_MESSAGE,
     };
     return;
@@ -161,6 +168,11 @@ function handleKeydown(ev: KeyboardEvent): void {
   }
   if (showCardPicker.value) {
     showCardPicker.value = false;
+    return;
+  }
+  if (showStandaloneWbPicker.value) {
+    showStandaloneWbPicker.value = false;
+    standaloneWbPickerHint.value = '';
     return;
   }
   if (pendingGuardedAction.value) {
@@ -248,6 +260,61 @@ const isDualPane = computed(
 const profileState = computed(() => props.store.threadProfileState.value);
 const visibleRightTabs = computed(() => profileState.value.visibleRightTabs);
 const isUnboundMode = computed(() => profileState.value.bindingKind === 'unbound');
+
+const ALL_CONFIG_SUB_TABS: readonly ConfigSubTab[] = [
+  'profiles',
+  'preset',
+  'packs',
+  'blueprints',
+  'manuals',
+  'scratchpad',
+  'compat',
+  'storage',
+];
+
+const showIsolatedConfigTabs = ref(false);
+
+const modeConfigSubTabs = computed<ReadonlySet<ConfigSubTab>>(() => {
+  const set = new Set<ConfigSubTab>(['profiles', 'preset', 'compat', 'storage']);
+  if (profileState.value.protocolEnabled) {
+    set.add('manuals');
+  }
+  if (profileState.value.inheritGlobalCardContext) {
+    set.add('packs');
+    set.add('blueprints');
+    set.add('scratchpad');
+  }
+  return set;
+});
+
+const hiddenConfigSubTabCount = computed(
+  () => ALL_CONFIG_SUB_TABS.length - modeConfigSubTabs.value.size,
+);
+
+const effectiveVisibleConfigSubTabs = computed<ReadonlySet<ConfigSubTab>>(() =>
+  showIsolatedConfigTabs.value ? new Set(ALL_CONFIG_SUB_TABS) : modeConfigSubTabs.value,
+);
+
+watch(
+  () => [
+    props.store.activeThread.value.id,
+    profileState.value.profile?.id ?? '',
+    profileState.value.bindingKind,
+  ] as const,
+  () => {
+    showIsolatedConfigTabs.value = false;
+  },
+);
+
+watch(
+  effectiveVisibleConfigSubTabs,
+  (allowed) => {
+    if (!allowed.has(activeConfigSubTab.value)) {
+      activeConfigSubTab.value = 'profiles';
+    }
+  },
+  { immediate: true },
+);
 
 // Phase 7A (§5.2): Temporary right-pane collapse when entering `unbound` threads.
 // NEVER mutates persisted `uiPrefs.collapsedPane`, so switching back to card/worldbook restores user's exact layout.
@@ -594,6 +661,9 @@ const globalNotices = computed<NoticeStackItem[]>(() => {
 
 function openTab(tab: WorkbenchTab, configSub?: ConfigSubTab): void {
   if (configSub) {
+    if (!effectiveVisibleConfigSubTabs.value.has(configSub)) {
+      showIsolatedConfigTabs.value = true;
+    }
     activeConfigSubTab.value = configSub;
   }
   const effectiveTab: WorkbenchTab =
@@ -1097,6 +1167,7 @@ const standaloneWbLabel = computed(() => {
                     🎛️ 预设条目 ({{ store.retainedPresetEntryCount.value }})
                   </button>
                   <button
+                    v-if="effectiveVisibleConfigSubTabs.has('packs')"
                     type="button"
                     class="st-cw-subtab"
                     :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'packs' }"
@@ -1105,6 +1176,7 @@ const standaloneWbLabel = computed(() => {
                     🧱 积木 ({{ store.enabledPacks.value.length }})
                   </button>
                   <button
+                    v-if="effectiveVisibleConfigSubTabs.has('blueprints')"
                     type="button"
                     class="st-cw-subtab"
                     :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'blueprints' }"
@@ -1113,6 +1185,7 @@ const standaloneWbLabel = computed(() => {
                     📐 配方 ({{ store.config.authoringBlueprints?.length ?? 0 }})
                   </button>
                   <button
+                    v-if="effectiveVisibleConfigSubTabs.has('manuals')"
                     type="button"
                     class="st-cw-subtab"
                     :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'manuals' }"
@@ -1121,6 +1194,7 @@ const standaloneWbLabel = computed(() => {
                     📖 手册 ({{ store.effectiveManuals.value.length }})
                   </button>
                   <button
+                    v-if="effectiveVisibleConfigSubTabs.has('scratchpad')"
                     type="button"
                     class="st-cw-subtab"
                     :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'scratchpad' }"
@@ -1143,6 +1217,23 @@ const standaloneWbLabel = computed(() => {
                     @click="activeConfigSubTab = 'storage'"
                   >
                     💾 存储与备份
+                  </button>
+                  <button
+                    v-if="hiddenConfigSubTabCount > 0"
+                    type="button"
+                    class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost st-cw-ml-auto"
+                    :title="
+                      showIsolatedConfigTabs
+                        ? '隐藏当前模式已隔离的全局写卡设置页'
+                        : '当前模式已隔离全局写卡项，点击可临时展开查看'
+                    "
+                    @click="showIsolatedConfigTabs = !showIsolatedConfigTabs"
+                  >
+                    {{
+                      showIsolatedConfigTabs
+                        ? '收起已隔离项'
+                        : `更多设置 (+${hiddenConfigSubTabCount})`
+                    }}
                   </button>
                 </nav>
                 <div class="st-cw-pane st-cw-pane--single">
@@ -1250,6 +1341,7 @@ const standaloneWbLabel = computed(() => {
                 @open-diff-tab="openTab('diff')"
                 @open-assets-tab="openTab('assets')"
                 @open-card-picker="handleOpenCardPicker"
+                @open-standalone-wb-picker="handleOpenStandaloneWbPicker"
               />
               <AssetsWorkspacePane
                 v-if="hasOpenedAssetsPane"
@@ -1326,6 +1418,7 @@ const standaloneWbLabel = computed(() => {
                     🎛️ 预设条目
                   </button>
                   <button
+                    v-if="effectiveVisibleConfigSubTabs.has('packs')"
                     type="button"
                     class="st-cw-subtab"
                     :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'packs' }"
@@ -1334,6 +1427,7 @@ const standaloneWbLabel = computed(() => {
                     🧱 积木
                   </button>
                   <button
+                    v-if="effectiveVisibleConfigSubTabs.has('blueprints')"
                     type="button"
                     class="st-cw-subtab"
                     :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'blueprints' }"
@@ -1342,6 +1436,7 @@ const standaloneWbLabel = computed(() => {
                     📐 配方
                   </button>
                   <button
+                    v-if="effectiveVisibleConfigSubTabs.has('manuals')"
                     type="button"
                     class="st-cw-subtab"
                     :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'manuals' }"
@@ -1350,6 +1445,7 @@ const standaloneWbLabel = computed(() => {
                     📖 手册
                   </button>
                   <button
+                    v-if="effectiveVisibleConfigSubTabs.has('scratchpad')"
                     type="button"
                     class="st-cw-subtab"
                     :class="{ 'st-cw-subtab--active': activeConfigSubTab === 'scratchpad' }"
@@ -1372,6 +1468,23 @@ const standaloneWbLabel = computed(() => {
                     @click="activeConfigSubTab = 'storage'"
                   >
                     💾 存储与备份
+                  </button>
+                  <button
+                    v-if="hiddenConfigSubTabCount > 0"
+                    type="button"
+                    class="st-cw-btn st-cw-btn--sm st-cw-btn--ghost st-cw-ml-auto"
+                    :title="
+                      showIsolatedConfigTabs
+                        ? '隐藏当前模式已隔离的全局写卡设置页'
+                        : '当前模式已隔离全局写卡项，点击可临时展开查看'
+                    "
+                    @click="showIsolatedConfigTabs = !showIsolatedConfigTabs"
+                  >
+                    {{
+                      showIsolatedConfigTabs
+                        ? '收起已隔离项'
+                        : `更多设置 (+${hiddenConfigSubTabCount})`
+                    }}
                   </button>
                 </nav>
                 <div class="st-cw-pane st-cw-pane--single">

@@ -299,30 +299,36 @@ function sourceBadgeClass(badge: string): string {
             </div>
           </div>
 
-          <div class="st-cw-toolbar-row st-cw-justify-between">
-            <span class="st-cw-text-xs st-cw-font-semibold st-cw-text-secondary">提示词积木开关</span>
-            <button
-              type="button"
-              class="st-cw-btn st-cw-btn--sm"
-              @click="emit('open-packs-tab')"
-            >
-              管理积木
-            </button>
-          </div>
+          <template v-if="store.threadProfileState.value.inheritGlobalCardContext">
+            <div class="st-cw-toolbar-row st-cw-justify-between">
+              <span class="st-cw-text-xs st-cw-font-semibold st-cw-text-secondary">提示词积木开关</span>
+              <button
+                type="button"
+                class="st-cw-btn st-cw-btn--sm"
+                @click="emit('open-packs-tab')"
+              >
+                管理积木
+              </button>
+            </div>
 
-          <div class="st-cw-quick-toggles">
-            <button
-              v-for="pack in store.config.promptPacks"
-              :key="pack.id"
-              type="button"
-              class="st-cw-chip-toggle"
-              :class="{ 'st-cw-chip-toggle--on': pack.enabled }"
-              @click="store.togglePackEnabled(pack.id)"
-            >
-              <span>{{ pack.enabled ? '✓' : '+' }}</span>
-              <span>{{ pack.name }}</span>
-            </button>
-          </div>
+            <div class="st-cw-quick-toggles">
+              <button
+                v-for="pack in store.config.promptPacks"
+                :key="pack.id"
+                type="button"
+                class="st-cw-chip-toggle"
+                :class="{ 'st-cw-chip-toggle--on': pack.enabled }"
+                @click="store.togglePackEnabled(pack.id)"
+              >
+                <span>{{ pack.enabled ? '✓' : '+' }}</span>
+                <span>{{ pack.name }}</span>
+              </button>
+            </div>
+          </template>
+
+          <p v-else class="st-cw-text-xs st-cw-text-muted">
+            当前任务模式已隔离全局写卡积木、配方与草稿，仅注入本模式的专属系统指令与预设条目。
+          </p>
         </div>
       </details>
 

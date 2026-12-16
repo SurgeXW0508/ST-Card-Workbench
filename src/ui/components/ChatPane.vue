@@ -1138,131 +1138,142 @@ defineExpose({
 
     <!-- Composer Area: strictly <= 3 layers per Phase 6 §4.2 -->
     <div class="st-cw-composer-wrap">
-      <!-- Layer 1: Unified Mode + Blueprint + Attachment Toolbar -->
+      <!-- Layer 1: Unified Mode + Blueprint + Input Tools Toolbar -->
       <div class="st-cw-composer-tools">
         <div
           v-if="
             (isCardMode && store.boundAsset.value && profileState.effectiveProtocolPolicy === 'card_full') ||
-            (isStandaloneWbMode && hasLoadedStandaloneWb && profileState.effectiveProtocolPolicy === 'worldbook_only')
+            (isStandaloneWbMode && hasLoadedStandaloneWb && profileState.effectiveProtocolPolicy === 'worldbook_only') ||
+            profileState.inheritGlobalCardContext
           "
-          class="st-cw-mode-toggle"
-          role="group"
-          aria-label="协作模式"
+          class="st-cw-composer-tools-start"
         >
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm"
-            :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'brainstorm' }"
-            :disabled="store.isGenerating.value"
-            title="讨论模式：AI 仅查阅设定与脑暴构思，不会输出修改补丁"
-            @click="store.setAuthoringMode('brainstorm')"
+          <div
+            v-if="
+              (isCardMode && store.boundAsset.value && profileState.effectiveProtocolPolicy === 'card_full') ||
+              (isStandaloneWbMode && hasLoadedStandaloneWb && profileState.effectiveProtocolPolicy === 'worldbook_only')
+            "
+            class="st-cw-mode-toggle"
+            role="group"
+            aria-label="协作模式"
           >
-            💭 讨论
-          </button>
-          <button
-            type="button"
-            class="st-cw-btn st-cw-btn--sm"
-            :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'patch' }"
-            :disabled="store.isGenerating.value"
-            title="提案模式：AI 可输出结构化提案，进入右侧「提案」等你审阅确认后再写入"
-            @click="store.setAuthoringMode('patch')"
-          >
-            {{ isStandaloneWbMode ? '🛠️ 提案' : '🛠️ 改卡' }}
-          </button>
-        </div>
-
-        <div v-if="profileState.inheritGlobalCardContext" class="st-cw-blueprint-picker">
-          <label class="st-cw-sr-only" for="st_cw_thread_blueprint">挂载经验配方</label>
-          <select
-            id="st_cw_thread_blueprint"
-            class="st-cw-select st-cw-blueprint-select"
-            :value="store.activeThread.value.activeBlueprintId ?? ''"
-            :disabled="store.threadReadError.value !== null || store.isGenerating.value"
-            aria-label="当前对话挂载的制卡经验配方"
-            @change="handleBlueprintSelectChange"
-          >
-            <option value="">配方：无</option>
-            <option
-              v-for="bp in store.config.authoringBlueprints ?? []"
-              :key="bp.id"
-              :value="bp.id"
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'brainstorm' }"
+              :disabled="store.isGenerating.value"
+              title="讨论模式：AI 仅查阅设定与脑暴构思，不会输出修改补丁"
+              @click="store.setAuthoringMode('brainstorm')"
             >
-              📐 {{ bp.name }}
-            </option>
-          </select>
+              💭 讨论
+            </button>
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              :class="{ 'st-cw-btn--primary': store.authoringMode.value === 'patch' }"
+              :disabled="store.isGenerating.value"
+              title="提案模式：AI 可输出结构化提案，进入右侧「提案」等你审阅确认后再写入"
+              @click="store.setAuthoringMode('patch')"
+            >
+              {{ isStandaloneWbMode ? '🛠️ 提案' : '🛠️ 改卡' }}
+            </button>
+          </div>
+
+          <div v-if="profileState.inheritGlobalCardContext" class="st-cw-blueprint-picker">
+            <label class="st-cw-sr-only" for="st_cw_thread_blueprint">挂载经验配方</label>
+            <select
+              id="st_cw_thread_blueprint"
+              class="st-cw-select st-cw-blueprint-select"
+              :value="store.activeThread.value.activeBlueprintId ?? ''"
+              :disabled="store.threadReadError.value !== null || store.isGenerating.value"
+              aria-label="当前对话挂载的制卡经验配方"
+              @change="handleBlueprintSelectChange"
+            >
+              <option value="">配方：无</option>
+              <option
+                v-for="bp in store.config.authoringBlueprints ?? []"
+                :key="bp.id"
+                :value="bp.id"
+              >
+                📐 {{ bp.name }}
+              </option>
+            </select>
+            <button
+              type="button"
+              class="st-cw-btn st-cw-btn--sm"
+              title="管理制卡经验配方（新建、从当前卡提炼或切换挂载）"
+              @click="showBlueprintManager = true"
+            >
+              管理
+            </button>
+          </div>
+        </div>
+
+        <div class="st-cw-composer-tools-end">
+          <button
+            v-if="profileState.visibleRightTabs.has('diff') && store.pendingDiffCount.value > 0"
+            type="button"
+            class="st-cw-badge st-cw-badge--success st-cw-clickable"
+            @click="emit('open-diff-tab')"
+          >
+            ⚖️ 待审提案 ({{ store.pendingDiffCount.value }}) →
+          </button>
+
           <button
             type="button"
             class="st-cw-btn st-cw-btn--sm"
-            title="管理制卡经验配方（新建、从当前卡提炼或切换挂载）"
-            @click="showBlueprintManager = true"
+            :disabled="store.threadReadError.value !== null || isProfileBlocked"
+            title="从酒馆任意角色卡或世界书按需摘取只读文本作为本轮参考附件（不改变会话绑定，不执行内部宏或协议）"
+            @click="showAssetExcerptModal = true"
           >
-            管理
+            📚 摘取酒馆素材
           </button>
+
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :disabled="
+              store.isProcessingImages.value ||
+              store.pendingImages.value.length >= 4 ||
+              store.threadReadError.value !== null ||
+              isProfileBlocked
+            "
+            title="单轮即焚识图（最多 4 张，支持粘贴/拖入/选择，仅本轮内存生效，不落盘写入历史或备份）"
+            @click="triggerImageFilePicker"
+          >
+            {{
+              store.isProcessingImages.value
+                ? '转码中…'
+                : `🖼️ 图片${store.pendingImages.value.length > 0 ? ` (${store.pendingImages.value.length}/4)` : ''}`
+            }}
+          </button>
+          <input
+            ref="imageFileInputEl"
+            type="file"
+            multiple
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            class="st-cw-sr-only"
+            @change="handleImageFileChange"
+          />
+
+          <button
+            type="button"
+            class="st-cw-btn st-cw-btn--sm"
+            :disabled="isParsingAttachment || store.threadReadError.value !== null"
+            title="选择或拖入 .txt / .md / .csv / .docx：浏览器本地自动识别中文编码并抽取为纯文本插槽发送（非酒馆多模态附件，不会被脚本破坏）"
+            @click="triggerDocFilePicker"
+          >
+            {{ isParsingAttachment ? '解析中…' : '📎 附件' }}
+          </button>
+          <input
+            ref="docFileInputEl"
+            type="file"
+            multiple
+            accept=".txt,.md,.markdown,.csv,.docx,text/plain,text/markdown,text/csv,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            class="st-cw-sr-only"
+            @change="handleDocFileChange"
+          />
         </div>
-
-        <button
-          type="button"
-          class="st-cw-btn st-cw-btn--sm"
-          :disabled="store.threadReadError.value !== null || isProfileBlocked"
-          title="从酒馆任意角色卡或世界书按需摘取只读文本作为本轮参考附件（不改变会话绑定，不执行内部宏或协议）"
-          @click="showAssetExcerptModal = true"
-        >
-          📚 摘取酒馆素材
-        </button>
-
-        <button
-          type="button"
-          class="st-cw-btn st-cw-btn--sm"
-          :disabled="
-            store.isProcessingImages.value ||
-            store.pendingImages.value.length >= 4 ||
-            store.threadReadError.value !== null ||
-            isProfileBlocked
-          "
-          title="单轮即焚识图（最多 4 张，支持粘贴/拖入/选择，仅本轮内存生效，不落盘写入历史或备份）"
-          @click="triggerImageFilePicker"
-        >
-          {{
-            store.isProcessingImages.value
-              ? '转码中…'
-              : `🖼️ 图片${store.pendingImages.value.length > 0 ? ` (${store.pendingImages.value.length}/4)` : ''}`
-          }}
-        </button>
-        <input
-          ref="imageFileInputEl"
-          type="file"
-          multiple
-          accept="image/png,image/jpeg,image/webp,image/gif"
-          class="st-cw-sr-only"
-          @change="handleImageFileChange"
-        />
-
-        <button
-          type="button"
-          class="st-cw-btn st-cw-btn--sm"
-          :disabled="isParsingAttachment || store.threadReadError.value !== null"
-          title="选择或拖入 .txt / .md / .csv / .docx：浏览器本地自动识别中文编码并抽取为纯文本插槽发送（非酒馆多模态附件，不会被脚本破坏）"
-          @click="triggerDocFilePicker"
-        >
-          {{ isParsingAttachment ? '解析中…' : '📎 附件' }}
-        </button>
-        <input
-          ref="docFileInputEl"
-          type="file"
-          multiple
-          accept=".txt,.md,.markdown,.csv,.docx,text/plain,text/markdown,text/csv,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-          class="st-cw-sr-only"
-          @change="handleDocFileChange"
-        />
-
-        <button
-          v-if="profileState.visibleRightTabs.has('diff') && store.pendingDiffCount.value > 0"
-          type="button"
-          class="st-cw-badge st-cw-badge--success st-cw-clickable st-cw-ml-auto"
-          @click="emit('open-diff-tab')"
-        >
-          ⚖️ 待审提案 ({{ store.pendingDiffCount.value }}) →
-        </button>
       </div>
 
       <!-- Phase 7C (§5.1): Explicit confirmation when regenerating/continuing a turn whose ephemeral images were released -->

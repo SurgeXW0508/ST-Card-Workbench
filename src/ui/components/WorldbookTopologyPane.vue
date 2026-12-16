@@ -1,21 +1,59 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
-import type { BoundAssetState } from '@/types';
+import type { BoundAssetState, StandaloneWorldbookState } from '@/types';
 import type { WorkbenchStore } from '@/state/workbenchStore';
 import { getCardTextField, getSortedWorldbookEntries } from '@/domain/cardCatalogBuilder';
-import { activationMatrix, bookLanes, budgetByLight, orderProposals, traceBook, traceVariables } from '@/domain/worldbookTopology';
+import {
+  activationMatrix,
+  bookLanes,
+  bookLanesForStandaloneWorldbook,
+  budgetByLight,
+  budgetByLightForStandaloneWorldbook,
+  getSortedStandaloneWorldbookEntries,
+  orderProposals,
+  orderProposalsForStandaloneWorldbook,
+  standaloneNeutralActivationMatrix,
+  traceBook,
+  traceVariables,
+} from '@/domain/worldbookTopology';
 
-const props = defineProps<{ store: WorkbenchStore; asset: BoundAssetState }>();
+const props = defineProps<{
+  store: WorkbenchStore;
+  asset?: BoundAssetState | null;
+  standaloneWorldbook?: StandaloneWorldbookState | null;
+}>();
 const emit = defineEmits<{ (e: 'edit', uid: number): void; (e: 'diff'): void }>();
-const lanes = computed(() => bookLanes(props.asset));
-const budget = computed(() => budgetByLight(props.asset));
+
+const isStandalone = computed(() => Boolean(props.standaloneWorldbook && !props.asset));
+const lanes = computed(() => {
+  if (props.standaloneWorldbook && !props.asset) {
+    return bookLanesForStandaloneWorldbook(props.standaloneWorldbook);
+  }
+  return props.asset ? bookLanes(props.asset) : [];
+});
+const budget = computed(() => {
+  if (props.standaloneWorldbook && !props.asset) {
+    return budgetByLightForStandaloneWorldbook(props.standaloneWorldbook);
+  }
+  return props.asset ? budgetByLight(props.asset) : [];
+});
 const selected = ref<number | null>(null);
 const detail = computed(() => {
-  const entries = getSortedWorldbookEntries(props.asset);
+  const entries = props.standaloneWorldbook && !props.asset
+    ? getSortedStandaloneWorldbookEntries(props.standaloneWorldbook)
+    : props.asset
+      ? getSortedWorldbookEntries(props.asset)
+      : [];
   const entry = entries.find(e => e.uid === selected.value);
   if (!entry) return null;
-  const edges = traceBook(entries, { char: getCardTextField(props.asset.card, 'name'),
-    user: props.store.getHostLiveContext()?.name1 || 'User' }, entry.uid);
+  const edges = traceBook(
+    entries,
+    {
+      char: props.asset ? getCardTextField(props.asset.card, 'name') : '',
+      user: props.store.getHostLiveContext()?.name1 || 'User',
+    },
+    entry.uid,
+  );
   return { entry, paths: traceVariables(entry), edges };
 });
 const rows = shallowRef<Awaited<ReturnType<typeof activationMatrix>>>([]);
@@ -31,16 +69,31 @@ function clear() {
   note.value = '';
   busy.value = false;
 }
-watch(() => props.asset, clear, { flush: 'sync' });
+watch(() => [props.asset, props.standaloneWorldbook] as const, clear, { flush: 'sync' });
 onBeforeUnmount(clear);
 
 function reorder() {
   if (props.store.isWorldbookDraftDirty()) { note.value = '请先保存或取消当前条目草稿。'; return; }
+  if (props.standaloneWorldbook && !props.asset) {
+    const wb = props.standaloneWorldbook;
+    const ops = orderProposalsForStandaloneWorldbook(wb);
+    if (!ops.length) { note.value = '当前排序已对齐。'; return; }
+    const pending = props.store.stagingDiffItems.value.some(i =>
+      i.status !== 'applied' &&
+      i.targetScope === 'standalone_worldbook' &&
+      i.op.kind === 'worldbook_update' &&
+      i.op.worldbookName === wb.worldbookName &&
+      i.op.fields.order !== undefined);
+    if (pending) { note.value = '已有排序提案，请先审阅提案。'; return; }
+    if (props.store.stageDiffItems(ops)) emit('diff');
+    return;
+  }
+  if (!props.asset) return;
   const ops = orderProposals(props.asset);
   if (!ops.length) { note.value = '当前排序已对齐。'; return; }
   const pending = props.store.stagingDiffItems.value.some(i =>
-    i.status !== 'applied' && i.targetAvatar === props.asset.avatar && i.op.kind === 'worldbook_update' &&
-    i.op.worldbookName === props.asset.primaryWorldbookName && i.op.fields.order !== undefined);
+    i.status !== 'applied' && i.targetAvatar === props.asset!.avatar && i.op.kind === 'worldbook_update' &&
+    i.op.worldbookName === props.asset!.primaryWorldbookName && i.op.fields.order !== undefined);
   if (pending) { note.value = '已有排序提案，请先审阅提案。'; return; }
   if (props.store.stageDiffItems(ops)) emit('diff');
 }
@@ -50,10 +103,28 @@ async function run(neutral: boolean) {
   busy.value = true;
   rows.value = [];
   note.value = '';
-  neutralMode.value = neutral;
+  neutralMode.value = isStandalone.value ? true : neutral;
   try {
-    const data = await activationMatrix({ asset: props.asset, context: props.store.getHostLiveContext(),
-      cachedWorldInfoSettings: props.store.getCachedHostWorldInfoSettings() }, neutral, task.signal);
+    const data = props.standaloneWorldbook && !props.asset
+      ? await standaloneNeutralActivationMatrix(
+          {
+            standaloneWorldbook: props.standaloneWorldbook,
+            context: props.store.getHostLiveContext(),
+            cachedWorldInfoSettings: props.store.getCachedHostWorldInfoSettings(),
+          },
+          task.signal,
+        )
+      : props.asset
+        ? await activationMatrix(
+            {
+              asset: props.asset,
+              context: props.store.getHostLiveContext(),
+              cachedWorldInfoSettings: props.store.getCachedHostWorldInfoSettings(),
+            },
+            neutral,
+            task.signal,
+          )
+        : [];
     if (!task.signal.aborted) rows.value = data;
   } catch (error) {
     if (!task.signal.aborted) note.value = String(error);
@@ -65,12 +136,12 @@ async function run(neutral: boolean) {
 
 <template>
   <div class="st-cw-card">
-    <strong>主书容量 · 已保存条目</strong>
+    <strong>{{ isStandalone ? '独立世界书容量 · 已保存条目' : '主书容量 · 已保存条目' }}</strong>
     <div v-for="row in budget" :key="row.label" class="st-cw-card-desc">
       {{ row.label }} {{ row.count }} 条 · {{ row.chars }} 字 ({{ row.charShare }}%) · 约 {{ row.tokens }} Token ({{ row.tokenShare }}%)
     </div>
     <div class="st-cw-toolbar-row">
-      <button class="st-cw-btn st-cw-btn--sm" :disabled="busy" @click="run(false)">全开场冷启动</button>
+      <button v-if="!isStandalone" class="st-cw-btn st-cw-btn--sm" :disabled="busy" @click="run(false)">全开场冷启动</button>
       <button class="st-cw-btn st-cw-btn--sm" :disabled="busy" @click="run(true)">中性句误触扫描</button>
       <button class="st-cw-btn st-cw-btn--sm" :disabled="store.isGenerating.value || store.isWritingAsset.value" @click="reorder">按位置整十重排 → 提案</button>
     </div>

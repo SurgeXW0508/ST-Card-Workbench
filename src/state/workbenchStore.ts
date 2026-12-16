@@ -5249,19 +5249,32 @@ export function createWorkbenchStore(deps: WorkbenchStoreDeps = {}) {
     if (!canMutate() || blockIfGenerating('推入待审提案')) return 0;
     if (!items.length) return 0;
     const list = ensureStagingDiffArray();
-    const avatar = boundAsset.value?.avatar ?? activeThread.value.boundCard?.avatar;
+    const isStandalone = threadProfileState.value.bindingKind === 'standalone_worldbook';
+    const avatar = isStandalone
+      ? undefined
+      : (boundAsset.value?.avatar ?? activeThread.value.boundCard?.avatar);
     const now = Date.now();
     for (const raw of items) {
       const cloned = deepClone(raw);
       cloned.id = cloned.id || generateSafeId('diff');
-      cloned.targetAvatar = cloned.targetAvatar || avatar;
+      if (isStandalone || cloned.targetScope === 'standalone_worldbook') {
+        cloned.targetScope = 'standalone_worldbook';
+        delete cloned.targetAvatar;
+      } else {
+        cloned.targetScope = cloned.targetScope ?? 'character_card';
+        cloned.targetAvatar = cloned.targetAvatar || avatar;
+      }
       cloned.status = cloned.status ?? 'pending';
       cloned.selected = cloned.selected ?? true;
       cloned.createdAt = cloned.createdAt || now;
       cloned.updatedAt = now;
       list.push(cloned);
     }
-    if (boundAsset.value) {
+    if (isStandalone) {
+      if (standaloneWorldbookAsset.value?.status === 'loaded') {
+        void recheckStagingDiffAgainstStandaloneWorldbook(standaloneWorldbookAsset.value);
+      }
+    } else if (boundAsset.value) {
       void recheckStagingDiffAgainstAsset(boundAsset.value);
     }
     activeThread.value.updatedAt = now;

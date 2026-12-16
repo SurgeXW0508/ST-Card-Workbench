@@ -4,6 +4,7 @@ import type {
   HostWorldInfoSettingsSnapshot,
   RawWorldbookEntry,
   SillyTavernContext,
+  StandaloneWorldbookState,
   TavernHelperGlobal,
 } from '@/types';
 import { parseTemplateHeader } from './templateDirectives';
@@ -335,7 +336,7 @@ interface Hit {
 
 // Dry runs expose candidate probabilities, never draw a random winner or mutate host timers.
 function runLocalPrimarySimulation(entries: RawWorldbookEntry[], chat: string[], depth: number,
-  names: ScanNames, asset: BoundAssetState, persona: string) {
+  names: ScanNames, asset: BoundAssetState | null, persona: string) {
   const hits = new Map<number, Hit>();
   const reasons = new Map<number, string>();
   const chances = new Map<number, string[]>();
@@ -362,11 +363,13 @@ function runLocalPrimarySimulation(entries: RawWorldbookEntry[], chat: string[],
     if (!keys.length) return '未配置主关键词';
     const parts = messages.slice(0, limit);
     if (e.matchPersonaDescription) parts.push(persona);
-    if (e.matchCharacterDescription) parts.push(getCardTextField(asset.card, 'description'));
-    if (e.matchCharacterPersonality) parts.push(getCardTextField(asset.card, 'personality'));
-    if (e.matchCharacterDepthPrompt) parts.push(getCardTextField(asset.card, 'depth_prompt'));
-    if (e.matchScenario) parts.push(getCardTextField(asset.card, 'scenario'));
-    if (e.matchCreatorNotes) parts.push(getCardTextField(asset.card, 'creator_notes'));
+    if (asset) {
+      if (e.matchCharacterDescription) parts.push(getCardTextField(asset.card, 'description'));
+      if (e.matchCharacterPersonality) parts.push(getCardTextField(asset.card, 'personality'));
+      if (e.matchCharacterDepthPrompt) parts.push(getCardTextField(asset.card, 'depth_prompt'));
+      if (e.matchScenario) parts.push(getCardTextField(asset.card, 'scenario'));
+      if (e.matchCreatorNotes) parts.push(getCardTextField(asset.card, 'creator_notes'));
+    }
     if (recursion) parts.push(recursion);
     const text = expandScanNames(parts.filter(Boolean).join('\n'), names);
     if (!text) return '扫描范围内无文本';
@@ -564,6 +567,127 @@ export async function runWorldInfoDryRun(
     primaryTotalChars,
     mountedGlobalWorldbooks: globalSelect,
     chatBoundWorldbook,
+    primaryItems,
+  };
+}
+
+export interface RunStandaloneWorldbookDryRunParams {
+  standaloneWorldbook: StandaloneWorldbookState;
+  context: SillyTavernContext | null;
+  customText?: string;
+  singleMessage?: boolean;
+  cachedWorldInfoSettings?: HostWorldInfoSettingsSnapshot | null;
+}
+
+/**
+ * Pure read-only standalone worldbook dry-run (Phase 7B):
+ * - Zero fake RawCharacterCard, zero host side effects, scans only the provided custom text.
+ */
+export async function runStandaloneWorldbookDryRun(
+  params: RunStandaloneWorldbookDryRunParams,
+): Promise<WorldInfoDryRunReport> {
+  const { standaloneWorldbook, context, customText, cachedWorldInfoSettings } = params;
+  const primaryWbName = standaloneWorldbook.worldbookName || '';
+  const rawEntries =
+    standaloneWorldbook.status === 'loaded' && standaloneWorldbook.worldbook
+      ? Object.values(standaloneWorldbook.worldbook.entries ?? {})
+          .filter((e): e is RawWorldbookEntry => Boolean(e && typeof e === 'object'))
+          .sort((a, b) => (a.uid ?? 0) - (b.uid ?? 0))
+      : [];
+
+  const { globalSelect } = getGlobalMountedWorldbooks(context, cachedWorldInfoSettings);
+  const { includeNames, defaultScanDepth } = resolveHostWorldInfoScanConfig(
+    context,
+    cachedWorldInfoSettings,
+  );
+
+  const reversedChat = params.singleMessage
+    ? customText?.trim()
+      ? [customText]
+      : []
+    : buildReversedChatForWorldInfo('custom_text', {
+        customText,
+        includeNames,
+      });
+
+  const { hits, reasons, chances, headers } = runLocalPrimarySimulation(
+    rawEntries,
+    reversedChat,
+    defaultScanDepth,
+    {
+      char: '',
+      user: context?.name1 || 'User',
+      whole: cachedWorldInfoSettings?.whole ?? context?.worldInfoSettings?.world_info_match_whole_words,
+      sensitive:
+        cachedWorldInfoSettings?.sensitive ?? context?.worldInfoSettings?.world_info_case_sensitive,
+    },
+    null,
+    context?.powerUserSettings?.persona_description ?? '',
+  );
+
+  const primaryItems: PrimaryWorldbookInspectItem[] = rawEntries.map((entry) => {
+    const keys = Array.isArray(entry.key) ? entry.key.filter(Boolean) : [];
+    const secondaryKeys = Array.isArray(entry.keysecondary)
+      ? entry.keysecondary.filter(Boolean)
+      : [];
+    const header = headers.get(entry.uid)!;
+    const content = header.body;
+    const hit = hits.get(entry.uid);
+
+    const status: PrimaryWorldbookEntryStatus = entry.disable
+      ? 'disabled'
+      : hit
+        ? hit.status
+        : 'inactive_green';
+
+    return {
+      uid: entry.uid,
+      comment: entry.comment || `条目 #${entry.uid}`,
+      status,
+      activated: Boolean(hit),
+      slotBadge: formatWorldInfoSlotBadge(entry.position, entry.depth, entry.outletName),
+      position: entry.position,
+      depth: entry.depth,
+      role: entry.role,
+      order: entry.order,
+      constant: Boolean(entry.constant),
+      disable: Boolean(entry.disable),
+      keys,
+      secondaryKeys,
+      matchedKeys: hit?.matchedKeys ?? [],
+      skipReason: reasons.get(entry.uid),
+      groupOdds: chances.get(entry.uid),
+      warnings: [
+        ...header.warnings,
+        ...(header.directives.has('if') ? ['@@if 动态条件未执行，仅展示候选'] : []),
+      ],
+      scanDepth: entry.scanDepth ?? null,
+      charCount: content.length,
+      content,
+    };
+  });
+
+  const primaryActivatedItems = primaryItems.filter((i) => i.activated);
+  const primaryTotalChars = primaryActivatedItems.reduce((sum, i) => sum + i.charCount, 0);
+  const estimatedTokenTotal = primaryActivatedItems.reduce(
+    (sum, i) => sum + estimateTokens(i.content),
+    0,
+  );
+
+  return {
+    mode: 'local_primary_dry_run',
+    modeNote: '纯只读本地独立世界书模拟（基于模拟文本 · 零宿主副作用）',
+    sourceMode: 'custom_text',
+    isLiveHostCardMatched: false,
+    scannedMessageCount: reversedChat.length,
+    primaryWorldbookName: primaryWbName,
+    totalActivatedCount: primaryActivatedItems.length,
+    totalChars: primaryTotalChars,
+    estimatedTokens: estimatedTokenTotal,
+    primaryActivatedCount: primaryActivatedItems.length,
+    primaryTotalChars,
+    mountedGlobalWorldbooks: globalSelect,
+    chatBoundWorldbook: '',
     primaryItems,
   };
 }

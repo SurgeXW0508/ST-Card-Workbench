@@ -1,10 +1,10 @@
-import type { BoundAssetState } from '@/types';
+import type { BoundAssetState, RawWorldbookEntry, StandaloneWorldbookState } from '@/types';
 import { getCardScopedRegexes, getCardAlternateGreetings, getCardTextField, getSortedWorldbookEntries } from './cardCatalogBuilder';
 import { auditCrossAssetVariablePaths, extractVariableReferencesFromText, matchPathAgainstZodTree } from './mvuPathAuditor';
 import { resolveCardMvuState } from './mvuScaffold';
 import type { ZodFieldNode } from './mvuZodParser';
 import { parseTemplateHeader } from './templateDirectives';
-import { traceBook } from './worldbookTopology';
+import { getSortedStandaloneWorldbookEntries, traceBook } from './worldbookTopology';
 import { parseWorldbookSlashRegex } from './worldbookDefaults';
 import type { Probe } from './regexProbe';
 
@@ -305,12 +305,15 @@ export function inspectMarkup(text: string, replacement: boolean): string[] {
   return [...warnings];
 }
 
-export function inspectCard(asset: BoundAssetState, user = 'User') {
-  const entries = getSortedWorldbookEntries(asset);
+function inspectWorldbookEntries(
+  entries: RawWorldbookEntry[],
+  names: { char: string; user: string },
+): { issues: CardIssue[]; jobs: Probe[] } {
   const issues: CardIssue[] = [];
   const jobs: Probe[] = [];
   const add = (category: string, label: string, problem: string, uid?: number) =>
     issues.push({ category, label, problem, uid });
+
   for (const e of entries) {
     const label = '#' + e.uid + ' ' + e.comment;
     const warn = (problem: string) => add('世界书', label, problem, e.uid);
@@ -347,7 +350,7 @@ export function inspectCard(asset: BoundAssetState, user = 'User') {
   }
 
   const graph = new Map<number, number[]>();
-  for (const edge of traceBook(entries, { char: getCardTextField(asset.card, 'name'), user })) {
+  for (const edge of traceBook(entries, names)) {
     if (!edge.blocked) {
       const next = graph.get(edge.from) ?? [];
       next.push(edge.to);
@@ -372,6 +375,32 @@ export function inspectCard(asset: BoundAssetState, user = 'User') {
     add('世界书', '#' + path[0], '可能循环触发：' + path.join(' → ') + '。检查双向防递归设置。', path[0]);
   }
   for (const uid of graph.keys()) walk(uid);
+
+  return { issues, jobs };
+}
+
+/**
+ * Pure standalone worldbook static audit (Phase 7B):
+ * - Zero fake RawCharacterCard; skips card MVU schema, card regexes, and greetings.
+ */
+export function inspectStandaloneWorldbook(
+  standaloneWorldbook: StandaloneWorldbookState,
+  user = 'User',
+) {
+  const entries = getSortedStandaloneWorldbookEntries(standaloneWorldbook);
+  return inspectWorldbookEntries(entries, { char: '', user });
+}
+
+export function inspectCard(asset: BoundAssetState, user = 'User') {
+  const entries = getSortedWorldbookEntries(asset);
+  const wbReport = inspectWorldbookEntries(entries, {
+    char: getCardTextField(asset.card, 'name'),
+    user,
+  });
+  const issues: CardIssue[] = [...wbReport.issues];
+  const jobs: Probe[] = [...wbReport.jobs];
+  const add = (category: string, label: string, problem: string, uid?: number) =>
+    issues.push({ category, label, problem, uid });
 
   const state = resolveCardMvuState(asset);
   if (state.schemaParseError) add('Schema', 'MVU', state.schemaParseError);

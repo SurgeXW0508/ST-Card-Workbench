@@ -38,6 +38,7 @@ import type { WorkbenchStorageProvider } from '@/services/storage';
 import { createWorkbenchStore } from '@/state/workbenchStore';
 import WorkbenchApp from '@/ui/WorkbenchApp.vue';
 import MessageItem from '@/ui/components/MessageItem.vue';
+import PromptPreviewDrawer from '@/ui/components/PromptPreviewDrawer.vue';
 
 function createMemoryStorage(): WorkbenchStorageProvider {
   const files = new Map<string, string>();
@@ -819,5 +820,115 @@ describe('Phase 7A: Task Profiles, Isolation, Envelope, Parsers & UI Convergence
     expect(editedEvents).toEqual([{ id: 'msg_1', content: rawMsg.content }]);
 
     app.unmount();
+  });
+
+  it('converges Settings sub-tabs and PromptPreviewDrawer global pack switches by active task profile mode', async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation(() => ({
+      matches: false,
+      media: '(max-width: 1023px)',
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+
+    const storage = createMemoryStorage();
+    const store = createWorkbenchStore({
+      storageFactory: () => storage,
+      presetSync: new HostPresetSync({ getContext: () => null }),
+    });
+    await store.initialize();
+    store.setLayoutMode('full');
+
+    const hostEl = document.createElement('div');
+    document.body.appendChild(hostEl);
+    const app = createApp(WorkbenchApp, { store });
+    app.mount(hostEl);
+    await flushUi();
+
+    // Open Settings tab in default character_card mode -> all 8 config sub-tabs visible, zero hidden toggle
+    const clickRightTab = (label: string) => {
+      const btn = Array.from(hostEl.querySelectorAll('nav[aria-label="右侧工作面板导航"] button')).find((b) =>
+        b.textContent?.includes(label),
+      ) as HTMLButtonElement | undefined;
+      expect(btn).toBeTruthy();
+      btn!.click();
+    };
+    const getConfigSubTabLabels = () =>
+      Array.from(hostEl.querySelectorAll('nav[aria-label="设置子面板"] button.st-cw-subtab')).map((b) =>
+        (b.textContent ?? '').trim(),
+      );
+
+    clickRightTab('设置');
+    await flushUi();
+    const cardConfigLabels = getConfigSubTabLabels();
+    expect(cardConfigLabels.some((t) => t.includes('积木'))).toBe(true);
+    expect(cardConfigLabels.some((t) => t.includes('配方'))).toBe(true);
+    expect(cardConfigLabels.some((t) => t.includes('手册'))).toBe(true);
+    expect(cardConfigLabels.some((t) => t.includes('草稿'))).toBe(true);
+
+    // Select '积木' sub-tab, then create a standalone_worldbook thread -> hides 积木/配方/草稿, keeps 手册, falls back from 积木 to 模式
+    const packsSubTab = Array.from(hostEl.querySelectorAll('nav[aria-label="设置子面板"] button.st-cw-subtab')).find(
+      (b) => b.textContent?.includes('积木'),
+    ) as HTMLButtonElement;
+    packsSubTab.click();
+    await flushUi();
+
+    await store.createThread(undefined, { profileId: BUILTIN_WORLDBOOK_PROFILE_ID });
+    await flushUi();
+    clickRightTab('设置');
+    await flushUi();
+
+    const wbConfigLabels = getConfigSubTabLabels();
+    expect(wbConfigLabels.some((t) => t.includes('模式'))).toBe(true);
+    expect(wbConfigLabels.some((t) => t.includes('预设条目'))).toBe(true);
+    expect(wbConfigLabels.some((t) => t.includes('手册'))).toBe(true);
+    expect(wbConfigLabels.some((t) => t.includes('兼容与预算'))).toBe(true);
+    expect(wbConfigLabels.some((t) => t.includes('存储与备份'))).toBe(true);
+    expect(wbConfigLabels.some((t) => t.includes('积木'))).toBe(false);
+    expect(wbConfigLabels.some((t) => t.includes('配方'))).toBe(false);
+    expect(wbConfigLabels.some((t) => t.includes('草稿'))).toBe(false);
+    const activeWbSubTab = hostEl.querySelector('nav[aria-label="设置子面板"] button.st-cw-subtab--active');
+    expect(activeWbSubTab?.textContent).toContain('模式');
+
+    // Create unbound (image prompt) thread -> expand right pane -> only 4 core config sub-tabs visible (手册 also hidden)
+    await store.createThread(undefined, { profileId: BUILTIN_IMAGE_PROMPT_PROFILE_ID });
+    await flushUi();
+    const expandBtn = Array.from(hostEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('展开工作区'),
+    ) as HTMLButtonElement | undefined;
+    expect(expandBtn).toBeTruthy();
+    expandBtn!.click();
+    await flushUi();
+
+    const imgConfigLabels = getConfigSubTabLabels();
+    expect(imgConfigLabels).toHaveLength(4);
+    expect(imgConfigLabels.some((t) => t.includes('手册'))).toBe(false);
+    expect(imgConfigLabels.some((t) => t.includes('积木'))).toBe(false);
+
+    // Optional '更多设置 (+4)' toggle expands isolated settings cleanly on demand
+    const moreBtn = Array.from(hostEl.querySelectorAll('nav[aria-label="设置子面板"] button')).find((b) =>
+      b.textContent?.includes('更多设置 (+4)'),
+    ) as HTMLButtonElement | undefined;
+    expect(moreBtn).toBeTruthy();
+    moreBtn!.click();
+    await flushUi();
+    expect(getConfigSubTabLabels()).toHaveLength(8);
+
+    // PromptPreviewDrawer hides global pack toggle chips when inheritGlobalCardContext is false
+    const drawerHost = document.createElement('div');
+    document.body.appendChild(drawerHost);
+    const drawerApp = createApp(PromptPreviewDrawer, { store });
+    drawerApp.mount(drawerHost);
+    await flushUi();
+    const toggleBtn = drawerHost.querySelector('button.st-cw-summary-bar') as HTMLButtonElement;
+    toggleBtn.click();
+    await flushUi();
+    expect(drawerHost.textContent).toContain('当前任务模式已隔离全局写卡积木');
+    expect(drawerHost.textContent).not.toContain('管理积木');
+    drawerApp.unmount();
+
+    app.unmount();
+    window.matchMedia = originalMatchMedia;
+    await store.dispose();
   });
 });

@@ -22,6 +22,9 @@ const emit = defineEmits<{
   (e: 'send-to-chat', text: string): void;
 }>();
 
+const isStandaloneMode = computed(
+  () => props.store.threadProfileState.value.bindingKind === 'standalone_worldbook',
+);
 const pathAuditResult = ref<CrossAssetPathAuditResult | null>(null);
 
 function resolveActiveVariableRoot() {
@@ -89,7 +92,17 @@ function sendPathAuditToChat(autoSend: boolean): void {
 </script>
 
 <template>
-  <template v-if="store.boundAsset.value">
+  <template
+    v-if="isStandaloneMode && store.standaloneWorldbookAsset.value?.status === 'loaded'"
+  >
+    <CardAuditPane
+      :standalone-worldbook="store.standaloneWorldbookAsset.value"
+      :user="store.getHostLiveContext()?.name1"
+      @edit="emit('open-worldbook-entry', $event)"
+    />
+  </template>
+
+  <template v-else-if="store.boundAsset.value">
     <!-- 1. Full-Card Inspection (CardAuditPane) -->
     <CardAuditPane
       :asset="store.boundAsset.value"

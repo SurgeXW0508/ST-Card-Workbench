@@ -16,9 +16,16 @@ import {
   createWorldbookEntryFormState,
 } from '@/domain/diffEngine';
 import { computeFingerprint } from '@/domain/fingerprint';
+import { inspectStandaloneWorldbook } from '@/domain/cardAudit';
 import { parseAssistantStructuredOutput } from '@/domain/outputParsers';
 import { parseWorkbenchBackupJson } from '@/domain/packTransfer';
 import { BUILTIN_WORLDBOOK_PROFILE_ID } from '@/domain/taskProfiles';
+import {
+  bookLanesForStandaloneWorldbook,
+  budgetByLightForStandaloneWorldbook,
+  orderProposalsForStandaloneWorldbook,
+  standaloneNeutralActivationMatrix,
+} from '@/domain/worldbookTopology';
 import { AssetTransferService } from '@/services/assetTransferService';
 import { AssetWriteTransaction } from '@/services/assetWriteTransaction';
 import { ChatCompletionChannel } from '@/services/chatCompletionChannel';
@@ -37,6 +44,8 @@ import { createWorkbenchStore } from '@/state/workbenchStore';
 import SnapshotsSection from '@/ui/components/assets/SnapshotsSection.vue';
 import WorldbookEntryEditor from '@/ui/components/assets/WorldbookEntryEditor.vue';
 import WorldbookSection from '@/ui/components/assets/WorldbookSection.vue';
+import WorldbookTopologyPane from '@/ui/components/WorldbookTopologyPane.vue';
+import CardAuditPane from '@/ui/components/CardAuditPane.vue';
 
 function createMemoryStorage(
   mode: 'server_files' | 'indexeddb' = 'indexeddb',
@@ -1044,5 +1053,131 @@ describe('Phase 7B: Native Standalone Worldbook, Zero-LLM Toolbox Proposals & Ho
     const forgedCrossBook = JSON.parse(JSON.stringify(parsedValid));
     forgedCrossBook.snapshots.documents[0].worldbookName = 'Other_Book';
     expect(parseWorkbenchBackupJson(JSON.stringify(forgedCrossBook)).ok).toBe(false);
+  });
+
+  it('supports universal worldbook topology, neutral-sentence scan, reorder proposals, and static audit natively in standalone worldbook mode (zero fake card)', async () => {
+    const server = createMockHostServer();
+    server.diskWorldbooks.set('Standalone_Tools_Book', {
+      entries: {
+        '0': makeWorldbookEntry(0, {
+          comment: '总览设定',
+          constant: true,
+          position: 0,
+          order: 15,
+          key: [],
+          content: '这里是独立世界书总览，常驻蓝灯。',
+        }),
+        '1': makeWorldbookEntry(1, {
+          comment: '宽泛误触条目',
+          constant: false,
+          position: 0,
+          order: 3,
+          key: ['今天'],
+          content: '包含递归词 银月城 指向下一条。',
+        }),
+        '2': makeWorldbookEntry(2, {
+          comment: '银月城设定',
+          constant: false,
+          position: 4,
+          depth: 4,
+          order: 25,
+          key: ['银月城'],
+          content: '提到 今天 形成字面递归环路。',
+        }),
+        '3': makeWorldbookEntry(3, {
+          comment: '无主词绿灯',
+          constant: false,
+          position: 4,
+          depth: 4,
+          order: 5,
+          key: [],
+          content: '缺少主关键词的绿灯条目。',
+        }),
+      },
+    });
+
+    const storage = createMemoryStorage('indexeddb');
+    const store = createWorkbenchStore({
+      hostAssetBridge: server.bridge,
+      presetSync: new HostPresetSync({ getContext: () => null }),
+      storageFactory: () => storage,
+    });
+    await store.initialize();
+    await store.createThread(undefined, { profileId: BUILTIN_WORLDBOOK_PROFILE_ID });
+    await store.bindActiveThreadToStandaloneWorldbook('Standalone_Tools_Book');
+
+    const wbState = store.standaloneWorldbookAsset.value!;
+    expect(wbState.status).toBe('loaded');
+
+    // 1. Pure domain topology, light budget, neutral-sentence false-trigger scan, and order proposals
+    const lanes = bookLanesForStandaloneWorldbook(wbState);
+    expect(lanes.find((l) => l.position === 0)?.items.map((e) => e.uid)).toEqual([1, 0]);
+    const budget = budgetByLightForStandaloneWorldbook(wbState);
+    expect(budget[0].count).toBe(1); // 蓝灯
+    expect(budget[1].count).toBe(3); // 绿灯
+
+    const matrix = await standaloneNeutralActivationMatrix({
+      standaloneWorldbook: wbState,
+      context: null,
+    });
+    expect(matrix).toHaveLength(4);
+    const todayRow = matrix.find((r) => r.label.includes('今天'));
+    expect(todayRow?.items.find((i) => i.uid === 1)?.hit).toBe(true);
+    // Recursive activation into uid=2 via '银月城'
+    expect(todayRow?.items.find((i) => i.uid === 2)?.hit).toBe(true);
+
+    const reorderOps = orderProposalsForStandaloneWorldbook(wbState);
+    expect(reorderOps.length).toBeGreaterThan(0);
+    for (const opItem of reorderOps) {
+      expect(opItem.targetScope).toBe('standalone_worldbook');
+      expect(opItem.targetAvatar).toBeUndefined();
+      expect(opItem.op.kind).toBe('worldbook_update');
+    }
+
+    // 2. store.stageDiffItems preserves standalone_worldbook scope without stamping targetAvatar
+    const stagedCount = store.stageDiffItems(reorderOps);
+    expect(stagedCount).toBe(reorderOps.length);
+    for (const diff of store.stagingDiffItems.value) {
+      expect(diff.targetScope).toBe('standalone_worldbook');
+      expect(diff.targetAvatar).toBeUndefined();
+    }
+
+    // 3. Static worldbook-only audit (empty green key + recursion cycle; zero card/MVU issues)
+    const audit = inspectStandaloneWorldbook(wbState, 'Tester');
+    expect(audit.issues.some((i) => i.uid === 3 && i.problem.includes('没有主关键词'))).toBe(true);
+    expect(audit.issues.some((i) => i.problem.includes('循环触发'))).toBe(true);
+    expect(audit.issues.some((i) => i.category === 'Schema' || i.category === '变量路径')).toBe(false);
+
+    // 4. UI verification: WorldbookTopologyPane hides card-only `全开场冷启动`, keeps `中性句误触扫描` & `按位置整十重排 → 提案`
+    const topoHost = document.createElement('div');
+    document.body.appendChild(topoHost);
+    containers.push(topoHost);
+    const topoApp = createApp(WorldbookTopologyPane, {
+      store,
+      standaloneWorldbook: wbState,
+    });
+    topoApp.mount(topoHost);
+    await flushUi();
+    expect(topoHost.textContent).toContain('独立世界书容量');
+    expect(topoHost.textContent).toContain('中性句误触扫描');
+    expect(topoHost.textContent).toContain('按位置整十重排 → 提案');
+    expect(topoHost.textContent).not.toContain('全开场冷启动');
+    topoApp.unmount();
+
+    // 5. UI verification: CardAuditPane renders `独立世界书体检` without card MVU/greeting wording
+    const auditHost = document.createElement('div');
+    document.body.appendChild(auditHost);
+    containers.push(auditHost);
+    const auditApp = createApp(CardAuditPane, {
+      standaloneWorldbook: wbState,
+      user: 'Tester',
+    });
+    auditApp.mount(auditHost);
+    await flushUi();
+    expect(auditHost.textContent).toContain('独立世界书体检');
+    expect(auditHost.textContent).not.toContain('全卡体检');
+    auditApp.unmount();
+
+    await store.dispose();
   });
 });

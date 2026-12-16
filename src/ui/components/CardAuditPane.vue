@@ -1,11 +1,19 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
-import type { BoundAssetState } from '@/types';
-import { inspectCard, type CardIssue } from '@/domain/cardAudit';
+import type { BoundAssetState, StandaloneWorldbookState } from '@/types';
+import { inspectCard, inspectStandaloneWorldbook, type CardIssue } from '@/domain/cardAudit';
 import { probeRegexes } from '@/domain/regexProbe';
 
-const props = defineProps<{ asset: BoundAssetState; user?: string }>();
+const props = defineProps<{
+  asset?: BoundAssetState | null;
+  standaloneWorldbook?: StandaloneWorldbookState | null;
+  user?: string;
+}>();
 const emit = defineEmits<{ (e: 'edit', uid: number): void }>();
+const isStandalone = computed(() => Boolean(props.standaloneWorldbook && !props.asset));
+const isExternalModified = computed(() =>
+  Boolean(isStandalone.value ? props.standaloneWorldbook?.externalModified : props.asset?.externalModified),
+);
 const issues = shallowRef<CardIssue[]>([]);
 const category = ref('');
 const summary = ref('');
@@ -21,7 +29,7 @@ function cancel() {
   summary.value = '';
   category.value = '';
 }
-watch(() => props.asset, cancel, { flush: 'sync' });
+watch(() => [props.asset, props.standaloneWorldbook] as const, cancel, { flush: 'sync' });
 onBeforeUnmount(cancel);
 
 async function run() {
@@ -29,6 +37,16 @@ async function run() {
   const controller = task = new AbortController();
   running.value = true;
   try {
+    if (props.standaloneWorldbook && !props.asset) {
+      const report = inspectStandaloneWorldbook(props.standaloneWorldbook, props.user);
+      issues.value = report.issues;
+      const probes = await probeRegexes(report.jobs, controller.signal);
+      if (controller.signal.aborted) return;
+      issues.value = [...report.issues, ...probes.map(p => ({ category: '正则耗时', ...p }))];
+      summary.value = '独立世界书体检 · 正则样本 ' + report.jobs.length + ' 项 · 提示 ' + issues.value.length + ' 项';
+      return;
+    }
+    if (!props.asset) return;
     const report = inspectCard(props.asset, props.user);
     issues.value = report.issues;
     const probes = await probeRegexes(report.jobs, controller.signal);
@@ -47,12 +65,18 @@ async function run() {
 <template>
   <div class="st-cw-card">
     <div class="st-cw-toolbar-row">
-      <strong>全卡体检</strong>
+      <strong>{{ isStandalone ? '独立世界书体检' : '全卡体检' }}</strong>
       <button v-if="running" class="st-cw-btn" @click="cancel">取消检测</button>
       <button v-else class="st-cw-btn st-cw-btn--primary" @click="run">{{ summary ? '重新体检' : '开始体检' }}</button>
     </div>
-    <p class="st-cw-card-desc">仅检查当前已载入的卡和主书。未保存草稿与待审提案不参与。区间与正则耗时采用抽样，未执行卡内脚本，不调用模型。</p>
-    <div v-if="asset.externalModified" class="st-cw-banner st-cw-banner--warn">外部资产已变化，请刷新后重测。</div>
+    <p class="st-cw-card-desc">
+      {{
+        isStandalone
+          ? '仅检查当前已载入的独立世界书（触发词、正则语法与耗时、模板指令、字面递归环路）。未保存草稿与待审提案不参与，不执行脚本，不调用模型。'
+          : '仅检查当前已载入的卡和主书。未保存草稿与待审提案不参与。区间与正则耗时采用抽样，未执行卡内脚本，不调用模型。'
+      }}
+    </p>
+    <div v-if="isExternalModified" class="st-cw-banner st-cw-banner--warn">外部资产已变化，请刷新后重测。</div>
     <span v-if="running">正在隔离检测正则，每条最多 1 秒…</span>
     <span v-else-if="summary">{{ summary }}</span>
     <div v-if="issues.length" class="st-cw-toolbar-row">
